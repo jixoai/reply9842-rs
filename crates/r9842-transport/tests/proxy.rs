@@ -1,10 +1,28 @@
 #![cfg(feature = "proxy-dial")]
 
+mod common;
+
 use std::time::Duration;
 
-use r9842_transport::proxy::{ProxySpec, dial_via_proxy_with_timeout};
+use r9842_transport::TransportError;
+use r9842_transport::proxy::{
+    ProxyProtocol, ProxySpec, dial_via_proxy_authority_with_timeout,
+    dial_via_proxy_host_with_timeout, dial_via_proxy_with_timeout, validate_authority,
+};
+use r9842_transport::tls::{TlsConnector, TlsListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut byte).await.unwrap();
+        assert!(read > 0, "client closed before sending the request");
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
 
 #[tokio::test]
 async fn http_connect_tunnel_carries_bytes() {
@@ -14,13 +32,7 @@ async fn http_connect_tunnel_carries_bytes() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _peer) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        let mut byte = [0_u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).await.unwrap();
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8(head).unwrap();
+        let head = read_head(&mut stream).await;
         assert!(
             head.starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")),
             "unexpected CONNECT request: {head:?}"
@@ -45,7 +57,7 @@ async fn http_connect_tunnel_carries_bytes() {
     assert_eq!(&echoed, b"through-the-proxy");
     drop(tunnel);
 
-    server.await.unwrap();
+    common::join(server).await;
 }
 
 #[tokio::test]
@@ -56,12 +68,7 @@ async fn connect_rejection_is_a_proxy_error() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _peer) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        let mut byte = [0_u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).await.unwrap();
-            head.push(byte[0]);
-        }
+        let _head = read_head(&mut stream).await;
         stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -73,11 +80,11 @@ async fn connect_rejection_is_a_proxy_error() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, r9842_transport::TransportError::Proxy { .. }),
+        matches!(error, TransportError::Proxy { .. }),
         "expected a proxy error, got {error:?}"
     );
 
-    server.await.unwrap();
+    common::join(server).await;
 }
 
 #[tokio::test]
@@ -87,8 +94,358 @@ async fn socks5_parses_but_is_not_implemented() {
     let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(100))
         .await
         .unwrap_err();
+    assert!(matches!(error, TransportError::Unsupported { .. }));
+}
+
+#[tokio::test]
+async fn http_connect_skips_informational_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let head = read_head(&mut stream).await;
+        assert!(head.starts_with(&format!("CONNECT {target} ")));
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 8];
+        let read = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..read]).await.unwrap();
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let mut tunnel = dial_via_proxy_with_timeout(&proxy, target, Duration::from_secs(2))
+        .await
+        .unwrap();
+    tunnel.write_all(b"1xx-ok!!").await.unwrap();
+    let mut echoed = [0_u8; 8];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"1xx-ok!!");
+    drop(tunnel);
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn non_utf8_header_bytes_are_tolerated() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nX-Opaque: \xFF\xFE\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 8];
+        let read = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..read]).await.unwrap();
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let mut tunnel = dial_via_proxy_with_timeout(&proxy, target, Duration::from_secs(2))
+        .await
+        .unwrap();
+    tunnel.write_all(b"obs-text").await.unwrap();
+    let mut echoed = [0_u8; 8];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"obs-text");
+    drop(tunnel);
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn oversized_response_head_is_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        let payload = vec![b'A'; 9000];
+        let _ = stream.write_all(&payload).await;
+        let mut buf = [0_u8; 1];
+        let _ = stream.read(&mut buf).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TransportError::Proxy { .. }),
+        "expected a proxy error, got {error:?}"
+    );
+    assert!(error.to_string().contains("8 KiB"), "{error}");
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn connect_response_timeout_is_reported() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TransportError::Timeout {
+                phase: "proxy CONNECT",
+                ..
+            }
+        ),
+        "expected a proxy CONNECT timeout, got {error:?}"
+    );
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn remote_dns_authority_is_sent_verbatim() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let head = read_head(&mut stream).await;
+        assert!(
+            head.starts_with("CONNECT localhost:443 HTTP/1.1\r\n"),
+            "unexpected CONNECT request: {head:?}"
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let mut buf = [0_u8; 8];
+        let read = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..read]).await.unwrap();
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let mut tunnel =
+        dial_via_proxy_authority_with_timeout(&proxy, "localhost:443", Duration::from_secs(2))
+            .await
+            .unwrap();
+    tunnel.write_all(b"remote!!").await.unwrap();
+    let mut echoed = [0_u8; 8];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"remote!!");
+    drop(tunnel);
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn locally_resolved_host_is_sent_as_ip_literal() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let head = read_head(&mut stream).await;
+        assert!(
+            head.starts_with("CONNECT 127.0.0.1:443 HTTP/1.1\r\n"),
+            "unexpected CONNECT request: {head:?}"
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let mut buf = [0_u8; 8];
+        let read = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..read]).await.unwrap();
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let mut tunnel =
+        dial_via_proxy_host_with_timeout(&proxy, "127.0.0.1", 443, Duration::from_secs(2))
+            .await
+            .unwrap();
+    tunnel.write_all(b"local!!!").await.unwrap();
+    let mut echoed = [0_u8; 8];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"local!!!");
+    drop(tunnel);
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn locally_resolved_ipv6_literal_is_bracketed_in_authority() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let head = read_head(&mut stream).await;
+        assert!(
+            head.starts_with("CONNECT [::1]:443 HTTP/1.1\r\n"),
+            "unexpected CONNECT request: {head:?}"
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let mut buf = [0_u8; 8];
+        let read = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..read]).await.unwrap();
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let mut tunnel = dial_via_proxy_host_with_timeout(&proxy, "::1", 443, Duration::from_secs(2))
+        .await
+        .unwrap();
+    tunnel.write_all(b"ipv6!!!!").await.unwrap();
+    let mut echoed = [0_u8; 8];
+    tunnel.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ipv6!!!!");
+    drop(tunnel);
+    common::join(server).await;
+}
+
+#[tokio::test]
+async fn tls_handshake_over_proxy_tunnel() {
+    let cert = common::self_signed("localhost");
+    let tls_listener = TlsListener::bind(
+        "127.0.0.1:0",
+        cert.cert_pem.as_bytes(),
+        cert.key_pem.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_server = tokio::spawn(async move {
+        let (mut stream, _peer) = tls_listener.accept().await?;
+        common::echo(&mut stream).await?;
+        Ok::<(), TransportError>(())
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let expected = tls_addr.to_string();
+    let proxy_server = tokio::spawn(async move {
+        let (mut client, _peer) = proxy_listener.accept().await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(
+            head.starts_with(&format!("CONNECT {expected} HTTP/1.1\r\n")),
+            "unexpected CONNECT request: {head:?}"
+        );
+        let mut upstream = TcpStream::connect(tls_addr).await.unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let connector = TlsConnector::insecure().unwrap();
+    let mut client = connector
+        .connect_via_proxy(&proxy, tls_addr, "localhost")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_ref().1.alpn_protocol(),
+        Some(r9842_transport::ALPN)
+    );
+    client.write_all(b"tunnel-tls").await.unwrap();
+    let mut echoed = [0_u8; 10];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"tunnel-tls");
+    client.shutdown().await.unwrap();
+
+    common::join(tls_server).await.unwrap();
+    common::join(proxy_server).await;
+}
+
+#[test]
+fn proxy_spec_parse_accepts_common_forms() {
+    let spec = ProxySpec::parse("http://127.0.0.1:8080/").unwrap();
+    assert_eq!(spec.protocol, ProxyProtocol::HttpConnect);
+    assert_eq!(spec.host, "127.0.0.1");
+    assert_eq!(spec.port, 8080);
+
+    let spec = ProxySpec::parse("HTTP://127.0.0.1:8080").unwrap();
+    assert_eq!(spec.port, 8080);
+
+    let spec = ProxySpec::parse("http://127.0.0.1").unwrap();
+    assert_eq!(spec.port, 80);
+
+    let spec = ProxySpec::parse("socks5h://127.0.0.1").unwrap();
+    assert_eq!(spec.protocol, ProxyProtocol::Socks5);
+    assert_eq!(spec.port, 1080);
+
+    let spec = ProxySpec::parse("http://[::1]:8080/").unwrap();
+    assert_eq!(spec.host, "::1");
+    assert_eq!(spec.authority(), "[::1]:8080");
+}
+
+#[test]
+fn proxy_spec_parse_rejects_bad_inputs() {
+    for url in [
+        "127.0.0.1:8080",
+        "ftp://127.0.0.1:8080",
+        "http://",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:not-a-port",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:8080/path",
+        "http://127.0.0.1:8080//",
+        "http://127.0.0.1:8080?query",
+        "http://127.0.0.1:8080#fragment",
+        "http://[::1:8080",
+        "http://::1:8080",
+        "http://[not-v6]:8080",
+        "http://ho st:8080",
+        "http://user:pass@127.0.0.1:8080",
+    ] {
+        assert!(
+            ProxySpec::parse(url).is_err(),
+            "{url:?} should not parse as a proxy URL"
+        );
+    }
+
     assert!(matches!(
-        error,
-        r9842_transport::TransportError::Unsupported { .. }
+        ProxySpec::parse("https://127.0.0.1:8443"),
+        Err(TransportError::Unsupported { .. })
     ));
+    assert!(matches!(
+        ProxySpec::parse("http://user:pass@127.0.0.1:8080"),
+        Err(TransportError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn authority_validation_is_strict() {
+    for authority in [
+        "example.com:443",
+        "127.0.0.1:443",
+        "[::1]:443",
+        "host_name.example:8443",
+    ] {
+        assert!(
+            validate_authority(authority).is_ok(),
+            "{authority:?} should be a valid authority"
+        );
+    }
+
+    for authority in [
+        "example.com",
+        "::1:443",
+        "exa mple.com:443",
+        "example.com:0",
+        "example.com:99999",
+        "host:443\r\nX-Injected: yes",
+        "host:443\x00",
+        "[::1]",
+        "[]:443",
+    ] {
+        assert!(
+            validate_authority(authority).is_err(),
+            "{authority:?} should not be a valid authority"
+        );
+    }
 }

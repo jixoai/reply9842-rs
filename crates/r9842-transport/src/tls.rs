@@ -6,6 +6,21 @@
 //!
 //! Every `connect`/`accept` performs the TLS handshake with a deadline and
 //! verifies that ALPN selected [`ALPN`].
+//!
+//! # TLS over existing streams
+//!
+//! [`TlsConnector::connect_over`] runs the handshake over any
+//! `AsyncRead + AsyncWrite` stream. This is how proxy tunnels (see
+//! [`TlsConnector::connect_via_proxy`]) and source-bound sockets (see
+//! [`TlsConnector::connect_bound`]) are combined with TLS. All entry points
+//! keep the post-handshake ALPN check.
+//!
+//! # Deadlines
+//!
+//! [`TlsConnector::connect`] bounds the TCP connect (default 5 s) and the TLS
+//! handshake (default 5 s) separately. [`TlsConnector::connect_host`] puts DNS
+//! resolution, TCP connect and the TLS handshake under one deadline. The
+//! `SocketAddr` entry point deliberately leaves DNS to the caller.
 
 use std::io::{self, BufReader};
 use std::net::SocketAddr;
@@ -14,16 +29,17 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs, lookup_host};
 use tokio::time::timeout;
 use tokio_rustls::{client, server};
 
 use crate::error::TransportError;
 use crate::verifier::{InsecureServerCertVerifier, crypto_provider};
-use crate::{ALPN, ALPN_STR, DEFAULT_HANDSHAKE_TIMEOUT};
+use crate::{ALPN, ALPN_STR, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT};
 
-/// Client-side TLS stream over TCP.
-pub type ClientTlsStream = client::TlsStream<TcpStream>;
+/// Client-side TLS stream over a raw stream `S` (a TCP stream by default).
+pub type ClientTlsStream<S = TcpStream> = client::TlsStream<S>;
 
 /// Server-side TLS stream over TCP.
 pub type ServerTlsStream = server::TlsStream<TcpStream>;
@@ -132,6 +148,7 @@ fn handshake_error(err: io::Error) -> TransportError {
 pub struct TlsConnector {
     config: Arc<ClientConfig>,
     handshake_timeout: Duration,
+    connect_timeout: Duration,
 }
 
 impl TlsConnector {
@@ -155,16 +172,42 @@ impl TlsConnector {
         Self::build(roots, false)
     }
 
-    fn build(roots: RootCertStore, insecure: bool) -> Result<Self, TransportError> {
+    /// Wraps an existing rustls client configuration.
+    ///
+    /// The configuration must advertise [`ALPN`]; this is checked here so that
+    /// a custom verifier or client-auth configuration cannot silently drop the
+    /// protocol identifier. The negotiated protocol is still checked after
+    /// every handshake.
+    pub fn from_config(config: Arc<ClientConfig>) -> Result<Self, TransportError> {
+        if !config
+            .alpn_protocols
+            .iter()
+            .any(|protocol| protocol.as_slice() == ALPN)
+        {
+            return Err(TransportError::config(format!(
+                "client config must advertise the required ALPN protocol {ALPN_STR}"
+            )));
+        }
         Ok(Self {
-            config: client_config(roots, insecure)?,
+            config,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         })
     }
 
-    /// Overrides the handshake deadline (default 5 s).
+    fn build(roots: RootCertStore, insecure: bool) -> Result<Self, TransportError> {
+        Self::from_config(client_config(roots, insecure)?)
+    }
+
+    /// Overrides the TLS handshake deadline (default 5 s).
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Overrides the TCP connect deadline (default 5 s).
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
         self
     }
 
@@ -179,31 +222,167 @@ impl TlsConnector {
     /// against the server certificate. It is always explicit: when dialing an
     /// IP address, the caller must still supply the name the certificate is
     /// valid for.
+    ///
+    /// DNS resolution is the caller's responsibility. The TCP connect is
+    /// bounded by [`Self::with_connect_timeout`] and the handshake by
+    /// [`Self::with_handshake_timeout`]. Use [`Self::connect_host`] when DNS
+    /// must share the deadline.
     pub async fn connect(
         &self,
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<ClientTlsStream, TransportError> {
-        let tcp = TcpStream::connect(addr)
+        let tcp = timeout(self.connect_timeout, TcpStream::connect(addr))
             .await
+            .map_err(|_| TransportError::Timeout {
+                phase: "TCP connect",
+                timeout: self.connect_timeout,
+            })?
             .map_err(|source| TransportError::Connect { addr, source })?;
         tcp.set_nodelay(true)?;
+        self.connect_over(tcp, server_name).await
+    }
+
+    /// Resolves `host`, connects to one of its addresses and completes a TLS
+    /// handshake within a single deadline.
+    ///
+    /// DNS resolution, every TCP connect attempt and the TLS handshake share
+    /// the handshake deadline (default 5 s). Addresses are tried in resolver
+    /// order; the last error is returned when all of them fail.
+    pub async fn connect_host(
+        &self,
+        host: &str,
+        port: u16,
+        server_name: &str,
+    ) -> Result<ClientTlsStream, TransportError> {
+        if port == 0 {
+            return Err(TransportError::config("remote port must not be zero"));
+        }
+        let deadline = self.handshake_timeout;
+        let dial = async {
+            let addresses: Vec<SocketAddr> = lookup_host((host, port))
+                .await
+                .map_err(|source| TransportError::Dns {
+                    host: host.to_owned(),
+                    port,
+                    source,
+                })?
+                .collect();
+            let mut last_error = None;
+            for addr in addresses {
+                let attempt = async {
+                    let tcp = TcpStream::connect(addr)
+                        .await
+                        .map_err(|source| TransportError::Connect { addr, source })?;
+                    tcp.set_nodelay(true)?;
+                    self.connect_over(tcp, server_name).await
+                };
+                match attempt.await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| TransportError::Dns {
+                host: host.to_owned(),
+                port,
+                source: io::Error::new(io::ErrorKind::NotFound, "host resolved to no addresses"),
+            }))
+        };
+        timeout(deadline, dial)
+            .await
+            .map_err(|_| TransportError::Timeout {
+                phase: "TCP connect + TLS handshake",
+                timeout: deadline,
+            })?
+    }
+
+    /// Completes a TLS handshake over an already-connected stream.
+    ///
+    /// Use this for proxy tunnels, source-bound sockets or any other
+    /// `AsyncRead + AsyncWrite` transport. The handshake is bounded by the
+    /// configured handshake deadline and the negotiated ALPN is checked
+    /// afterwards; the stream is not otherwise modified (in particular, the
+    /// caller keeps responsibility for `TCP_NODELAY` on its own socket).
+    pub async fn connect_over<S>(
+        &self,
+        stream: S,
+        server_name: &str,
+    ) -> Result<ClientTlsStream<S>, TransportError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let server_name = ServerName::try_from(server_name.to_owned())
             .map_err(|err| TransportError::config(format!("invalid server name: {err}")))?;
         let connector = tokio_rustls::TlsConnector::from(self.config.clone());
-        let stream = timeout(self.handshake_timeout, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| TransportError::Timeout {
-                phase: "TLS handshake",
-                timeout: self.handshake_timeout,
-            })?
-            .map_err(handshake_error)?;
+        let stream = timeout(
+            self.handshake_timeout,
+            connector.connect(server_name, stream),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout {
+            phase: "TLS handshake",
+            timeout: self.handshake_timeout,
+        })?
+        .map_err(handshake_error)?;
         ensure_alpn(stream.get_ref().1.alpn_protocol())?;
         Ok(stream)
+    }
+
+    /// Dials `target` through `proxy` and completes a TLS handshake.
+    ///
+    /// The proxy dial uses [`DEFAULT_PROXY_DIAL_TIMEOUT`](crate::proxy::DEFAULT_PROXY_DIAL_TIMEOUT);
+    /// the handshake then uses this connector's handshake deadline.
+    #[cfg(feature = "proxy-dial")]
+    pub async fn connect_via_proxy(
+        &self,
+        proxy: &crate::proxy::ProxySpec,
+        target: SocketAddr,
+        server_name: &str,
+    ) -> Result<ClientTlsStream, TransportError> {
+        let tcp = crate::proxy::dial_via_proxy(proxy, target).await?;
+        self.connect_over(tcp, server_name).await
+    }
+
+    /// Dials a `host:port` authority through `proxy` (remote DNS) and completes
+    /// a TLS handshake.
+    ///
+    /// The authority is sent to the proxy verbatim after strict validation; no
+    /// local DNS resolution happens for the target.
+    #[cfg(feature = "proxy-dial")]
+    pub async fn connect_via_proxy_authority(
+        &self,
+        proxy: &crate::proxy::ProxySpec,
+        authority: &str,
+        server_name: &str,
+    ) -> Result<ClientTlsStream, TransportError> {
+        let tcp = crate::proxy::dial_via_proxy_authority_with_timeout(
+            proxy,
+            authority,
+            crate::proxy::DEFAULT_PROXY_DIAL_TIMEOUT,
+        )
+        .await?;
+        self.connect_over(tcp, server_name).await
+    }
+
+    /// Connects to `remote` through a source-bound socket and completes a TLS
+    /// handshake.
+    ///
+    /// The TCP connect uses this connector's connect deadline; the handshake
+    /// uses the handshake deadline.
+    #[cfg(feature = "bind-source")]
+    pub async fn connect_bound(
+        &self,
+        remote: SocketAddr,
+        source: crate::source::SourceBinding,
+        server_name: &str,
+    ) -> Result<ClientTlsStream, TransportError> {
+        let tcp = crate::source::connect_tcp(remote, source, self.connect_timeout).await?;
+        self.connect_over(tcp, server_name).await
     }
 }
 
 /// Server-side TLS acceptor built from PEM certificate and key.
+#[derive(Clone)]
 pub struct TlsAcceptor {
     acceptor: tokio_rustls::TlsAcceptor,
     handshake_timeout: Duration,
@@ -234,7 +413,12 @@ impl TlsAcceptor {
     }
 
     /// Completes the server side of a TLS handshake over an accepted socket.
-    pub async fn accept(&self, tcp: TcpStream) -> Result<ServerTlsStream, TransportError> {
+    ///
+    /// `TCP_NODELAY` is enabled before the handshake, matching
+    /// [`TlsListener::accept_tcp`], so small protocol frames are not delayed by
+    /// Nagle's algorithm.
+    pub async fn accept_stream(&self, tcp: TcpStream) -> Result<ServerTlsStream, TransportError> {
+        tcp.set_nodelay(true)?;
         let stream = timeout(self.handshake_timeout, self.acceptor.accept(tcp))
             .await
             .map_err(|_| TransportError::Timeout {
@@ -245,9 +429,20 @@ impl TlsAcceptor {
         ensure_alpn(stream.get_ref().1.alpn_protocol())?;
         Ok(stream)
     }
+
+    /// Alias for [`Self::accept_stream`].
+    pub async fn accept(&self, tcp: TcpStream) -> Result<ServerTlsStream, TransportError> {
+        self.accept_stream(tcp).await
+    }
 }
 
-/// TCP listener that only yields fully handshaken TLS streams.
+/// TCP listener with a TLS acceptor attached.
+///
+/// [`TlsListener::accept`] performs the handshake inline, so a peer that
+/// connects but never sends a ClientHello can delay the accept loop for up to
+/// the handshake timeout. Servers **must** accept TCP connections with
+/// [`TlsListener::accept_tcp`] and spawn [`TlsListener::accept_stream`] for
+/// each connection instead; a `Semaphore` can bound concurrent handshakes.
 pub struct TlsListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -265,11 +460,49 @@ impl TlsListener {
         Ok(Self { listener, acceptor })
     }
 
-    /// Accepts one TCP connection and completes its TLS handshake.
-    pub async fn accept(&self) -> Result<(ServerTlsStream, SocketAddr), TransportError> {
+    /// Accepts one TCP connection without running a TLS handshake.
+    ///
+    /// `TCP_NODELAY` is already enabled on the returned socket. Spawn
+    /// [`Self::accept_stream`] (or [`TlsAcceptor::accept_stream`] on a cloned
+    /// acceptor) for each returned stream so one slow peer cannot stall the
+    /// accept loop:
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use r9842_transport::tls::TlsListener;
+    /// # async fn serve(listener: Arc<TlsListener>) -> std::io::Result<()> {
+    /// loop {
+    ///     let (tcp, peer) = listener.accept_tcp().await?;
+    ///     let listener = listener.clone();
+    ///     tokio::spawn(async move {
+    ///         let _handshake = listener.accept_stream(tcp).await;
+    ///         // session handling for `peer` ...
+    ///         # let _ = peer;
+    ///     });
+    /// }
+    /// # }
+    /// ```
+    pub async fn accept_tcp(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let (tcp, peer) = self.listener.accept().await?;
         tcp.set_nodelay(true)?;
-        let stream = self.acceptor.accept(tcp).await?;
+        Ok((tcp, peer))
+    }
+
+    /// Completes a TLS handshake over a socket returned by
+    /// [`Self::accept_tcp`].
+    pub async fn accept_stream(&self, tcp: TcpStream) -> Result<ServerTlsStream, TransportError> {
+        self.acceptor.accept_stream(tcp).await
+    }
+
+    /// Accepts one TCP connection and completes its TLS handshake inline.
+    ///
+    /// This is a convenience for single-connection tests and tools. In a
+    /// server accept loop it serializes handshakes; prefer
+    /// [`Self::accept_tcp`] plus a spawned [`Self::accept_stream`]. A failed
+    /// handshake does not close the listener: the next call can accept again.
+    pub async fn accept(&self) -> Result<(ServerTlsStream, SocketAddr), TransportError> {
+        let (tcp, peer) = self.accept_tcp().await?;
+        let stream = self.accept_stream(tcp).await?;
         Ok((stream, peer))
     }
 
@@ -409,6 +642,15 @@ mod tests {
                 negotiated: None,
                 ..
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn from_config_requires_alpn() {
+        let config = no_verify_config(None);
+        assert!(matches!(
+            TlsConnector::from_config(config),
+            Err(TransportError::Config { .. })
         ));
     }
 }
