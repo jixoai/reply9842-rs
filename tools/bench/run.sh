@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# bench harness: fake upstream + load generator + sampling.
+#
+# 用法：
+#   tools/bench/run.sh --impl go --scenario w4 --duration 60 --out /tmp/bench-go-w4
+#
+# 依赖：bash, python3, curl, lsof, ps。Linux 下额外用 /proc/<pid>/io 采 IO。
+# 设计约束（见 docs/benchmark-plan.md）：假上游按固定速率吐 SSE，避免模型排队
+# 混进隧道指标；所有端口用 127.0.0.1 临时端口；结束时必须回收全部进程。
+
+set -euo pipefail
+
+IMPL="go"
+SCENARIO="w4"
+DURATION=60
+OUT=""
+CLIENT_BIN=""
+SERVER_BIN=""
+UPSTREAM_RATE=3000
+REQ_BODY_MB=1
+DOWN_KB=64
+CONC=10
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --impl) IMPL="$2"; shift 2;;
+    --scenario) SCENARIO="$2"; shift 2;;
+    --duration) DURATION="$2"; shift 2;;
+    --out) OUT="$2"; shift 2;;
+    --client-bin) CLIENT_BIN="$2"; shift 2;;
+    --server-bin) SERVER_BIN="$2"; shift 2;;
+    --rate) UPSTREAM_RATE="$2"; shift 2;;
+    --body-mb) REQ_BODY_MB="$2"; shift 2;;
+    --down-kb) DOWN_KB="$2"; shift 2;;
+    --conc) CONC="$2"; shift 2;;
+    *) echo "unknown flag: $1" >&2; exit 2;;
+  esac
+done
+
+case "$SCENARIO" in
+  w1) UPSTREAM_RATE=0;      REQ_BODY_MB=0.016; DOWN_KB=4;   CONC=1;;
+  w2) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=1;;
+  w3) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  CONC=1;;
+  w4) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=10;;
+  w5) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  CONC=50;;
+  w6) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=1;;
+  w7) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=128; CONC=10;;
+esac
+
+[[ -n "$OUT" ]] || { echo "--out required" >&2; exit 2; }
+mkdir -p "$OUT"
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]:-}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# 1) fake upstream
+python3 "$ROOT/tools/bench/fake_upstream.py" \
+  --rate "$UPSTREAM_RATE" --down-kb "$DOWN_KB" \
+  --port-file "$OUT/upstream.port" > "$OUT/upstream.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 200); do [[ -s "$OUT/upstream.port" ]] && break; sleep 0.05; done
+UP_PORT=$(cat "$OUT/upstream.port")
+# 等端口真的可连（进程 bind 成功 ≠ 已经 accept）
+for _ in $(seq 1 200); do nc -z 127.0.0.1 "$UP_PORT" 2>/dev/null && break || sleep 0.05; done
+echo "upstream on 127.0.0.1:$UP_PORT"
+
+# 2) relay-server (go only for now; rust later)
+if [[ -z "$SERVER_BIN" ]]; then
+  SERVER_BIN="$ROOT/../reply9842/reply9842-server"
+fi
+if [[ ! -x "$SERVER_BIN" ]]; then
+  echo "server binary not found: $SERVER_BIN" >&2; exit 2
+fi
+CERT_DIR="$OUT/cert"; mkdir -p "$CERT_DIR"
+if [[ ! -f "$CERT_DIR/cert.pem" ]]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
+    -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
+fi
+SRV_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+HEALTH_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+SPOOL="$OUT/spool"; mkdir -p "$SPOOL"
+"$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
+  -upstream "http://127.0.0.1:$UP_PORT" -uphost localhost \
+  -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
+  -spool-dir "$SPOOL" -tmp-mb 512 -idem-mb 512 -idem-max 8000 \
+  -log "$OUT/server.jsonl" -stats "$OUT/server-stats.json" \
+  -health-addr "127.0.0.1:$HEALTH_PORT" \
+  > "$OUT/server.log" 2>&1 &
+PIDS+=($!)
+SRV_PID=$!
+for _ in $(seq 1 200); do
+  nc -z 127.0.0.1 "$SRV_PORT" 2>/dev/null && break || sleep 0.05
+done
+
+# 3) relay-client
+if [[ -z "$CLIENT_BIN" ]]; then
+  CLIENT_BIN="$ROOT/../reply9842/reply9842"
+fi
+CLI_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+"$CLIENT_BIN" serve -listen "127.0.0.1:$CLI_PORT" -server "127.0.0.1:$SRV_PORT" \
+  -server-name localhost -insecure -transport tcp \
+  -history-mb 64 -log "$OUT/client.jsonl" -stats "$OUT/client-stats.json" \
+  > "$OUT/client.log" 2>&1 &
+PIDS+=($!)
+CLI_PID=$!
+for _ in $(seq 1 200); do
+  curl -s -o /dev/null "http://127.0.0.1:$CLI_PORT/" && break || sleep 0.05
+done
+
+# 4) sampler (rss/cpu/io per second) + load
+python3 "$ROOT/tools/bench/sample.py" \
+  --pids "$SRV_PID:$CLI_PID" --out "$OUT/sample.csv" --duration "$DURATION" &
+PIDS+=($!)
+
+python3 "$ROOT/tools/bench/loadgen.py" \
+  --addr "http://127.0.0.1:$CLI_PORT" --conc "$CONC" --duration "$DURATION" \
+  --body-mb "$REQ_BODY_MB" --path /v1/messages --out "$OUT/load.jsonl"
+
+# 采样器与 loadgen 同时启动、同时结束；等它写完 sample.csv 再退出。
+SAMPLE_PID=$!
+wait "$SAMPLE_PID" 2>/dev/null || true
+sleep 1
+
+echo "done: $OUT"
