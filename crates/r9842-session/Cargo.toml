@@ -1,0 +1,14 @@
+[package]
+name = "r9842-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+r9842-wire = { path = "../r9842-wire" }
+r9842-codec = { path = "../r9842-codec" }

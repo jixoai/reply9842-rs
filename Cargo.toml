@@ -5,6 +5,7 @@ members = [
     "crates/r9842-codec",
     "crates/r9842-transport",
     "crates/r9842-history",
+    "crates/r9842-session",
 ]
 exclude = ["apps/gui"]
 
