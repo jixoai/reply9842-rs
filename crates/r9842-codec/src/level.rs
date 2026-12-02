@@ -20,6 +20,10 @@ pub enum Level {
     Delta = 6,
     /// zstd level 9: good ratio with bounded memory.
     Better = 9,
+    /// zstd level 12: body level for the 2–8 MiB range.
+    ///
+    /// This mirrors the Go reference implementation's `PickLevel` middle tier.
+    Balanced = 12,
     /// zstd level 19: best ratio, much slower.
     Best = 19,
 }
@@ -40,19 +44,19 @@ impl From<Level> for i32 {
 
 /// Picks the compression level for a plain request/response body.
 ///
-/// Mirrors the Go reference implementation's size policy within this crate's
-/// semantic scale:
+/// Mirrors the Go reference implementation's `PickLevel` exactly:
 ///
 /// - `len <= 2 MiB` → [`Level::Best`] (19)
+/// - `len <= 8 MiB` → [`Level::Balanced`] (12)
 /// - larger → [`Level::Better`] (9)
 ///
-/// The Go reference uses level 12 for the 2–8 MiB range and level 9 above;
-/// level 12 is not in [`Level`], so both ranges use 9 here. The choice only
-/// affects size and CPU time, never decodability.
+/// The choice only affects compressed size and CPU time, never decodability.
 #[must_use]
 pub const fn pick_body_level(len: usize) -> Level {
     if len <= 2 * 1024 * 1024 {
         Level::Best
+    } else if len <= 8 * 1024 * 1024 {
+        Level::Balanced
     } else {
         Level::Better
     }
