@@ -4,6 +4,7 @@ use bytes::Bytes;
 
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::FrameType;
+use crate::limits::DecodeLimits;
 use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
@@ -27,7 +28,10 @@ impl EncodePayload for Ping {
 impl DecodePayload for Ping {
     const FRAME_TYPE: FrameType = FrameType::Ping;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let nonce = reader.u64()?;
         reader.finish()?;
@@ -55,7 +59,10 @@ impl EncodePayload for Pong {
 impl DecodePayload for Pong {
     const FRAME_TYPE: FrameType = FrameType::Pong;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let nonce = reader.u64()?;
         reader.finish()?;
@@ -87,7 +94,10 @@ impl EncodePayload for Cancel {
 impl DecodePayload for Cancel {
     const FRAME_TYPE: FrameType = FrameType::Cancel;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let keep_upstream_byte = reader.u8()?;

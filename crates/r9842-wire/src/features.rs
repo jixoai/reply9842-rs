@@ -189,10 +189,12 @@ define_bits! {
 
 define_bits! {
     /// Per-response flags (`RESPONSE_HEAD.flags`).
-    pub struct ResponseFlags {
-        /// 0x01 `COMPRESSED`: chunk payloads form one zstd stream.
-        COMPRESSED = 0x01,
-    }
+    ///
+    /// Reserved in v3: every bit must be zero. Response compression is
+    /// described solely by [`ResponseEncoding`] in `RESPONSE_HEAD.encoding`.
+    /// The type preserves unknown bits for forward compatibility, but the
+    /// `RESPONSE_HEAD` codec rejects any non-zero value.
+    pub struct ResponseFlags {}
 }
 
 define_bits! {
@@ -217,6 +219,7 @@ define_bits! {
 /// Request body encoding (`REQUEST.encoding`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum RequestEncoding {
     /// 0: identity, body is sent as-is.
     Identity = 0,
@@ -246,12 +249,16 @@ impl RequestEncoding {
 }
 
 /// Response body encoding (`RESPONSE_HEAD.encoding`).
+///
+/// This is the single authority for response compression; there is no
+/// duplicate `COMPRESSED` flag in v3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum ResponseEncoding {
     /// 0: identity.
     Identity = 0,
-    /// 1: zstd stream (used together with `COMPRESSED`).
+    /// 1: the concatenated chunk payloads form one zstd stream.
     Zstd = 1,
 }
 
@@ -276,6 +283,7 @@ impl ResponseEncoding {
 /// Authentication mode advertised by the server (`HELLO_ACK.auth_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum AuthMode {
     /// 0: anonymous access is allowed (loopback/trusted deployments).
     Anonymous = 0,
@@ -335,7 +343,8 @@ mod tests {
         assert_eq!(RequestFlags::RESUME_ENABLED.bits(), 0x02);
         assert_eq!(RequestFlags::IDEMPOTENT_REPLAY.bits(), 0x04);
         assert_eq!(RequestFlags::STREAM_EXPECTED.bits(), 0x08);
-        assert_eq!(ResponseFlags::COMPRESSED.bits(), 0x01);
+        assert_eq!(ResponseFlags::NONE.bits(), 0);
+        assert_eq!(ResponseFlags::from_bits(0xffff_ffff).bits(), 0xffff_ffff);
         assert_eq!(ResumeFlags::ACCEPT_DOWN_ZSTD.bits(), 0x01);
         assert_eq!(ResumeInfoFlags::COMPRESSED.bits(), 0x01);
         assert_eq!(ResumeInfoFlags::COMPLETE.bits(), 0x02);

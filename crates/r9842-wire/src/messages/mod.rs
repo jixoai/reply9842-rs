@@ -21,6 +21,7 @@ use bytes::Bytes;
 
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{Frame, FrameType};
+use crate::limits::DecodeLimits;
 
 /// A typed frame payload that can be encoded as a whole frame.
 pub trait EncodePayload {
@@ -29,48 +30,106 @@ pub trait EncodePayload {
 
     /// Encodes only the payload bytes (without the 10-byte frame header).
     ///
+    /// Implementations perform the same value-domain checks as decoding, so a
+    /// successfully encoded payload can always be decoded again by a peer with
+    /// the same limits.
+    ///
     /// # Errors
     ///
-    /// Returns an error for values that cannot be represented on the wire
-    /// (oversized string/blob/header fields, forbidden header bytes).
+    /// Returns an error for values that cannot be represented on the wire or
+    /// violate a v3 value range (oversized fields, invalid status/version,
+    /// invalid HTTP method/path, forbidden header bytes, broken resume
+    /// invariants).
     fn encode_payload(&self) -> Result<Bytes, EncodeError>;
 
     /// Encodes the payload and wraps it in a [`Frame`] of the correct type.
     ///
     /// # Errors
     ///
-    /// Same as [`EncodePayload::encode_payload`].
+    /// Same as [`EncodePayload::encode_payload`], plus
+    /// [`EncodeError::PayloadTooLarge`] if the payload exceeds the u32 frame
+    /// length field.
     fn to_frame(&self) -> Result<Frame, EncodeError> {
-        Ok(Frame::new(Self::FRAME_TYPE, self.encode_payload()?))
+        let payload = self.encode_payload()?;
+        let len = payload.len();
+        if u32::try_from(len).is_err() {
+            return Err(EncodeError::PayloadTooLarge { len });
+        }
+        Ok(Frame::new(Self::FRAME_TYPE, payload))
     }
 }
 
 /// A typed frame payload that can be decoded from a whole frame.
+///
+/// [`DecodePayload::decode_payload`] and [`DecodePayload::from_frame`] apply
+/// [`DecodeLimits::default`]: a 256 KiB header block and 1024 header lines.
+/// Use the `*_with_limits` variants to tighten the limits.
 pub trait DecodePayload: Sized {
     /// Frame type carried by this payload.
     const FRAME_TYPE: FrameType;
 
-    /// Decodes a payload from its frame payload bytes.
+    /// Decodes a payload from its frame payload bytes with explicit limits.
     ///
     /// # Errors
     ///
     /// Rejects truncated or malformed fields, invalid UTF-8, invalid header
-    /// blocks and trailing bytes in fixed-layout payloads.
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError>;
+    /// blocks, values outside the v3 ranges, violated structural invariants
+    /// and trailing bytes in fixed-layout payloads.
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError>;
 
-    /// Decodes a payload from a frame, checking the frame type first.
+    /// Decodes a payload from its frame payload bytes with the default
+    /// [`DecodeLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`DecodePayload::decode_payload_with_limits`].
+    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_payload_with_limits(payload, &DecodeLimits::default())
+    }
+
+    /// Decodes a payload from a [`Bytes`] payload, allowing implementations to
+    /// slice large variable-length fields (request body, response chunk)
+    /// without copying.
+    ///
+    /// The default implementation delegates to
+    /// [`DecodePayload::decode_payload_with_limits`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`DecodePayload::decode_payload_with_limits`].
+    fn decode_payload_bytes(payload: &Bytes, limits: &DecodeLimits) -> Result<Self, DecodeError> {
+        Self::decode_payload_with_limits(payload, limits)
+    }
+
+    /// Decodes a payload from a frame with explicit limits, checking the frame
+    /// type first.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::UnexpectedFrameType`] for a different frame type,
-    /// otherwise the same errors as [`DecodePayload::decode_payload`].
-    fn from_frame(frame: &Frame) -> Result<Self, DecodeError> {
+    /// otherwise the same errors as
+    /// [`DecodePayload::decode_payload_with_limits`].
+    fn from_frame_with_limits(frame: &Frame, limits: &DecodeLimits) -> Result<Self, DecodeError> {
         if frame.frame_type != Self::FRAME_TYPE {
             return Err(DecodeError::UnexpectedFrameType {
                 expected: Self::FRAME_TYPE,
                 actual: frame.frame_type,
             });
         }
-        Self::decode_payload(&frame.payload)
+        Self::decode_payload_bytes(&frame.payload, limits)
+    }
+
+    /// Decodes a payload from a frame with the default [`DecodeLimits`],
+    /// checking the frame type first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::UnexpectedFrameType`] for a different frame type,
+    /// otherwise the same errors as [`DecodePayload::decode_payload`].
+    fn from_frame(frame: &Frame) -> Result<Self, DecodeError> {
+        Self::from_frame_with_limits(frame, &DecodeLimits::default())
     }
 }

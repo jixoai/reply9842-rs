@@ -6,6 +6,7 @@ use crate::frame::FrameType;
 
 /// A header name or value cannot be represented on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HeaderError {
     /// The header name is empty; a line would start with `:`.
     #[error("header name is empty")]
@@ -13,12 +14,31 @@ pub enum HeaderError {
     /// The header name contains `:`, which would make the line ambiguous.
     #[error("header name contains ':'")]
     ColonInName,
-    /// A header part contains one of the forbidden bytes CR, LF or NUL.
+    /// A header part contains a byte that is forbidden there: CR, LF, NUL,
+    /// another C0 control (HTAB is allowed in values) or DEL.
     #[error("header {part} contains forbidden byte {byte:#04x}")]
     ForbiddenByte {
         /// Which part of the header contained the byte.
         part: HeaderPart,
         /// The offending byte.
+        byte: u8,
+    },
+    /// The header name contains a byte outside the RFC 9110 token set.
+    ///
+    /// Leading whitespace, non-ASCII bytes and other separators are rejected
+    /// so a re-encoded line cannot be parsed as an obs-fold continuation.
+    #[error("header name contains non-token byte {byte:#04x}")]
+    InvalidNameByte {
+        /// The offending byte.
+        byte: u8,
+    },
+    /// The header value begins with SP or HTAB.
+    ///
+    /// Such a value would look like an obs-fold continuation line when the
+    /// header is forwarded as HTTP/1.1.
+    #[error("header value begins with whitespace byte {byte:#04x}")]
+    LeadingWhitespace {
+        /// The offending leading byte.
         byte: u8,
     },
     /// A header line has no `:` separator.
@@ -63,6 +83,7 @@ impl fmt::Display for HeaderPart {
 
 /// Errors produced while encoding a wire value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum EncodeError {
     /// A raw frame payload is longer than the u32 length field can express.
     #[error("frame payload is {len} bytes, exceeding the u32 wire limit")]
@@ -90,6 +111,26 @@ pub enum EncodeError {
         /// Observed body length.
         len: usize,
     },
+    /// A field value is outside the range allowed by the specification.
+    #[error("invalid value {value} for field `{field}`")]
+    InvalidValue {
+        /// Logical field name used in diagnostics.
+        field: &'static str,
+        /// The rejected value.
+        value: i64,
+    },
+    /// A `HELLO`/`HELLO_ACK` protocol version is not 3.
+    #[error("unsupported protocol version {0}")]
+    UnsupportedProtocolVersion(u16),
+    /// A `RESUME_INFO` field combination violates the v3 invariants.
+    #[error("invalid resume info: {reason}")]
+    InvalidResumeInfo {
+        /// Human-readable description of the violated invariant.
+        reason: &'static str,
+    },
+    /// A `REQUEST` violates a structural or HTTP-syntax invariant.
+    #[error("invalid request: {0}")]
+    InvalidRequest(#[from] RequestStructureError),
     /// A header name or value cannot be encoded.
     #[error(transparent)]
     Header(#[from] HeaderError),
@@ -97,6 +138,7 @@ pub enum EncodeError {
 
 /// Errors produced while decoding a wire value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// The input ended before the complete 10-byte frame header.
     #[error("input has {available} bytes, fewer than the 10-byte frame header")]
@@ -204,14 +246,62 @@ pub enum DecodeError {
         /// Declared length.
         len: u64,
     },
+    /// The declared header block length exceeds the configured limit.
+    ///
+    /// This is checked against the u32 length prefix before the block is
+    /// sliced, parsed or allocated.
+    #[error("header block declares {len} bytes, exceeding the configured maximum {max}")]
+    HeaderBlockTooLarge {
+        /// Declared block length.
+        len: u32,
+        /// Configured maximum.
+        max: u32,
+    },
+    /// The header block contains more lines than the configured maximum.
+    #[error("header block has more than {max} header lines")]
+    TooManyHeaders {
+        /// Configured maximum line count.
+        max: u32,
+    },
+    /// A `REQUEST` violates a structural or HTTP-syntax invariant.
+    #[error("invalid request: {0}")]
+    InvalidRequest(#[from] RequestStructureError),
+    /// `RESPONSE_HEAD.flags` is reserved and must be zero in v3.
+    #[error("RESPONSE_HEAD reserved flags must be zero, got {bits:#010x}")]
+    ReservedFlagsNonZero {
+        /// The non-zero flag bits that were read.
+        bits: u32,
+    },
+    /// `RESUME_INFO` carries headers although its status is 0.
+    #[error("RESUME_INFO with status 0 must not carry headers")]
+    ResumeInfoHeadersWithoutStatus,
+    /// `RESUME_INFO` is marked COMPLETE although its status is 0.
+    #[error("RESUME_INFO with status 0 must not be COMPLETE")]
+    ResumeInfoCompleteWithoutStatus,
+}
+
+impl DecodeError {
+    /// Whether the input is a valid prefix of a frame that is not complete yet.
+    ///
+    /// This is `true` for [`DecodeError::TruncatedHeader`] and
+    /// [`DecodeError::TruncatedPayload`]. A streaming reader should retain the
+    /// buffered bytes and retry after reading more; every other error is fatal
+    /// for the current input.
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool {
+        matches!(
+            self,
+            Self::TruncatedHeader { .. } | Self::TruncatedPayload { .. }
+        )
+    }
 }
 
 /// Protocol error code (wire `ERROR.code`, u16).
 ///
 /// Unknown values are preserved as [`ErrorCode::Unknown`] so a decoder can
-/// forward new server codes without failing the connection. Unknown codes are
-/// treated as non-retryable.
+/// forward new server codes without failing the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ErrorCode {
     /// 1001 `BAD_FRAME`: malformed frame, bad lengths, invalid UTF-8.
     BadFrame,
@@ -312,7 +402,11 @@ impl ErrorCode {
 
     /// Whether the specification marks this code as retryable.
     ///
-    /// Unknown codes are not retryable.
+    /// This is only the **default** used when constructing an
+    /// [`ErrorFrame`](crate::ErrorFrame). After decoding, the wire
+    /// `retryable` byte is authoritative; use
+    /// [`ErrorFrame::is_retryable`](crate::ErrorFrame::is_retryable) instead.
+    /// Unknown codes are not retryable by default.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
         matches!(
@@ -349,10 +443,12 @@ impl fmt::Display for ErrorCode {
 
 /// A [`Request`](crate::Request) violates a v3 structural invariant.
 ///
-/// These are the only request checks this crate performs. Feature negotiation,
-/// method/path syntax, hop-by-hop filtering and body/hash verification are
-/// semantics owned by upper layers.
+/// These are the request checks this crate performs. Feature negotiation,
+/// hop-by-hop filtering and body/hash verification are semantics owned by
+/// upper layers. Method and path use the HTTP syntax rules from
+/// `docs/wire-v3.md` §4.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RequestStructureError {
     /// `request_id` is zero; the specification requires a non-zero id.
     #[error("request_id must be non-zero")]
@@ -366,4 +462,13 @@ pub enum RequestStructureError {
     /// A non-delta encoding carried a base body hash.
     #[error("base_id must be all-zero unless encoding=dcz2")]
     UnexpectedDeltaBase,
+    /// `method` is empty or contains a byte outside the RFC 9110 token set.
+    #[error("method must be a non-empty RFC 9110 token")]
+    InvalidMethod,
+    /// `path` is not origin-form or contains a forbidden byte.
+    ///
+    /// A valid path starts with `/` and contains no SP, HTAB, CR, LF, other C0
+    /// control, DEL or `#`.
+    #[error("path must be origin-form starting with '/' and contain no SP/CTL/DEL/'#'")]
+    InvalidPath,
 }

@@ -29,6 +29,15 @@
 //! `HELLO_ACK.auth_mode` must be 0 or 1, and a response `body_len` below −1 is
 //! rejected. Unknown feature and flag bits are preserved for forward
 //! compatibility.
+//!
+//! # Default decode limits
+//!
+//! [`DecodePayload::decode_payload`], [`Reader::headers`],
+//! [`decode_headers`] and every other convenience decoder apply
+//! [`DecodeLimits::default`]: at most 32 MiB of frame payload, a 256 KiB
+//! header block and 1024 header lines. Header limits are compared with the
+//! declared u32 length before any parsed representation is allocated. Use the
+//! `*_with_limits` entry points to tighten (or deliberately relax) the limits.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -36,6 +45,7 @@ pub mod error;
 pub mod features;
 pub mod frame;
 pub mod headers;
+pub mod limits;
 pub mod messages;
 pub mod primitives;
 
@@ -48,8 +58,15 @@ pub use features::{
     AuthMode, Feature, RequestEncoding, RequestFlags, ResponseEncoding, ResponseFlags, ResumeFlags,
     ResumeInfoFlags,
 };
-pub use frame::{Frame, FrameType};
-pub use headers::{Header, Headers, decode_headers, decode_headers_prefix, encode_headers};
+pub use frame::{Frame, FrameDirection, FrameType};
+pub use headers::{
+    Header, Headers, decode_headers, decode_headers_prefix, decode_headers_prefix_with_limits,
+    decode_headers_with_limits, encode_headers,
+};
+pub use limits::{
+    DEFAULT_MAX_FRAME, DEFAULT_MAX_HEADER_BLOCK, DEFAULT_MAX_HEADER_COUNT,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_RESUME_TTL_SECS, DecodeLimits, Limits,
+};
 pub use messages::{
     Cancel, DecodePayload, DeltaMiss, EncodePayload, ErrorFrame, Hello, HelloAck, Ping, Pong,
     Request, ResponseChunk, ResponseEnd, ResponseHead, Resume, ResumeInfo,
@@ -64,9 +81,3 @@ pub const WIRE_VERSION: u8 = 3;
 
 /// Protocol version carried inside `HELLO` and `HELLO_ACK` (u16).
 pub const PROTOCOL_VERSION: u16 = 3;
-
-/// Default maximum frame payload: 32 MiB (33,554,432 bytes).
-///
-/// The value is also the document's default `max_frame`; deployments may
-/// negotiate a smaller limit in `HELLO`/`HELLO_ACK`.
-pub const DEFAULT_MAX_FRAME: u32 = 32 * 1024 * 1024;

@@ -6,6 +6,7 @@ use crate::PROTOCOL_VERSION;
 use crate::error::{DecodeError, EncodeError};
 use crate::features::{AuthMode, Feature};
 use crate::frame::FrameType;
+use crate::limits::DecodeLimits;
 use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
@@ -28,6 +29,11 @@ impl EncodePayload for Hello {
     const FRAME_TYPE: FrameType = FrameType::Hello;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(EncodeError::UnsupportedProtocolVersion(
+                self.protocol_version,
+            ));
+        }
         let mut writer = Writer::new();
         writer.u16(self.protocol_version);
         writer.str16("hello.client", &self.client)?;
@@ -41,7 +47,10 @@ impl EncodePayload for Hello {
 impl DecodePayload for Hello {
     const FRAME_TYPE: FrameType = FrameType::Hello;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let protocol_version = reader.u16()?;
         if protocol_version != PROTOCOL_VERSION {
@@ -85,6 +94,11 @@ impl EncodePayload for HelloAck {
     const FRAME_TYPE: FrameType = FrameType::HelloAck;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(EncodeError::UnsupportedProtocolVersion(
+                self.protocol_version,
+            ));
+        }
         let mut writer = Writer::new();
         writer.u16(self.protocol_version);
         writer.u32(self.features.bits());
@@ -100,7 +114,10 @@ impl EncodePayload for HelloAck {
 impl DecodePayload for HelloAck {
     const FRAME_TYPE: FrameType = FrameType::HelloAck;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let protocol_version = reader.u16()?;
         if protocol_version != PROTOCOL_VERSION {
