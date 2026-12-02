@@ -6,6 +6,7 @@ members = [
     "crates/r9842-transport",
     "crates/r9842-history",
     "crates/r9842-session",
+    "crates/r9842-client",
 ]
 exclude = ["apps/gui"]
 
@@ -31,6 +32,9 @@ rustls-pemfile = "2"
 webpki-roots = "1"
 tracing = "0.1"
 hex = "0.4"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [profile.release]
 lto = "thin"

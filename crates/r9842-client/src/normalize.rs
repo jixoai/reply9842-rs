@@ -1,0 +1,394 @@
+//! Request normalization: target validation, header filtering, body limits.
+//!
+//! Two jobs:
+//!
+//! 1. Turn a locally received HTTP request into a wire-v3 `REQUEST` candidate:
+//!    origin-form path, validated method/path syntax, hop-by-hop headers
+//!    stripped, `Host` replaced by the configured upstream authority, duplicate
+//!    header lines preserved in order.
+//! 2. Enforce limits that protect the client and the tunnel: a 32 MiB body cap,
+//!    rejection of absolute-form request targets, and rejection of a client
+//!    `Host` that contradicts the configured tunnel authority.
+//!
+//! The header filter is deliberately explicit: in addition to the fixed list,
+//! every header named by a `Connection` value is dropped, which is what
+//! RFC 9110 §7.6.1 requires.
+
+use r9842_wire::{Header, Headers, Request};
+
+use crate::target::Target;
+
+/// Maximum request body buffered for one downstream request (32 MiB).
+pub const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+
+/// Headers the proxy owns and never forwards (`docs/wire-v3.md` §2).
+///
+/// `Content-Length` is in the list because body framing belongs to the
+/// server; `Host` is replaced rather than merely dropped so the upstream
+/// authority is explicit.
+pub const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+];
+
+/// A normalized request, ready to become a wire `REQUEST` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedRequest {
+    /// Method as a validated RFC 9110 token.
+    pub method: String,
+    /// Origin-form path including query.
+    pub path: String,
+    /// Filtered headers with `Host` replaced.
+    pub headers: Headers,
+    /// Plaintext body.
+    pub body: Vec<u8>,
+    /// `Content-Type` of the request body, if the client sent one.
+    pub content_type: Option<String>,
+}
+
+/// Why a downstream request was rejected before any tunnel work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    /// The target was not origin-form (`http://...`, `host:port`, `*`).
+    AbsoluteForm {
+        /// The offending target.
+        target: String,
+    },
+    /// The client `Host` does not match the configured tunnel authority.
+    HostMismatch {
+        /// Host the client sent.
+        got: String,
+        /// Authority the tunnel owns.
+        expected: String,
+    },
+    /// The body exceeded [`MAX_REQUEST_BODY`].
+    BodyTooLarge {
+        /// Declared or observed size in bytes.
+        size: u64,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// The method or path is not valid v3 HTTP syntax.
+    InvalidSyntax {
+        /// Human-readable description.
+        message: String,
+    },
+}
+
+impl Rejection {
+    /// Local HTTP status code used to answer this rejection.
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        match self {
+            Self::BodyTooLarge { .. } => 413,
+            Self::AbsoluteForm { .. } | Self::HostMismatch { .. } | Self::InvalidSyntax { .. } => {
+                400
+            }
+        }
+    }
+
+    /// Human-readable reason written into the local error response.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::AbsoluteForm { target } => {
+                format!("absolute-form request target rejected: {target}")
+            }
+            Self::HostMismatch { got, expected } => {
+                format!("client Host {got:?} does not match tunnel authority {expected:?}")
+            }
+            Self::BodyTooLarge { size, limit } => {
+                format!("request body of {size} bytes exceeds the {limit}-byte limit")
+            }
+            Self::InvalidSyntax { message } => message.clone(),
+        }
+    }
+}
+
+/// Who owns the `Host` decision.
+#[derive(Debug, Clone)]
+pub struct Normalizer {
+    upstream_host: String,
+}
+
+impl Normalizer {
+    /// Creates a normalizer for the configured upstream authority.
+    pub fn new(upstream_host: impl Into<String>) -> Self {
+        Self {
+            upstream_host: upstream_host.into(),
+        }
+    }
+
+    /// The `Host` value this normalizer always emits.
+    #[must_use]
+    pub fn upstream_host(&self) -> &str {
+        &self.upstream_host
+    }
+
+    /// Validates the target/method and filters headers.
+    ///
+    /// Steps, in order:
+    /// 1. reject absolute-form/authority-form/asterisk targets;
+    /// 2. reject a client `Host` that contradicts the configured authority
+    ///    (accepting case-insensitive equality and the tunnel port omitted);
+    /// 3. strip hop-by-hop headers, including tokens listed by `Connection`;
+    /// 4. replace `Host` with the configured authority;
+    /// 5. validate method/path with [`Request::validate_http_syntax`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] describing the first violated rule.
+    pub fn normalize(
+        &self,
+        method: &str,
+        target: &Target,
+        headers: &Headers,
+        body: Vec<u8>,
+    ) -> Result<NormalizedRequest, Rejection> {
+        if !target.is_origin_form() {
+            return Err(Rejection::AbsoluteForm {
+                target: target.as_str().to_owned(),
+            });
+        }
+        if let Some(host) = headers.get("Host") {
+            if !host_matches(host, &self.upstream_host) {
+                return Err(Rejection::HostMismatch {
+                    got: host.to_owned(),
+                    expected: self.upstream_host.clone(),
+                });
+            }
+        }
+        let filtered = filter_headers(headers, &self.upstream_host);
+
+        let request = Request {
+            request_id: 1,
+            idem_key: [1u8; 32],
+            result_id: [0u8; 32],
+            base_id: [0u8; 32],
+            flags: r9842_wire::RequestFlags::NONE,
+            encoding: r9842_wire::RequestEncoding::Identity,
+            method: method.to_owned(),
+            path: target.as_str().to_owned(),
+            headers: filtered.clone(),
+            body: bytes::Bytes::new(),
+        };
+        request
+            .validate_http_syntax()
+            .map_err(|error| Rejection::InvalidSyntax {
+                message: error.to_string(),
+            })?;
+
+        let content_type = filtered.get("content-type").map(ToOwned::to_owned);
+        Ok(NormalizedRequest {
+            method: method.to_owned(),
+            path: target.as_str().to_owned(),
+            headers: filtered,
+            body,
+            content_type,
+        })
+    }
+}
+
+/// Whether a client `Host` is acceptable for the configured authority.
+///
+/// Exact case-insensitive match, or the same host with the configured port
+/// omitted (browsers routinely drop a default port). A bare host naming a
+/// *different* authority is rejected.
+#[must_use]
+pub fn host_matches(client_host: &str, upstream_host: &str) -> bool {
+    let got = client_host.trim();
+    if got.eq_ignore_ascii_case(upstream_host) {
+        return true;
+    }
+    let expected_host = upstream_host
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(upstream_host);
+    got.eq_ignore_ascii_case(expected_host)
+}
+
+/// Strips hop-by-hop headers and replaces `Host`.
+///
+/// Duplicate header lines keep their relative order: filtering is a retain over
+/// a flat list, never a map round-trip.
+#[must_use]
+pub fn filter_headers(headers: &Headers, upstream_host: &str) -> Headers {
+    // RFC 9110 §7.6.1: `Connection` also lists hop-by-hop header names.
+    let mut connection_tokens: Vec<String> = Vec::new();
+    for value in headers.get_all("connection") {
+        for token in value.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                connection_tokens.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut out = Headers::with_capacity(headers.len());
+    for header in headers.iter() {
+        let name = header.name.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&name.as_str()) || name == "host" {
+            continue;
+        }
+        if connection_tokens.iter().any(|token| token == &name) {
+            continue;
+        }
+        out.push_header(Header::new(header.name.clone(), header.value.clone()));
+    }
+    out.push("Host", upstream_host);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> Headers {
+        let mut headers = Headers::new();
+        for (name, value) in pairs {
+            headers.push(*name, *value);
+        }
+        headers
+    }
+
+    #[test]
+    fn strips_hop_by_hop_and_replaces_host() {
+        let input = headers(&[
+            ("Host", "magpie.aiweb.xin:28443"),
+            ("Connection", "keep-alive, x-noise"),
+            ("Keep-Alive", "timeout=5"),
+            ("X-Noise", "1"),
+            ("Content-Length", "3"),
+            ("Transfer-Encoding", "chunked"),
+            ("Proxy-Authorization", "secret"),
+            ("TE", "trailers"),
+            ("Trailer", "x-t"),
+            ("Upgrade", "h2"),
+            ("Content-Type", "application/json"),
+        ]);
+        let filtered = filter_headers(&input, "magpie.aiweb.xin:28443");
+        let names: Vec<String> = filtered
+            .iter()
+            .map(|header| header.name.to_ascii_lowercase())
+            .collect();
+        for hop in [
+            "connection",
+            "keep-alive",
+            "x-noise",
+            "content-length",
+            "transfer-encoding",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "upgrade",
+        ] {
+            assert!(
+                !names.contains(&hop.to_owned()),
+                "{hop} was forwarded: {names:?}"
+            );
+        }
+        assert_eq!(names, vec!["content-type", "host"]);
+        assert_eq!(filtered.get("host"), Some("magpie.aiweb.xin:28443"));
+    }
+
+    #[test]
+    fn duplicate_headers_keep_order() {
+        let input = headers(&[
+            ("X-Multi", "one"),
+            ("Accept", "a"),
+            ("X-Multi", "two"),
+            ("X-Multi", "three"),
+        ]);
+        let filtered = filter_headers(&input, "h:1");
+        let values: Vec<&str> = filtered.get_all("x-multi").collect();
+        assert_eq!(values, ["one", "two", "three"]);
+        assert_eq!(filtered.get("host"), Some("h:1"));
+    }
+
+    #[test]
+    fn host_matching_rules() {
+        assert!(host_matches(
+            "magpie.aiweb.xin:28443",
+            "magpie.aiweb.xin:28443"
+        ));
+        assert!(host_matches("MAGPIE.aiweb.xin", "magpie.aiweb.xin:28443"));
+        assert!(!host_matches(
+            "evil.example:28443",
+            "magpie.aiweb.xin:28443"
+        ));
+        assert!(!host_matches(
+            "magpie.aiweb.xin:1",
+            "magpie.aiweb.xin:28443"
+        ));
+    }
+
+    #[test]
+    fn rejects_absolute_form_and_bad_syntax() {
+        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        for target in ["http://evil/x", "https://evil/x", "*", "host:443"] {
+            let rejected = normalizer
+                .normalize("GET", &Target::parse(target), &Headers::new(), Vec::new())
+                .unwrap_err();
+            assert!(matches!(rejected, Rejection::AbsoluteForm { .. }));
+            assert_eq!(rejected.status(), 400);
+        }
+        let rejected = normalizer
+            .normalize("GE T", &Target::parse("/x"), &Headers::new(), Vec::new())
+            .unwrap_err();
+        assert!(matches!(rejected, Rejection::InvalidSyntax { .. }));
+        // A space in the target cannot come out of hyper, but a control byte
+        // can: both are absolute-form rejections by the origin-form rule.
+        let rejected = normalizer
+            .normalize(
+                "GET",
+                &Target::parse("/has\u{7f}"),
+                &Headers::new(),
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(rejected, Rejection::AbsoluteForm { .. }));
+    }
+
+    #[test]
+    fn rejects_spoofed_host() {
+        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let rejected = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages"),
+                &headers(&[("Host", "other.example:28443")]),
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(rejected, Rejection::HostMismatch { .. }));
+    }
+
+    #[test]
+    fn accepts_normal_request_and_extracts_content_type() {
+        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalized = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages?beta=true"),
+                &headers(&[
+                    ("Host", "magpie.aiweb.xin"),
+                    ("Content-Type", "application/json"),
+                ]),
+                b"{}".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(normalized.path, "/v1/messages?beta=true");
+        assert_eq!(normalized.content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            normalized.headers.get("host"),
+            Some("magpie.aiweb.xin:28443")
+        );
+    }
+}

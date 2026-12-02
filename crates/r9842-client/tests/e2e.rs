@@ -1,0 +1,518 @@
+//! End-to-end tests against a fake TLS tunnel server on loopback.
+//!
+//! Every test binds port 0, stops the fake server and the client listener at
+//! the end, and asserts the port is no longer accepting connections.
+
+mod common;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use r9842_client::config::FeaturePolicy;
+use r9842_client::events::{Event, EventSink, Record};
+use r9842_client::{Client, Config, RouteConfig, TransportKind};
+use r9842_wire::{Header, Headers};
+use tokio::sync::Mutex;
+
+use common::{FakeServer, RawResponse, Response, Step, assert_port_closed, raw_http};
+
+/// Collects events for assertions.
+#[derive(Default)]
+struct CollectSink {
+    events: Mutex<Vec<Event>>,
+}
+
+impl CollectSink {
+    async fn snapshot(&self) -> Vec<Event> {
+        self.events.lock().await.clone()
+    }
+}
+
+impl EventSink for CollectSink {
+    fn emit(&self, event: Event) {
+        // `try_lock` keeps the sink non-blocking as the contract requires; a
+        // contended lock drops the event, which tests tolerate because they
+        // assert on the terminal record, not on every byte event.
+        if let Ok(mut events) = self.events.try_lock() {
+            events.push(event);
+        }
+    }
+}
+
+fn routes_for(server: SocketAddr) -> Vec<RouteConfig> {
+    vec![RouteConfig {
+        insecure: true,
+        ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))
+    }]
+}
+
+fn config_for(server: SocketAddr, features: FeaturePolicy, routes: Vec<RouteConfig>) -> Config {
+    Config {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        server: format!("localhost:{}", server.port()),
+        server_name: Some("localhost".to_owned()),
+        auth_token: None,
+        transport: TransportKind::Tcp,
+        features,
+        history_dir: Default::default(),
+        history_bytes: 0,
+        routes,
+        secrets: Arc::new(|| None),
+    }
+}
+
+#[tokio::test]
+async fn identity_response_streams_to_the_downstream() {
+    let server = FakeServer::start(|_| {
+        vec![Step::Respond(Response::ok(vec![
+            Bytes::from_static(b"alpha"),
+            Bytes::from_static(b"beta"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"alphabeta");
+
+    let events = sink.snapshot().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Headed { status: 200, .. })),
+        "missing Headed event: {events:?}"
+    );
+    let completed: Vec<&Record> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Completed { record } => Some(record),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1, "missing Completed event: {events:?}");
+    let record = completed[0];
+    assert_eq!(record.status, 200);
+    assert_eq!(record.down_raw, 9);
+    assert_eq!(record.route, "route-a");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1);
+    let request = &snapshot.requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(&request.body[..], b"{}");
+    // `Host` is owned by the configured tunnel authority, never the client's
+    // value; the client sent `localhost` without a port, and the tunnel gets
+    // the full `server` authority.
+    assert_eq!(
+        request.headers.get("host"),
+        Some(format!("localhost:{}", server.addr.port()).as_str())
+    );
+    assert_ne!(request.idem_key, [0u8; 32]);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn hop_by_hop_headers_are_stripped_and_duplicates_preserved() {
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Connection: keep-alive, x-drop-me\r\n\
+         Keep-Alive: timeout=5\r\n\
+         X-Drop-Me: gone\r\n\
+         Proxy-Authorization: secret\r\n\
+         TE: trailers\r\n\
+         Trailer: x-t\r\n\
+         Upgrade: h2\r\n\
+         X-Multi: one\r\n\
+         X-Multi: two\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 2\r\n\
+         \r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+
+    let snapshot = server.snapshot();
+    let headers = &snapshot.requests[0].headers;
+    let names: Vec<String> = headers
+        .iter()
+        .map(|header| header.name.to_ascii_lowercase())
+        .collect();
+    for hop in [
+        "connection",
+        "keep-alive",
+        "x-drop-me",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "upgrade",
+        "content-length",
+    ] {
+        assert!(
+            !names.contains(&hop.to_owned()),
+            "{hop} forwarded: {names:?}"
+        );
+    }
+    assert_eq!(names, vec!["x-multi", "x-multi", "content-type", "host"]);
+    assert_eq!(
+        headers.get("host"),
+        Some(format!("localhost:{}", server.addr.port()).as_str()),
+        "Host must be the tunnel authority, not the client value"
+    );
+    let values: Vec<&str> = headers.get_all("x-multi").collect();
+    assert_eq!(values, ["one", "two"]);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn absolute_form_targets_are_rejected() {
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response: RawResponse = raw_http(
+        handle.local_addr(),
+        "POST http://evil.example/v1/messages HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 400, "raw: {:?}", response.raw);
+    assert!(
+        server.snapshot().requests.is_empty(),
+        "tunnel must not see an absolute-form request"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_body_gets_413_and_never_reaches_the_tunnel() {
+    let server = FakeServer::start(|_| vec![])
+        .await
+        .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    // 32 MiB + 1 byte; sent in one chunk so hyper sees a Content-Length over
+    // the cap before reading the whole body.
+    let limit = r9842_client::MAX_REQUEST_BODY;
+    let body = vec![b'x'; limit + 1];
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body),
+    );
+    let response = raw_http(handle.local_addr(), &request)
+        .await
+        .expect("request completes");
+    assert_eq!(response.status, 413, "raw: {:?}", response.raw);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dropped_connection_sends_cancel_and_reports_failure() {
+    // A head claiming 7 bytes while only 7 are sent without END: the downstream
+    // sees a truncated body.
+    let mut head = Response::ok(vec![]).head;
+    head.body_len = 7;
+    let server = FakeServer::start(move |_| {
+        vec![Step::HoldForCancel(
+            head.clone(),
+            vec![Bytes::from_static(b"partial")],
+        )]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            routes_for(server.addr),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    // Read a bounded prefix and hang up: the body is truncated, which must
+    // produce CANCEL(keep_upstream=1).
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .expect("write request");
+    let mut prefix = vec![0u8; 4096];
+    let _ = stream.read(&mut prefix).await;
+    drop(stream);
+
+    // The fake server reads until CANCEL; wait for it to record one rather
+    // than sleeping a fixed amount.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !server.snapshot().cancels.is_empty() {
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snapshot = server.snapshot();
+    assert_eq!(
+        snapshot.cancels.len(),
+        1,
+        "expected one CANCEL: {snapshot:?}"
+    );
+    assert!(snapshot.cancels[0].keep_upstream);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn route_policy_switches_after_failure() {
+    // Route B is the fallback: the first connection is a dead port, the
+    // second serves the response.
+    let server = FakeServer::start(|_| {
+        vec![Step::Respond(Response::ok(vec![Bytes::from_static(
+            b"fallback",
+        )]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    // A definitely-closed port: bind and immediately drop the listener.
+    let dead = {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        addr
+    };
+
+    let routes = vec![
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("dead", format!("127.0.0.1:{}", dead.port()))
+        },
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("alive", format!("127.0.0.1:{}", server.addr.port()))
+        },
+    ];
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"fallback");
+
+    let events = sink.snapshot().await;
+    // The dead route fails before any head, so its `Started` already names the
+    // alive route; the durable evidence is the terminal record plus the dead
+    // route's failure count.
+    let completed = events.iter().find_map(|event| match event {
+        Event::Completed { record } => Some(record.clone()),
+        _ => None,
+    });
+    let record = completed.expect("completed record");
+    assert_eq!(record.route, "alive");
+    assert!(record.err.is_empty(), "{record:?}");
+    assert_eq!(server.snapshot().requests.len(), 1);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_failure_when_nothing_is_written() {
+    let sink = Arc::new(CollectSink::default());
+    // Every route points at a closed port; no tunnel ever answers.
+    let dead = {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        addr
+    };
+    let routes = vec![RouteConfig {
+        insecure: true,
+        ..RouteConfig::direct("dead", format!("127.0.0.1:{}", dead.port()))
+    }];
+    let handle = Client::start(
+        config_for(dead, FeaturePolicy::plain(), routes),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 502, "raw: {:?}", response.raw);
+
+    let events = sink.snapshot().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Failed { record } if record.status == 502)),
+        "expected a 502 failure event: {events:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_and_stops_listening() {
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink,
+    )
+    .await
+    .expect("client starts");
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn spawn_and_shutdown_from_a_runtime_thread() {
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let cfg = config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr));
+    let sink: Arc<dyn EventSink> = Arc::new(r9842_client::NoopSink);
+    let handle = r9842_client::spawn(cfg, sink).expect("spawn succeeds");
+    let addr = handle.local_addr();
+    assert_ne!(addr.port(), 0);
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn headers_preserve_duplicate_response_values() {
+    let mut headers = Headers::new();
+    headers.push_header(Header::new("Set-Cookie", "a=1"));
+    headers.push_header(Header::new("Set-Cookie", "b=2"));
+    headers.push_header(Header::new("X-Single", "v"));
+    let server = FakeServer::start(move |_| {
+        vec![Step::Respond(
+            Response::ok(vec![Bytes::from_static(b"ok")]).with_headers(headers.clone()),
+        )]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink,
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header_all("set-cookie"), ["a=1", "b=2"]);
+    assert_eq!(response.header("x-single"), Some("v"));
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}

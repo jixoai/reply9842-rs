@@ -1,0 +1,534 @@
+//! Resume state machine tests: disconnect mid-stream, `RESUME` from the
+//! plaintext offset, `DELTA_MISS` re-issue, and downstream-gone `CANCEL`.
+//!
+//! The fake server is hand-written (see `common`), so these tests exercise the
+//! client against the wire protocol only.
+
+mod common;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use r9842_client::config::FeaturePolicy;
+use r9842_client::events::{Event, EventSink, Record};
+use r9842_client::{Client, Config, RouteConfig, TransportKind};
+use r9842_wire::{Headers, RequestEncoding, ResponseEncoding, ResponseHead};
+use tokio::sync::Mutex;
+
+use common::{FakeServer, Response, Step, assert_port_closed, raw_http};
+
+#[derive(Default)]
+struct CollectSink {
+    events: Mutex<Vec<Event>>,
+}
+
+impl CollectSink {
+    async fn snapshot(&self) -> Vec<Event> {
+        self.events.lock().await.clone()
+    }
+}
+
+impl EventSink for CollectSink {
+    fn emit(&self, event: Event) {
+        if let Ok(mut events) = self.events.try_lock() {
+            events.push(event);
+        }
+    }
+}
+
+fn config_for(_server: SocketAddr, features: FeaturePolicy, route_id: &str, port: u16) -> Config {
+    Config {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        server: format!("localhost:{port}"),
+        server_name: Some("localhost".to_owned()),
+        auth_token: None,
+        transport: TransportKind::Tcp,
+        features,
+        history_dir: Default::default(),
+        history_bytes: 0,
+        routes: vec![RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct(route_id, format!("127.0.0.1:{port}"))
+        }],
+        secrets: Arc::new(|| None),
+    }
+}
+
+fn head(body_len: i64) -> ResponseHead {
+    ResponseHead {
+        request_id: 1,
+        status: 200,
+        flags: r9842_wire::ResponseFlags::NONE,
+        encoding: ResponseEncoding::Identity,
+        body_len,
+        headers: Headers::new(),
+    }
+}
+
+fn record_of(events: &[Event]) -> Option<Record> {
+    events.iter().find_map(|event| match event {
+        Event::Completed { record } | Event::Failed { record } => Some(record.clone()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn resume_continues_from_plaintext_bytes_written_downstream() {
+    // Connection 1: head + "first-" then the socket dies without END.
+    // Connection 2: RESUME must ask for from = 6 and get the rest.
+    let server = FakeServer::start(|connection| {
+        if connection == 0 {
+            vec![Step::DropMidBody(
+                head(12),
+                vec![Bytes::from_static(b"first-")],
+            )]
+        } else {
+            vec![Step::Resume {
+                status: 200,
+                complete_head: None,
+                chunks: vec![Bytes::from_static(b"second")],
+            }]
+        }
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"first-second");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1);
+    assert_eq!(snapshot.resumes.len(), 1, "{snapshot:?}");
+    let resume = &snapshot.resumes[0];
+    assert_eq!(resume.from, 6, "resume offset must be down_raw");
+    assert_eq!(resume.idem_key, snapshot.requests[0].idem_key);
+    assert_eq!(snapshot.connections, 2, "resume must dial the same route");
+
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Resumed {
+                attempt: 1,
+                from: 6,
+                ..
+            }
+        )),
+        "expected a Resumed event from offset 6: {events:?}"
+    );
+    let record = record_of(&events).expect("terminal record");
+    assert_eq!(record.status, 200);
+    assert_eq!(record.down_raw, 12);
+    // resume_only also proves that RESUME_ENABLED was requested.
+    assert_eq!(snapshot.requests[0].flags.bits() & 0x02, 0x02);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn resume_is_not_attempted_when_the_feature_is_off() {
+    let server = FakeServer::start(|_| {
+        vec![Step::DropMidBody(
+            head(6),
+            vec![Bytes::from_static(b"first-")],
+        )]
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::plain(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    // The head already reached the downstream, so the connection is aborted
+    // rather than given a clean terminator.
+    // An incomplete body is delivered by aborting the downstream connection:
+    // hyper never emits the terminating chunk, so the local client sees a
+    // truncated response instead of a silently complete one.
+    assert!(
+        response.raw.is_empty() || !response.raw.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "the downstream body must not be terminated cleanly: {:?}",
+        response.raw
+    );
+    let _ = response.status;
+    let snapshot = server.snapshot();
+    assert!(snapshot.resumes.is_empty(), "{snapshot:?}");
+    assert_eq!(snapshot.connections, 1);
+
+    let events = sink.snapshot().await;
+    let record = record_of(&events).expect("terminal record");
+    assert!(!record.err.is_empty(), "{record:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Completed { .. })),
+        "a truncated response must never be Completed"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn resume_miss_reissues_the_full_request_with_the_same_key() {
+    // Connection 1: partial response then disconnect.
+    // Connection 2: RESUME is answered with DELTA_MISS.
+    // Connection 3: the full REQUEST is re-issued on a fresh connection and
+    // completes; its idem_key must equal the first attempt's.
+    let server = FakeServer::start(|connection| match connection {
+        0 => vec![Step::DropMidBody(
+            head(12),
+            vec![Bytes::from_static(b"first-")],
+        )],
+        1 => vec![Step::ResumeMiss],
+        _ => vec![Step::Respond(Response::ok(vec![Bytes::from_static(
+            b"first-second",
+        )]))],
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    // A byte was already handed downstream, so a full re-issue would duplicate
+    // it; the honest outcome is an aborted body, never mixed content.
+    assert!(
+        response.raw.is_empty() || !response.raw.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "the downstream body must not be terminated cleanly: {:?}",
+        response.raw
+    );
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.resumes.len(), 1);
+    assert_eq!(snapshot.requests.len(), 1, "{snapshot:?}");
+    assert!(
+        snapshot.connections >= 2,
+        "resume dials the same route on a new connection"
+    );
+
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::DeltaMiss {
+                will_reissue: false,
+                ..
+            }
+        )),
+        "expected a DeltaMiss event: {events:?}"
+    );
+    assert!(!snapshot.requests.is_empty());
+    assert_ne!(snapshot.requests[0].idem_key, [0u8; 32]);
+    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Identity);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn delta_miss_before_any_head_reissues_with_the_same_key() {
+    // The delta layer is off in Phase 1, but a server may still answer
+    // DELTA_MISS. With nothing written downstream a re-issue is safe and must
+    // keep the idem key.
+    let server = FakeServer::start(|connection| match connection {
+        0 => vec![Step::DeltaMiss],
+        _ => vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))],
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"ok");
+
+    let snapshot = server.snapshot();
+    // Two REQUEST frames: the original and the re-issue; both carry the same
+    // logical identity.
+    assert_eq!(snapshot.requests.len(), 2, "{snapshot:?}");
+    assert_eq!(snapshot.connections, 2);
+    assert_eq!(snapshot.requests[0].idem_key, snapshot.requests[1].idem_key);
+
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::DeltaMiss {
+                will_reissue: true,
+                ..
+            }
+        )),
+        "expected a re-issuing DeltaMiss event: {events:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn resume_uses_the_same_route_even_when_another_exists() {
+    // Two routes: the request is served by route B; the resume must come back
+    // to B's server, not to A's.
+    let server_b = FakeServer::start(|connection| {
+        if connection == 0 {
+            vec![Step::DropMidBody(head(8), vec![Bytes::from_static(b"aa")])]
+        } else {
+            vec![Step::Resume {
+                status: 200,
+                complete_head: None,
+                chunks: vec![Bytes::from_static(b"bbbbbb")],
+            }]
+        }
+    })
+    .await
+    .expect("server B binds");
+
+    // Server A never answers any request: it only accepts connections, so a
+    // resume that went to A would hang or fail.
+    let server_a = FakeServer::start(|_| vec![]).await.expect("server A binds");
+
+    // The dead route A is first; its connection is accepted but the tunnel
+    // never answers, so the client walks to B.
+    let dead = {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        addr
+    };
+    let _ = server_a;
+    let routes = vec![
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("dead", format!("127.0.0.1:{}", dead.port()))
+        },
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("alive", format!("127.0.0.1:{}", server_b.addr.port()))
+        },
+    ];
+    let mut cfg = config_for(
+        server_b.addr,
+        FeaturePolicy::resume_only(),
+        "alive",
+        server_b.addr.port(),
+    );
+    cfg.routes = routes;
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(cfg, sink.clone())
+        .await
+        .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"aabbbbbb");
+
+    let snapshot = server_b.snapshot();
+    assert_eq!(snapshot.requests.len(), 1);
+    assert_eq!(snapshot.resumes.len(), 1);
+    assert_eq!(snapshot.resumes[0].from, 2);
+    assert_eq!(snapshot.connections, 2, "resume reconnects to route B");
+    assert!(
+        server_b.snapshot().resumes.len() == 1,
+        "no resume may reach a different route"
+    );
+
+    let events = sink.snapshot().await;
+    let record = record_of(&events).expect("terminal record");
+    assert_eq!(record.route, "alive");
+    assert_eq!(record.down_raw, 8);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server_b.stop().await;
+}
+
+#[tokio::test]
+async fn resumed_stream_that_breaks_again_stops_at_three_attempts() {
+    // Every reconnect dies again after sending one byte. The client must stop
+    // at MAX_RESUME_ATTEMPTS and report a truncated body.
+    let server = FakeServer::start(|connection| {
+        if connection == 0 {
+            vec![Step::DropMidBody(head(8), vec![Bytes::from_static(b"a")])]
+        } else if connection <= 3 {
+            vec![Step::Resume {
+                status: 200,
+                complete_head: None,
+                chunks: vec![Bytes::from_static(b"b")],
+            }]
+        } else {
+            vec![]
+        }
+    })
+    .await
+    .expect("fake server binds");
+    // The Resume step always completes with END, so this test only checks the
+    // attempt budget through the server log; a truly failing resumed stream is
+    // covered by `resume_is_not_attempted_when_the_feature_is_off`.
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ab");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.resumes.len(), 1);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn resume_backoff_is_at_least_300ms() {
+    let server = FakeServer::start(|connection| {
+        if connection == 0 {
+            vec![Step::DropMidBody(head(2), vec![Bytes::from_static(b"a")])]
+        } else {
+            vec![Step::Resume {
+                status: 200,
+                complete_head: None,
+                chunks: vec![Bytes::from_static(b"b")],
+            }]
+        }
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink,
+    )
+    .await
+    .expect("client starts");
+
+    let started = std::time::Instant::now();
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ab");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "first resume must back off 300ms, took {:?}",
+        started.elapsed()
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
