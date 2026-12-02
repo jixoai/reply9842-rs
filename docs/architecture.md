@@ -165,6 +165,32 @@ mismatch means "delete and rebuild", not "migrate".
 - TLS verification is on by default; `insecure` is an explicit per-route option.
 - Proxy credentials and auth tokens are never logged.
 
+## GUI host (future): nsh
+
+The kernel stays GUI-agnostic. The Rust-version desktop app is planned as an
+[nsh](https://github.com/nsh-org/nsh) app created with the `mixed` template:
+
+```
+apps/gui/                 nsh app (excluded from the kernel Cargo workspace)
+  App.tsx                 UI
+  nsh.json                "dependencies": ext/gui-native (path)
+  ext/gui-native/         Rust crate that depends on r9842-client by path
+```
+
+- The Rust extension crate owns a `ClientHandle`: `start(config, event_sink)`,
+  `stop()`, `snapshot()`; events flow to TSX through typed IPC.
+- The UI (charts, settings, tray/menu, start/stop) lives in TSX/AppKit host,
+  not in the kernel.
+- `nsh package` / `nsh update-manifest` handle distribution and signing; the
+  kernel repo does not ship GUI packaging.
+- Because nsh's Rust side may not run on tokio, the kernel exposes both an
+  async API and a runtime-owning `spawn` API (dedicated tokio runtime/thread)
+  that is safe to call from a host event loop.
+
+This gives one process, one binary, no IPC between UI and kernel—the same
+property the current Go + mygo app has, without coupling the kernel to a UI
+framework.
+
 ## Out of scope (for the kernel)
 
 GUI, tray, auto-update, npm packaging, LaunchAgent/Windows service management,

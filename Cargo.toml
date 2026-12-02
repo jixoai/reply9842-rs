@@ -5,6 +5,7 @@ members = [
     "crates/r9842-codec",
     "crates/r9842-transport",
 ]
+exclude = ["apps/gui"]
 
 [workspace.package]
 version = "0.1.0"

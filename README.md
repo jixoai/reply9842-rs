@@ -25,6 +25,7 @@ crates/r9842-transport   TCP+TLS, QUIC, ALPN, proxy dialers
 crates/r9842-client      local HTTP proxy, pipeline, resume, history       (next)
 crates/r9842-server      upstream forwarding, stores, spool                (later)
 crates/r9842-conformance golden vectors, scripted harness                  (next)
+apps/gui                 nsh desktop app (TSX + Rust extension)            (later)
 ```
 
 Normative documents:
