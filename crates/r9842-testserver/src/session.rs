@@ -1,0 +1,1067 @@
+//! One client connection: handshake, requests, resume, cancel and errors.
+//!
+//! A session owns one tunnel connection and at most one exchange at a time
+//! (v3 forbids multiplexing on a single TCP connection). An exchange runs as
+//! three cooperating pieces:
+//!
+//! - the session loop, which keeps reading client frames (`PING`, `CANCEL`,
+//!   `RESUME`) while a response streams;
+//! - a pump task feeding the upstream body into a
+//!   [`BufferState`](crate::buffer::BufferState);
+//! - a writer task turning that buffer into `RESPONSE_CHUNK` frames.
+//!
+//! When the client disconnects and the response was retained, the pump is
+//! detached and registered with [`PumpRegistry`](crate::PumpRegistry) so a
+//! later `RESUME` can continue it (`docs/wire-v3.md` §5). Otherwise everything
+//! is aborted at once.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use r9842_transport::tls::ServerTlsStream;
+use r9842_wire::{
+    AuthMode, Cancel, DecodeError, DecodePayload, DeltaMiss, EncodePayload, ErrorCode, ErrorFrame,
+    Feature, Frame, FrameType, Headers, Hello, HelloAck, PROTOCOL_VERSION, Ping, Pong, Request,
+    RequestEncoding, RequestFlags, ResponseChunk, ResponseEncoding, ResponseEnd, ResponseFlags,
+    ResponseHead, Resume, ResumeFlags, ResumeInfo, ResumeInfoFlags,
+};
+use tokio::task::JoinHandle;
+
+use crate::PumpRegistry;
+use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice};
+use crate::error::WireError;
+use crate::framing::{FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream};
+use crate::options::ServerOptions;
+use crate::upstream::{self, UpstreamBase, UpstreamRequest, UpstreamSettings};
+use crate::wirecodes;
+
+/// Bytes per `RESPONSE_CHUNK` write.
+///
+/// Large enough that frame overhead is negligible, small enough that the
+/// session stays responsive to a `CANCEL` while a body streams.
+const MAX_CHUNK_DATA: usize = 32 * 1024;
+
+/// Upper bound on one `ERROR.message`, cut on a character boundary.
+const MAX_ERROR_MESSAGE: usize = 512;
+
+/// Deadline for a single frame write before the peer is treated as gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why the session loop ended; reported for observability only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServeOutcome {
+    /// The client closed the connection or the socket failed.
+    pub(crate) peer_closed: bool,
+    /// A connection-level `ERROR` was sent and the session stopped.
+    pub(crate) protocol_error: bool,
+}
+
+/// The exchange currently owned by the session.
+struct Active {
+    /// Client request id naming this stream.
+    request_id: u64,
+    /// Logical request identity, used to match `RESUME`.
+    idem_key: [u8; 32],
+    /// Retained response bytes.
+    buffer: Arc<BufferState>,
+    /// Task pumping the upstream, absent when replaying an already-finished
+    /// or orphaned buffer.
+    pump: Option<JoinHandle<()>>,
+    /// Task writing response frames.
+    writer: JoinHandle<()>,
+    /// Whether the response is retained for `RESUME`.
+    retained: bool,
+    /// Asks the writer to stop after the frame it is currently writing.
+    ///
+    /// Never abort a writer mid-frame: that could leave half a frame on the
+    /// wire and corrupt every later frame. The flag is checked between
+    /// frames, where the shared writer mutex is free.
+    stop: Arc<AtomicBool>,
+}
+
+impl Active {
+    /// Whether the writer task no longer touches this connection.
+    fn writer_finished(&self) -> bool {
+        self.writer.is_finished()
+    }
+
+    /// Stops the writer at a frame boundary and cancels the upstream.
+    ///
+    /// An interrupted response is never reusable: the entry is dropped and the
+    /// buffer is marked cancelled, so a later `RESUME` answers `DELTA_MISS`
+    /// instead of replaying a truncated body (`docs/wire-v3.md` §4.9/§6).
+    /// Only a completed, retained response survives a cancel.
+    fn abort(&mut self, store: &Store) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+        let done = self.buffer.lock().done;
+        if !done || !self.retained {
+            self.buffer.cancel();
+            store.remove(&self.idem_key);
+        }
+    }
+}
+
+/// One tunnel connection handler.
+pub(crate) struct Connection {
+    reader: FrameReader,
+    writer: Arc<SharedWriter>,
+    options: Arc<ServerOptions>,
+    store: Arc<Store>,
+    upstream: Arc<UpstreamBase>,
+    pumps: Arc<PumpRegistry>,
+    active: Option<Active>,
+    /// Set when the peer must not be written to again.
+    peer_gone: bool,
+}
+
+impl Connection {
+    /// Runs one connection until the peer leaves or a fatal error occurs.
+    pub(crate) async fn serve(
+        stream: ServerTlsStream,
+        options: Arc<ServerOptions>,
+        store: Arc<Store>,
+        upstream: Arc<UpstreamBase>,
+        pumps: Arc<PumpRegistry>,
+    ) -> ServeOutcome {
+        let (reader, writer) = split_stream(stream, options.decode_limits(), WRITE_TIMEOUT);
+        let mut connection = Self {
+            reader,
+            writer,
+            options,
+            store,
+            upstream,
+            pumps,
+            active: None,
+            peer_gone: false,
+        };
+        connection.run().await
+    }
+
+    async fn run(&mut self) -> ServeOutcome {
+        let mut outcome = ServeOutcome::default();
+
+        match self.handshake().await {
+            HandshakeResult::Ok => {}
+            HandshakeResult::Refused => {
+                outcome.protocol_error = true;
+                return outcome;
+            }
+            HandshakeResult::PeerGone => {
+                outcome.peer_closed = true;
+                return outcome;
+            }
+        }
+
+        loop {
+            let frame = match self.reader.read_frame().await {
+                Ok(frame) => frame,
+                Err(error) => {
+                    outcome.peer_closed = error.is_peer_gone();
+                    if !outcome.peer_closed {
+                        // A frame over the negotiated limit is `1006`, not a
+                        // generic bad frame; the codec reports it as a payload
+                        // length error.
+                        let code = match &error {
+                            ReadFrameError::Decode(DecodeError::PayloadTooLarge { .. })
+                            | ReadFrameError::TooLarge => wirecodes::FRAME_TOO_LARGE,
+                            _ => wirecodes::BAD_FRAME,
+                        };
+                        self.send_error(0, code, &error.to_string()).await;
+                        outcome.protocol_error = true;
+                    }
+                    break;
+                }
+            };
+
+            if self.handle_frame(frame).await == FrameAction::Stop {
+                outcome.protocol_error = true;
+                break;
+            }
+        }
+
+        self.finish();
+        outcome
+    }
+
+    /// Releases the exchange when the connection ends.
+    ///
+    /// A retained, still-running response keeps pumping: the client may resume
+    /// it on a new connection within the TTL.
+    fn finish(&mut self) {
+        let Some(mut active) = self.active.take() else {
+            return;
+        };
+        active.stop.store(true, Ordering::SeqCst);
+        let done = active.buffer.lock().done;
+        match active.pump.take() {
+            Some(pump) if active.retained && !done => {
+                // Ownership moves to the server so shutdown can still abort it.
+                self.pumps.track(pump);
+            }
+            Some(pump) => pump.abort(),
+            None => {}
+        }
+        if !active.retained {
+            active.buffer.cancel();
+            self.store.remove(&active.idem_key);
+        }
+    }
+
+    /// Reads `HELLO`, validates it and answers `HELLO_ACK`.
+    async fn handshake(&mut self) -> HandshakeResult {
+        let frame = match self.reader.read_frame().await {
+            Ok(frame) => frame,
+            Err(error) => {
+                if error.is_peer_gone() {
+                    return HandshakeResult::PeerGone;
+                }
+                self.send_error(0, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                return HandshakeResult::Refused;
+            }
+        };
+
+        if frame.frame_type != FrameType::Hello {
+            self.send_error(
+                0,
+                wirecodes::BAD_FRAME,
+                &format!("expected HELLO, got {}", frame.frame_type),
+            )
+            .await;
+            return HandshakeResult::Refused;
+        }
+
+        let hello = match Hello::from_frame(&frame) {
+            Ok(hello) => hello,
+            Err(error) => {
+                let code = match &error {
+                    DecodeError::UnsupportedProtocolVersion(_) => wirecodes::BAD_VERSION,
+                    other => crate::error::decode_error(other).code,
+                };
+                self.send_error(0, code, &error.to_string()).await;
+                return HandshakeResult::Refused;
+            }
+        };
+
+        // `Hello` decoding rejects other versions already; the explicit check
+        // keeps the requirement visible and independent of the codec.
+        if hello.protocol_version != PROTOCOL_VERSION {
+            self.send_error(0, wirecodes::BAD_VERSION, "protocol_version must be 3")
+                .await;
+            return HandshakeResult::Refused;
+        }
+
+        let ack = HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            features: self.options.features.intersection(hello.features),
+            max_frame: self.options.max_frame,
+            max_request_bytes: self.options.max_request_bytes,
+            resume_ttl_secs: self.options.resume_ttl_secs(),
+            auth_mode: AuthMode::Anonymous,
+            server: self.options.server_name.clone(),
+        };
+        match ack.to_frame() {
+            Ok(frame) => {
+                if self.write(&frame).await.is_err() {
+                    return HandshakeResult::PeerGone;
+                }
+                HandshakeResult::Ok
+            }
+            Err(error) => {
+                self.send_error(0, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                HandshakeResult::Refused
+            }
+        }
+    }
+
+    async fn handle_frame(&mut self, frame: Frame) -> FrameAction {
+        match frame.frame_type {
+            FrameType::Request => self.on_request(frame).await,
+            FrameType::Resume => self.on_resume(frame).await,
+            FrameType::Cancel => self.on_cancel(frame).await,
+            FrameType::Ping => self.on_ping(frame).await,
+            FrameType::Error => {
+                // A client `ERROR` ends the connection; nothing is echoed.
+                FrameAction::Stop
+            }
+            FrameType::Hello => {
+                self.send_error(0, wirecodes::BAD_FRAME, "second HELLO on one connection")
+                    .await;
+                FrameAction::Stop
+            }
+            other => {
+                self.send_error(
+                    0,
+                    wirecodes::BAD_FRAME,
+                    &format!("{other} is not valid in the client-to-server direction"),
+                )
+                .await;
+                FrameAction::Stop
+            }
+        }
+    }
+
+    async fn on_request(&mut self, frame: Frame) -> FrameAction {
+        let request = match Request::from_frame_with_limits(&frame, &self.options.decode_limits()) {
+            Ok(request) => request,
+            Err(error) => return self.reject_request(&frame, &error).await,
+        };
+
+        // The previous exchange freed the connection once its writer stopped.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.writer_finished())
+        {
+            self.release_finished();
+        }
+
+        if self.active.is_some() {
+            self.send_error(
+                request.request_id,
+                wirecodes::SESSION_BUSY,
+                "a request is already in flight on this connection",
+            )
+            .await;
+            return FrameAction::Continue;
+        }
+
+        if let Err(wire) = self.validate_request(&request) {
+            self.send_error(request.request_id, wire.code, &wire.message)
+                .await;
+            return FrameAction::Continue;
+        }
+
+        // No dictionary store: every delta base is unknown, which is exactly
+        // what `DELTA_MISS` reports.
+        if request.encoding == RequestEncoding::Dcz2 {
+            return self.send_delta_miss(request.request_id).await;
+        }
+
+        let plaintext = match decode_body(&request) {
+            Ok(body) => body,
+            Err(wire) => {
+                self.send_error(request.request_id, wire.code, &wire.message)
+                    .await;
+                return FrameAction::Continue;
+            }
+        };
+        if plaintext.len() as u64 > self.options.max_request_bytes {
+            self.send_error(
+                request.request_id,
+                wirecodes::FRAME_TOO_LARGE,
+                "request body exceeds max_request_bytes",
+            )
+            .await;
+            return FrameAction::Continue;
+        }
+
+        let method = match request.method.parse::<hyper::Method>() {
+            Ok(method) => method,
+            Err(_) => {
+                self.send_error(
+                    request.request_id,
+                    wirecodes::INVALID_REQUEST,
+                    "method is not an HTTP method token",
+                )
+                .await;
+                return FrameAction::Continue;
+            }
+        };
+
+        let buffer = Arc::new(BufferState::new());
+        let retains = self.options.features.contains(Feature::RESUME)
+            && request.flags.contains(RequestFlags::RESUME_ENABLED);
+        if retains {
+            let retained = Arc::new(Retained::new(Arc::clone(&buffer), self.options.resume_ttl));
+            self.store.insert(request.idem_key, retained);
+        } else {
+            self.store.remove(&request.idem_key);
+        }
+
+        let upstream_request = UpstreamRequest {
+            method,
+            path: request.path.clone(),
+            headers: filter_request_headers(&request.headers),
+            body: plaintext,
+        };
+        let settings = UpstreamSettings {
+            connect_timeout: self.options.upstream_connect_timeout,
+            head_timeout: self.options.head_timeout,
+        };
+
+        // Wait for the upstream head while staying responsive to client
+        // frames. The upstream handle is cloned so the exchange future does
+        // not borrow `self`, which lets the loop call `&mut self` methods.
+        // Everything that borrows `buffer` lives inside this block, so the
+        // buffer can be moved into `Active` afterwards.
+        let upstream = Arc::clone(&self.upstream);
+        let request_id = request.request_id;
+        let idem_key = request.idem_key;
+        let response = {
+            let exchange = upstream::execute(&upstream, upstream_request, settings, &buffer);
+            tokio::pin!(exchange);
+            loop {
+                tokio::select! {
+                    result = &mut exchange => {
+                        break match result {
+                            Ok(response) => Some(response),
+                            Err(failure) => {
+                                self.store.remove(&idem_key);
+                                self.send_error(request_id, failure.code(), &failure.message()).await;
+                                None
+                            }
+                        };
+                    }
+                    frame = self.reader.read_frame() => {
+                        let frame = match frame {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                self.store.remove(&idem_key);
+                                self.peer_gone = error.is_peer_gone();
+                                return FrameAction::Stop;
+                            }
+                        };
+                        match frame.frame_type {
+                            FrameType::Ping => {
+                                if self.on_ping(frame).await == FrameAction::Stop {
+                                    self.store.remove(&idem_key);
+                                    return FrameAction::Stop;
+                                }
+                            }
+                            FrameType::Cancel => {
+                                match Cancel::from_frame(&frame) {
+                                    Ok(cancel)
+                                        if cancel.request_id == request_id
+                                            || cancel.request_id == 0 =>
+                                    {
+                                        // Dropping the pinned exchange aborts
+                                        // the dial and closes any upstream
+                                        // socket already open.
+                                        self.store.remove(&idem_key);
+                                        break None;
+                                    }
+                                    _ => {
+                                        self.send_error(
+                                            0,
+                                            wirecodes::BAD_FRAME,
+                                            "CANCEL does not name the in-flight request",
+                                        ).await;
+                                        self.store.remove(&idem_key);
+                                        return FrameAction::Stop;
+                                    }
+                                }
+                            }
+                            FrameType::Request | FrameType::Resume => {
+                                self.send_error(
+                                    0,
+                                    wirecodes::SESSION_BUSY,
+                                    "a request head is still pending on this connection",
+                                ).await;
+                            }
+                            other => {
+                                self.send_error(
+                                    0,
+                                    wirecodes::BAD_FRAME,
+                                    &format!("{other} is not valid while a request is pending"),
+                                ).await;
+                                self.store.remove(&idem_key);
+                                return FrameAction::Stop;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let Some(response) = response else {
+            return FrameAction::Continue;
+        };
+
+        let head = ResponseHead {
+            request_id: request.request_id,
+            status: response.status,
+            flags: ResponseFlags::NONE,
+            encoding: ResponseEncoding::Identity,
+            body_len: -1,
+            headers: response.headers.clone(),
+        };
+        let frame = match head.to_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.store.remove(&request.idem_key);
+                self.send_error(request.request_id, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                return FrameAction::Continue;
+            }
+        };
+        if self.write(&frame).await.is_err() {
+            self.store.remove(&request.idem_key);
+            return FrameAction::Stop;
+        }
+
+        let pump =
+            tokio::spawn(response.pump(Arc::clone(&buffer), self.options.upstream_idle_timeout));
+        let retained_entry = self.store.get_live(&request.idem_key, Instant::now());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = tokio::spawn(stream_frames(
+            Arc::clone(&buffer),
+            Arc::clone(&self.writer),
+            request.request_id,
+            RetainTicker {
+                retained: retained_entry,
+                ttl: self.options.resume_ttl,
+            },
+            Cursor::default(),
+            Arc::clone(&stop),
+        ));
+
+        let buffer = buffer;
+        self.active = Some(Active {
+            request_id: request.request_id,
+            idem_key: request.idem_key,
+            buffer,
+            pump: Some(pump),
+            writer,
+            retained: retains,
+            stop,
+        });
+        FrameAction::Continue
+    }
+
+    async fn on_resume(&mut self, frame: Frame) -> FrameAction {
+        let resume = match Resume::from_frame(&frame) {
+            Ok(resume) => resume,
+            Err(error) => {
+                let request_id = leading_u64(&frame).unwrap_or(0);
+                let wire = crate::error::decode_error(&error);
+                let code = if matches!(error, DecodeError::InvalidResume(_)) {
+                    wirecodes::INVALID_REQUEST
+                } else {
+                    wire.code
+                };
+                self.send_error(request_id, code, &wire.message).await;
+                return FrameAction::Continue;
+            }
+        };
+
+        if !self.options.features.contains(Feature::RESUME) {
+            self.send_error(
+                resume.request_id,
+                wirecodes::UNSUPPORTED_FEATURE,
+                "RESUME requires the RESUME feature",
+            )
+            .await;
+            return FrameAction::Continue;
+        }
+        if resume.flags.contains(ResumeFlags::ACCEPT_DOWN_ZSTD)
+            && !self.options.features.contains(Feature::DOWNLINK_ZSTD)
+        {
+            self.send_error(
+                resume.request_id,
+                wirecodes::UNSUPPORTED_FEATURE,
+                "RESUME.ACCEPT_DOWN_ZSTD requires DOWNLINK_ZSTD",
+            )
+            .await;
+            return FrameAction::Continue;
+        }
+
+        // A live writer may be mid-frame on this stream; replacing it could
+        // interleave bytes and corrupt framing. Only a finished exchange may be
+        // resumed on the same connection. The normal resume path is a new
+        // connection, where the old exchange is already gone.
+        if self.active.is_some() {
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.writer_finished())
+            {
+                self.release_finished();
+            } else {
+                self.send_error(
+                    resume.request_id,
+                    wirecodes::SESSION_BUSY,
+                    "a response is still being written on this connection",
+                )
+                .await;
+                return FrameAction::Continue;
+            }
+        }
+
+        let Some(retained) = self.store.get_live(&resume.idem_key, Instant::now()) else {
+            return self.send_delta_miss(resume.request_id).await;
+        };
+
+        let state = Arc::clone(&retained.buffer);
+        let (status, headers, total, done, canceled) = {
+            let inner = state.lock();
+            (
+                inner.status,
+                inner.headers.clone(),
+                inner.total,
+                inner.done,
+                inner.canceled,
+            )
+        };
+        // `from` beyond what is stored, a cancelled entry and a missing head
+        // all mean the retention cannot serve this offset.
+        if canceled || resume.from > total {
+            return self.send_delta_miss(resume.request_id).await;
+        }
+        let Some(status) = status else {
+            return self.send_delta_miss(resume.request_id).await;
+        };
+
+        retained.extend(self.options.resume_ttl);
+        self.store.insert(resume.idem_key, Arc::clone(&retained));
+
+        let mut info_flags = ResumeInfoFlags::NONE;
+        if done {
+            info_flags.insert(ResumeInfoFlags::COMPLETE);
+        }
+        let info = ResumeInfo {
+            request_id: resume.request_id,
+            status,
+            flags: info_flags,
+            written: total,
+            headers,
+            upstream_error: String::new(),
+        };
+        let frame = match info.to_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.send_error(resume.request_id, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                return FrameAction::Continue;
+            }
+        };
+        if self.write(&frame).await.is_err() {
+            return FrameAction::Stop;
+        }
+
+        let cursor = {
+            let inner = state.lock();
+            Cursor::from_offset(&inner.chunks, resume.from)
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = tokio::spawn(stream_frames(
+            Arc::clone(&state),
+            Arc::clone(&self.writer),
+            resume.request_id,
+            RetainTicker {
+                retained: Some(Arc::clone(&retained)),
+                ttl: self.options.resume_ttl,
+            },
+            cursor,
+            Arc::clone(&stop),
+        ));
+
+        // The upstream pump (if it is still running) belongs to whoever owns
+        // the retained entry: this connection only replays stored bytes.
+        self.active = Some(Active {
+            request_id: resume.request_id,
+            idem_key: resume.idem_key,
+            buffer: state,
+            pump: None,
+            writer,
+            retained: true,
+            stop,
+        });
+        FrameAction::Continue
+    }
+
+    async fn on_cancel(&mut self, frame: Frame) -> FrameAction {
+        let cancel = match Cancel::from_frame(&frame) {
+            Ok(cancel) => cancel,
+            Err(error) => {
+                let wire = crate::error::decode_error(&error);
+                self.send_error(0, wire.code, &wire.message).await;
+                return FrameAction::Continue;
+            }
+        };
+
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.request_id == cancel.request_id || cancel.request_id == 0);
+        if matches && let Some(mut active) = self.active.take() {
+            // `abort` sets the stop flag; the writer returns between frames.
+            active.abort(&self.store);
+            // Give it a short window to finish the current frame so later
+            // frames on this connection stay aligned, then abort as a last
+            // resort (a peer that stopped reading can block forever).
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !active.writer.is_finished() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !active.writer.is_finished() {
+                active.writer.abort();
+            }
+        }
+        FrameAction::Continue
+    }
+
+    async fn on_ping(&mut self, frame: Frame) -> FrameAction {
+        let ping = match Ping::from_frame(&frame) {
+            Ok(ping) => ping,
+            Err(error) => {
+                let wire = crate::error::decode_error(&error);
+                self.send_error(0, wire.code, &wire.message).await;
+                return FrameAction::Continue;
+            }
+        };
+        let pong = Pong { nonce: ping.nonce };
+        match pong.to_frame() {
+            Ok(frame) => {
+                if self.write(&frame).await.is_err() {
+                    return FrameAction::Stop;
+                }
+            }
+            Err(error) => {
+                self.send_error(0, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+            }
+        }
+        FrameAction::Continue
+    }
+
+    async fn send_delta_miss(&mut self, request_id: u64) -> FrameAction {
+        let miss = DeltaMiss { request_id };
+        match miss.to_frame() {
+            Ok(frame) => {
+                if self.write(&frame).await.is_err() {
+                    return FrameAction::Stop;
+                }
+                FrameAction::Continue
+            }
+            Err(error) => {
+                self.send_error(request_id, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                FrameAction::Continue
+            }
+        }
+    }
+
+    /// Frees an exchange whose writer already stopped.
+    fn release_finished(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            if let Some(pump) = active.pump.take() {
+                if active.buffer.lock().done {
+                    pump.abort();
+                } else {
+                    self.pumps.track(pump);
+                }
+            }
+            if !active.retained {
+                self.store.remove(&active.idem_key);
+            }
+        }
+    }
+
+    /// Rejects a `REQUEST` whose payload could not be decoded.
+    async fn reject_request(&mut self, frame: &Frame, error: &DecodeError) -> FrameAction {
+        let request_id = leading_u64(frame).unwrap_or(0);
+        let wire = crate::error::decode_error(error);
+        let code = match error {
+            DecodeError::InvalidRequest(_) => wirecodes::INVALID_REQUEST,
+            DecodeError::HeaderBlockTooLarge { .. } | DecodeError::TooManyHeaders { .. } => {
+                wirecodes::FRAME_TOO_LARGE
+            }
+            _ => wire.code,
+        };
+        // A structural request error ends that request only when the id survived
+        // decoding; an unreadable payload is a connection-level `1001`.
+        if request_id == 0 {
+            self.send_error(0, code, &wire.message).await;
+            FrameAction::Stop
+        } else {
+            self.send_error(request_id, code, &wire.message).await;
+            FrameAction::Continue
+        }
+    }
+
+    /// Applies feature checks `Request::validate_structure` does not cover.
+    fn validate_request(&self, request: &Request) -> Result<(), WireError> {
+        let known = RequestFlags::from_bits(0x0f);
+        if !request.flags.difference(known).is_empty() {
+            return Err(WireError::new(
+                wirecodes::UNSUPPORTED_FEATURE,
+                "unknown request flag bits",
+            ));
+        }
+        if request.flags.contains(RequestFlags::ACCEPT_DOWN_ZSTD)
+            && !self.options.features.contains(Feature::DOWNLINK_ZSTD)
+        {
+            return Err(WireError::new(
+                wirecodes::UNSUPPORTED_FEATURE,
+                "ACCEPT_DOWN_ZSTD requires DOWNLINK_ZSTD",
+            ));
+        }
+        if request.flags.contains(RequestFlags::RESUME_ENABLED)
+            && !self.options.features.contains(Feature::RESUME)
+        {
+            return Err(WireError::new(
+                wirecodes::UNSUPPORTED_FEATURE,
+                "RESUME_ENABLED requires RESUME",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes one frame through the shared writer.
+    async fn write(&mut self, frame: &Frame) -> Result<(), WriteFrameError> {
+        let result = self.writer.write_frame(frame).await;
+        if result.is_err() {
+            self.peer_gone = true;
+        }
+        result
+    }
+
+    async fn send_error(&mut self, request_id: u64, code: u16, message: &str) {
+        if self.peer_gone {
+            return;
+        }
+        let message = truncate_message(message);
+        let error = ErrorFrame::new(request_id, ErrorCode::from_u16(code), message);
+        if let Ok(frame) = error.to_frame() {
+            let _ = self.write(&frame).await;
+        }
+    }
+}
+
+/// Outcome of the handshake phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeResult {
+    /// `HELLO_ACK` was written.
+    Ok,
+    /// The connection was refused after an `ERROR`.
+    Refused,
+    /// The peer disappeared before the handshake completed.
+    PeerGone,
+}
+
+/// What the session loop does after one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameAction {
+    /// Keep the connection open.
+    Continue,
+    /// Close the connection.
+    Stop,
+}
+
+/// Retained entry whose deadline advances as frames are written.
+#[derive(Clone)]
+struct RetainTicker {
+    retained: Option<Arc<Retained>>,
+    ttl: Duration,
+}
+
+impl RetainTicker {
+    /// Extends the entry's deadline, if any.
+    fn tick(&self) {
+        if let Some(retained) = &self.retained {
+            retained.extend(self.ttl);
+        }
+    }
+}
+
+/// Follows a buffer and writes its chunks, then `RESPONSE_END`.
+///
+/// Ends silently when the client goes away, and reports a pump failure as a
+/// request-level `ERROR`.
+async fn stream_frames(
+    buffer: Arc<BufferState>,
+    writer: Arc<SharedWriter>,
+    request_id: u64,
+    ticker: RetainTicker,
+    mut cursor: Cursor,
+    stop: Arc<AtomicBool>,
+) {
+    let mut changed = buffer.subscribe();
+    loop {
+        // Checked between frames only: aborting inside a write would corrupt
+        // the stream.
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let (slices, done, error, canceled, total) = {
+            let inner = buffer.lock();
+            let mut slices = Vec::new();
+            while let Some(data) = next_slice(&inner.chunks, &mut cursor, MAX_CHUNK_DATA) {
+                slices.push(data);
+                if slices.len() >= 16 {
+                    // Bound the work done under the lock.
+                    break;
+                }
+            }
+            (
+                slices,
+                inner.done,
+                inner.error.clone(),
+                inner.canceled,
+                inner.total,
+            )
+        };
+
+        if !slices.is_empty() {
+            ticker.tick();
+            for data in slices {
+                let chunk = ResponseChunk { request_id, data };
+                let Ok(frame) = chunk.to_frame() else {
+                    return;
+                };
+                if writer.write_frame(&frame).await.is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
+
+        if canceled {
+            return;
+        }
+        if let Some(error) = error {
+            let message = truncate_message(&error.message);
+            if let Ok(frame) =
+                ErrorFrame::new(request_id, ErrorCode::from_u16(error.code), message).to_frame()
+            {
+                let _ = writer.write_frame(&frame).await;
+            }
+            return;
+        }
+        if done {
+            let end = ResponseEnd {
+                request_id,
+                body_written: total,
+            };
+            let Ok(frame) = end.to_frame() else {
+                return;
+            };
+            let _ = writer.write_frame(&frame).await;
+            return;
+        }
+
+        // A notification that arrived between the snapshot and this await is
+        // still observed: the receiver remembers its own seen version.
+        if changed.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Reads the leading `u64` of a payload, used for diagnostics only.
+fn leading_u64(frame: &Frame) -> Option<u64> {
+    let bytes = frame.payload.get(..8)?;
+    let mut array = [0u8; 8];
+    array.copy_from_slice(bytes);
+    Some(u64::from_be_bytes(array))
+}
+
+/// Removes hop-by-hop headers from a client request.
+fn filter_request_headers(headers: &Headers) -> Headers {
+    let mut connection_tokens: Vec<String> = Vec::new();
+    for value in headers.get_all("connection") {
+        for token in value.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                connection_tokens.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    let mut out = Headers::with_capacity(headers.len());
+    for header in headers.iter() {
+        let name = header.name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "host"
+        ) || connection_tokens.iter().any(|token| token == &name)
+        {
+            continue;
+        }
+        out.push_header(header.clone());
+    }
+    out
+}
+
+/// Decodes a request body to plaintext.
+fn decode_body(request: &Request) -> Result<Bytes, WireError> {
+    match request.encoding {
+        RequestEncoding::Identity => Ok(request.body.clone()),
+        RequestEncoding::Zstd => r9842_codec::decompress(&request.body)
+            .map(Bytes::from)
+            .map_err(|error| {
+                WireError::new(
+                    wirecodes::INTEGRITY_MISMATCH,
+                    format!("invalid zstd body: {error}"),
+                )
+            }),
+        // `RequestEncoding` is `#[non_exhaustive]`: a future encoding is one
+        // this server cannot decode.
+        _ => Err(WireError::new(
+            wirecodes::INTEGRITY_MISMATCH,
+            "unsupported request body encoding",
+        )),
+    }
+}
+
+/// Caps a diagnostic at [`MAX_ERROR_MESSAGE`] bytes on a character boundary.
+fn truncate_message(message: &str) -> String {
+    if message.len() <= MAX_ERROR_MESSAGE {
+        return message.to_owned();
+    }
+    let mut end = MAX_ERROR_MESSAGE;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_messages_on_char_boundaries() {
+        let message = "é".repeat(MAX_ERROR_MESSAGE);
+        let truncated = truncate_message(&message);
+        assert!(truncated.len() <= MAX_ERROR_MESSAGE);
+        assert!(message.is_char_boundary(truncated.len()));
+        assert_eq!(truncate_message("short"), "short");
+    }
+
+    #[test]
+    fn strips_hop_by_hop_request_headers() {
+        let mut headers = Headers::new();
+        headers.push("Host", "example");
+        headers.push("Connection", "keep-alive, x-noise");
+        headers.push("X-Noise", "1");
+        headers.push("Content-Type", "application/json");
+        headers.push("Transfer-Encoding", "chunked");
+        let filtered = filter_request_headers(&headers);
+        let names: Vec<&str> = filtered.iter().map(|header| header.name.as_str()).collect();
+        assert_eq!(names, ["Content-Type"]);
+    }
+
+    #[test]
+    fn reads_leading_ids_from_raw_payloads() {
+        let payload = Bytes::from(vec![0, 0, 0, 0, 0, 0, 0, 7, 1, 2]);
+        let frame = Frame::new(FrameType::Request, payload);
+        assert_eq!(leading_u64(&frame), Some(7));
+        let frame = Frame::empty(FrameType::Request);
+        assert_eq!(leading_u64(&frame), None);
+    }
+}

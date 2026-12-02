@@ -1,0 +1,437 @@
+//! Upstream HTTP/1.1 forwarding.
+//!
+//! One exchange gets one upstream TCP connection: v3 forbids multiplexing on
+//! one tunnel connection, and a dedicated socket makes `CANCEL` a plain abort.
+//! The response body is streamed chunk by chunk into a
+//! [`BufferState`](crate::buffer::BufferState); nothing is read to end.
+//!
+//! Nothing here spawns a task. The caller owns the exchange and drives
+//! [`UpstreamResponse::pump`] concurrently with
+//! [`UpstreamResponse::connection`], so dropping the caller's task cancels both
+//! sides at once.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::client::conn::http1::{Connection, SendRequest};
+use hyper::{HeaderMap, Method, Request as HttpRequest, Response as HttpResponse};
+use hyper_util::rt::TokioIo;
+use r9842_wire::{Header, Headers};
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::buffer::BufferState;
+use crate::error::{Error, Result};
+use crate::wirecodes::{self, UpstreamFailure};
+
+/// Request body type used for every forwarded request.
+pub(crate) type ClientBody = http_body_util::Full<Bytes>;
+
+/// Upstream connection type: plain TCP carrying HTTP/1.1.
+pub(crate) type UpstreamConnection = Connection<TokioIo<TcpStream>, ClientBody>;
+
+/// A parsed upstream base URL: `http://host[:port]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamBase {
+    host: String,
+    port: u16,
+    /// `host:port` exactly as used in the `Host` header.
+    authority: String,
+}
+
+impl UpstreamBase {
+    /// Parses an `http://host[:port]` base URL.
+    ///
+    /// Plain HTTP only: the test server terminates TLS for the tunnel and
+    /// forwards cleartext to its upstream, so `https://` is rejected instead of
+    /// silently downgraded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidUpstream`] for anything that is not an absolute
+    /// `http://` URL with a host and no path, query or fragment.
+    pub fn parse(value: &str) -> Result<Self> {
+        let trimmed = value.trim();
+        let Some(rest) = trimmed.strip_prefix("http://") else {
+            return Err(Error::InvalidUpstream {
+                value: value.to_owned(),
+                reason: "must start with http://",
+            });
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            return Err(Error::InvalidUpstream {
+                value: value.to_owned(),
+                reason: "missing host",
+            });
+        }
+        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            return Err(Error::InvalidUpstream {
+                value: value.to_owned(),
+                reason: "must not contain a path, query or fragment",
+            });
+        }
+
+        let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+            let Some(close) = bracketed.find(']') else {
+                return Err(Error::InvalidUpstream {
+                    value: value.to_owned(),
+                    reason: "unterminated IPv6 literal",
+                });
+            };
+            let host = format!("[{}]", &bracketed[..close]);
+            let suffix = &bracketed[close + 1..];
+            let port = match suffix.strip_prefix(':') {
+                Some(port) => parse_port(value, port)?,
+                None if suffix.is_empty() => 80,
+                None => {
+                    return Err(Error::InvalidUpstream {
+                        value: value.to_owned(),
+                        reason: "unexpected bytes after IPv6 literal",
+                    });
+                }
+            };
+            (host, port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((host, port)) => (host.to_owned(), parse_port(value, port)?),
+                None => (rest.to_owned(), 80),
+            }
+        };
+
+        if host.is_empty() {
+            return Err(Error::InvalidUpstream {
+                value: value.to_owned(),
+                reason: "missing host",
+            });
+        }
+        let authority = if port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(Self {
+            host,
+            port,
+            authority,
+        })
+    }
+
+    /// Host without IPv6 brackets, for DNS and `TcpStream::connect`.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        self.host.trim_start_matches('[').trim_end_matches(']')
+    }
+
+    /// TCP port.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// `host:port` used as the `Host` header value.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+}
+
+fn parse_port(value: &str, port: &str) -> Result<u16> {
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => Err(Error::InvalidUpstream {
+            value: value.to_owned(),
+            reason: "port must be an integer in 1..=65535",
+        }),
+        Ok(port) => Ok(port),
+    }
+}
+
+/// An upstream request ready to forward.
+#[derive(Debug)]
+pub(crate) struct UpstreamRequest {
+    /// HTTP method.
+    pub(crate) method: Method,
+    /// Origin-form path with query.
+    pub(crate) path: String,
+    /// Request headers with hop-by-hop fields already removed.
+    pub(crate) headers: Headers,
+    /// Plaintext request body.
+    pub(crate) body: Bytes,
+}
+
+/// Timing settings for one upstream exchange.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpstreamSettings {
+    /// Deadline for TCP connect plus the HTTP/1 handshake.
+    pub(crate) connect_timeout: Duration,
+    /// Deadline for the response head.
+    pub(crate) head_timeout: Duration,
+}
+
+/// A live upstream exchange: head information plus the two futures to drive.
+#[derive(Debug)]
+pub(crate) struct UpstreamResponse {
+    /// Upstream status code.
+    pub(crate) status: u16,
+    /// Filtered response headers.
+    pub(crate) headers: Headers,
+    /// Task driving the HTTP/1 connection; aborting it closes the socket.
+    pub(crate) connection: JoinHandle<()>,
+    /// The response body stream.
+    pub(crate) body: Incoming,
+    /// Keep-alive sender; dropping it closes the upstream connection.
+    pub(crate) sender: SendRequest<ClientBody>,
+}
+
+impl UpstreamResponse {
+    /// Streams the body into `buffer` while driving the connection.
+    ///
+    /// Returns after the body ended and the buffer is marked complete, or
+    /// after a failure was recorded in the buffer.
+    pub(crate) async fn pump(self, buffer: Arc<BufferState>, idle_timeout: Duration) {
+        let Self {
+            connection,
+            mut body,
+            sender,
+            ..
+        } = self;
+        // Keep the sender and the connection task alive until the body ends;
+        // dropping either closes the upstream stream.
+        let _sender = sender;
+        loop {
+            match timeout(idle_timeout, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        buffer.push(data.clone());
+                    }
+                }
+                Ok(Some(Err(_))) => {
+                    buffer.fail(wirecodes::UPSTREAM_RESET, "upstream connection reset");
+                    break;
+                }
+                Ok(None) => {
+                    buffer.finish();
+                    break;
+                }
+                Err(_) => {
+                    buffer.fail(wirecodes::UPSTREAM_TIMEOUT, "upstream body went idle");
+                    break;
+                }
+            }
+        }
+        connection.abort();
+        let _ = connection.await;
+    }
+}
+
+/// Dials the upstream, sends the request and returns once the response head
+/// arrives.
+///
+/// # Errors
+///
+/// Returns an [`UpstreamFailure`] describing why no usable exchange was
+/// established. The buffer is untouched in that case.
+pub(crate) async fn execute(
+    base: &UpstreamBase,
+    request: UpstreamRequest,
+    settings: UpstreamSettings,
+    buffer: &BufferState,
+) -> std::result::Result<UpstreamResponse, UpstreamFailure> {
+    let connect = timeout(
+        settings.connect_timeout,
+        TcpStream::connect((base.host(), base.port())),
+    )
+    .await;
+    let tcp = match connect {
+        Err(_) | Ok(Err(_)) => return Err(UpstreamFailure::Connect),
+        Ok(Ok(tcp)) => tcp,
+    };
+    // Best effort: an error here costs latency, never correctness.
+    let _ = tcp.set_nodelay(true);
+
+    let io = TokioIo::new(tcp);
+    let handshake = hyper::client::conn::http1::handshake(io);
+    let (mut sender, connection) = match timeout(settings.connect_timeout, handshake).await {
+        Err(_) | Ok(Err(_)) => return Err(UpstreamFailure::Connect),
+        Ok(Ok(pair)) => pair,
+    };
+
+    let request = build_http_request(base, request).map_err(UpstreamFailure::Invalid)?;
+
+    // `send_request` only queues the request; the connection future must run
+    // concurrently for it to be written and for the response to come back.
+    // The guard aborts that task if this function is dropped (a cancel during
+    // the head wait) or returns an error, so no half-open upstream survives.
+    let connection = ConnectionGuard::spawn(connection);
+    let head = timeout(settings.head_timeout, sender.send_request(request)).await;
+    let response: HttpResponse<Incoming> = match head {
+        Err(_) => return Err(UpstreamFailure::TimeoutNoHead),
+        Ok(Err(_)) => return Err(UpstreamFailure::BadResponse),
+        Ok(Ok(response)) => response,
+    };
+    let connection = connection
+        .into_handle()
+        .ok_or_else(|| UpstreamFailure::BadResponse)?;
+
+    let (parts, body) = response.into_parts();
+    let status = parts.status.as_u16();
+    let headers = convert_headers(&parts.headers);
+    buffer.set_head(status, headers.clone());
+
+    Ok(UpstreamResponse {
+        status,
+        headers,
+        connection,
+        body,
+        sender,
+    })
+}
+
+/// Owns the connection task during the head wait.
+///
+/// [`execute`] spawns the HTTP/1 connection so `send_request` can be written
+/// and answered. If the exchange is dropped (client cancelled or disconnected)
+/// or fails, the guard aborts the task so the upstream socket closes too.
+struct ConnectionGuard {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ConnectionGuard {
+    /// Spawns the connection future on the current runtime.
+    fn spawn(connection: UpstreamConnection) -> Self {
+        let handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// Hands the task over to the caller, or `None` when it already finished.
+    fn into_handle(mut self) -> Option<JoinHandle<()>> {
+        self.handle.take()
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn build_http_request(
+    base: &UpstreamBase,
+    request: UpstreamRequest,
+) -> Result<HttpRequest<ClientBody>> {
+    let mut builder = HttpRequest::builder()
+        .method(request.method)
+        .uri(request.path.as_str());
+    for header in request.headers.iter() {
+        // A client cannot choose the upstream authority.
+        if header.name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let name = hyper::header::HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+            Error::InvalidUpstream {
+                value: header.name.clone(),
+                reason: "header name cannot be represented in HTTP/1.1",
+            }
+        })?;
+        let value = hyper::header::HeaderValue::from_str(&header.value).map_err(|_| {
+            Error::InvalidUpstream {
+                value: header.value.clone(),
+                reason: "header value cannot be represented in HTTP/1.1",
+            }
+        })?;
+        builder = builder.header(name, value);
+    }
+    builder = builder.header(hyper::header::HOST, base.authority());
+    builder
+        .body(ClientBody::new(request.body))
+        .map_err(|_| Error::InvalidUpstream {
+            value: request.path,
+            reason: "invalid request target",
+        })
+}
+
+/// Copies upstream response headers, dropping hop-by-hop and framing fields.
+fn convert_headers(headers: &HeaderMap) -> Headers {
+    let mut out = Headers::with_capacity(headers.len());
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+        ) {
+            continue;
+        }
+        if let Ok(text) = value.to_str() {
+            out.push_header(Header::new(name.as_str(), text));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bases() {
+        let base = UpstreamBase::parse("http://127.0.0.1:9000").unwrap();
+        assert_eq!(base.host(), "127.0.0.1");
+        assert_eq!(base.port(), 9000);
+        assert_eq!(base.authority(), "127.0.0.1:9000");
+
+        let base = UpstreamBase::parse("http://example.test/").unwrap();
+        assert_eq!(base.port(), 80);
+        assert_eq!(base.authority(), "example.test");
+
+        let base = UpstreamBase::parse("http://[::1]:8080").unwrap();
+        assert_eq!(base.host(), "::1");
+        assert_eq!(base.port(), 8080);
+        assert_eq!(base.authority(), "[::1]:8080");
+    }
+
+    #[test]
+    fn rejects_bad_bases() {
+        for value in [
+            "https://example.test",
+            "example.test",
+            "http://",
+            "http://example.test/path",
+            "http://example.test:0",
+            "http://[::1",
+        ] {
+            assert!(
+                UpstreamBase::parse(value).is_err(),
+                "{value} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn drops_framing_headers_from_responses() {
+        let mut map = HeaderMap::new();
+        map.insert("content-type", "text/plain".parse().unwrap());
+        map.insert("transfer-encoding", "chunked".parse().unwrap());
+        map.insert("connection", "keep-alive".parse().unwrap());
+        let headers = convert_headers(&map);
+        let names: Vec<&str> = headers.iter().map(|header| header.name.as_str()).collect();
+        assert_eq!(names, ["content-type"]);
+    }
+}
