@@ -36,6 +36,7 @@
 
 use std::io::{Cursor, Write as _};
 
+use crate::frame::{enforce_window_limit, parse_frame_header};
 use crate::limits::read_to_end_limited;
 use crate::{DecodeLimits, DictSha, Error, Level, Result};
 
@@ -44,9 +45,6 @@ pub const DCZ2_MAGIC: [u8; 8] = [0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00]
 
 /// Total dcz2 header length: 8-byte magic plus 32-byte SHA-256.
 pub const DCZ2_HEADER_LEN: usize = 40;
-
-/// The four zstd frame magic bytes (`0xFD2FB528`, little endian on the wire).
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// Encodes `body` against `base` into the dcz2 wire format.
 ///
@@ -120,9 +118,11 @@ pub fn decode_dcz2(payload: &[u8], base: &[u8]) -> Result<Vec<u8>> {
 ///
 /// # Protocol mapping
 ///
-/// `OutputTooLarge` and `WindowTooLarge` map to `1006 FRAME_TOO_LARGE`;
-/// `BadZstdFrame`, `TrailingData`, `DictionaryMismatch` and decode `Io` errors
-/// map to `1011 INTEGRITY_MISMATCH` (`docs/wire-v3.md` §7/§8).
+/// `OutputTooLarge` and `WindowTooLarge` map to `1006 FRAME_TOO_LARGE`.
+/// `BadZstdFrame`, `TrailingData`, `DictionaryMismatch`, `BadDcz2Magic`,
+/// `TruncatedDcz2Header` and decode `Io` errors map to `1011
+/// INTEGRITY_MISMATCH` (`docs/wire-v3.md` §7/§8). `EmptyDictionary` is a local
+/// caller error and never reaches the wire.
 pub fn decode_dcz2_with_limits(
     payload: &[u8],
     base: &[u8],
@@ -196,107 +196,9 @@ fn split_header(payload: &[u8]) -> Result<(DictSha, &[u8])> {
 /// Only the header is parsed; block data is left to zstd. This is enough to
 /// reject every non-conforming frame shape before decompression starts.
 fn validate_frame_header(stream: &[u8], limits: &DecodeLimits) -> Result<()> {
-    if stream.len() < 5 {
-        return Err(Error::BadZstdFrame {
-            reason: "payload does not contain a zstd frame",
-        });
+    let header = parse_frame_header(stream)?;
+    if let Some(reason) = header.dcz2_violation() {
+        return Err(Error::BadZstdFrame { reason });
     }
-    if stream[..4] != ZSTD_MAGIC {
-        return Err(Error::BadZstdFrame {
-            reason: "bad zstd frame magic",
-        });
-    }
-
-    let descriptor = stream[4];
-
-    // Bit 3 is the zstd Reserved_bit. Bit 4 is the Unused_bit, which RFC 8878
-    // says decoders must ignore, so it is not checked here.
-    if descriptor & 0b0000_1000 != 0 {
-        return Err(Error::BadZstdFrame {
-            reason: "zstd reserved bit is set",
-        });
-    }
-    if descriptor & 0b0000_0011 != 0 {
-        return Err(Error::BadZstdFrame {
-            reason: "zstd frame declares a dictionary ID",
-        });
-    }
-    if descriptor & 0b0000_0100 == 0 {
-        return Err(Error::BadZstdFrame {
-            reason: "zstd frame has no content checksum",
-        });
-    }
-
-    let single_segment = descriptor & 0b0010_0000 != 0;
-    let fcs_flag = descriptor >> 6;
-    let mut pos = 5usize;
-
-    // Window_Descriptor is present unless the frame is single-segment. In that
-    // case the frame content size doubles as the window size (RFC 8878
-    // §3.1.1.1.2).
-    let mut window_size = None;
-    if !single_segment {
-        let Some(&window_descriptor) = stream.get(pos) else {
-            return Err(Error::BadZstdFrame {
-                reason: "truncated zstd frame header",
-            });
-        };
-        pos += 1;
-
-        let exponent = u32::from(window_descriptor >> 3);
-        let mantissa = u64::from(window_descriptor & 0b111);
-        let window_base = 1u64 << (10 + exponent);
-        window_size = Some(window_base + (window_base / 8) * mantissa);
-    }
-
-    let fcs_len = match fcs_flag {
-        0 => usize::from(single_segment),
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    if stream.len() < pos + fcs_len {
-        return Err(Error::BadZstdFrame {
-            reason: "truncated zstd frame header",
-        });
-    }
-
-    if single_segment {
-        let mut fcs = read_le_u64(&stream[pos..pos + fcs_len]);
-        if fcs_len == 2 {
-            // Two-byte frame content sizes carry an implicit +256 offset.
-            fcs += 256;
-        }
-        window_size = Some(fcs);
-    }
-
-    if let Some(window_size) = window_size {
-        let max_window_size = max_window_size(limits.max_window_log);
-        if window_size > max_window_size {
-            return Err(Error::WindowTooLarge {
-                window_size,
-                max_window_log: limits.max_window_log,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-/// Reads up to eight little-endian bytes into a `u64`.
-fn read_le_u64(bytes: &[u8]) -> u64 {
-    let mut value = 0u64;
-    for (index, &byte) in bytes.iter().enumerate() {
-        value |= u64::from(byte) << (8 * index);
-    }
-    value
-}
-
-/// Returns the largest window size allowed by `max_window_log`.
-fn max_window_size(max_window_log: u32) -> u64 {
-    if max_window_log >= 64 {
-        u64::MAX
-    } else {
-        1u64 << max_window_log
-    }
+    enforce_window_limit(&header, limits.max_window_log)
 }

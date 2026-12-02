@@ -8,6 +8,9 @@
 
 use std::io::{self, BufRead, Cursor, Read, Write};
 
+use crate::frame::{
+    PrefixedReader, enforce_window_limit, parse_standard_frame_header, read_frame_prefix,
+};
 use crate::limits::read_to_end_limited;
 use crate::{DecodeLimits, Error, Level, Result};
 
@@ -37,27 +40,39 @@ pub fn decompress(payload: &[u8]) -> Result<Vec<u8>> {
 /// Decompresses plain zstd frames (no dictionary) with explicit limits.
 ///
 /// Concatenated frames are decoded as one stream (this mirrors the downlink
-/// rule that response chunks form one zstd stream). The zstd decoder verifies
-/// each frame checksum. On any error the partially decoded output is dropped
-/// and `Err` is returned instead.
+/// rule that response chunks form one zstd stream). Only the first frame's
+/// header is inspected; later frames are left entirely to zstd, so
+/// concatenation stays valid. A payload that begins with a skippable frame is
+/// legal zstd and is passed through unchanged. The zstd decoder verifies each
+/// frame checksum. On any error the partially decoded output is dropped and
+/// `Err` is returned instead.
 ///
-/// `limits.max_window_log` is applied to the decoder before any input is
-/// consumed, so a frame declaring a larger window is rejected without
-/// allocating it.
+/// `limits.max_window_log` is enforced twice: the first standard frame's header
+/// is parsed here and rejected with [`Error::WindowTooLarge`] before
+/// decompression allocates anything, and the same limit is also applied to the
+/// zstd decoder before any input is consumed.
 ///
 /// # Errors
 ///
 /// - [`Error::OutputTooLarge`] when the stream would produce more than
 ///   `limits.max_output_bytes` plaintext bytes.
-/// - [`Error::WindowTooLarge`] is *not* produced here when zstd itself rejects
-///   the window; that surfaces as [`Error::Io`]. The limit is still enforced.
-/// - [`Error::BadZstdFrame`] for empty input (no frame at all).
-/// - [`Error::Io`] for malformed or truncated input and checksum mismatches.
+/// - [`Error::WindowTooLarge`] when the first frame declares a window larger
+///   than `2^limits.max_window_log`; this maps to `1006 FRAME_TOO_LARGE`.
+/// - [`Error::BadZstdFrame`] for empty input, bad or truncated frame headers.
+/// - [`Error::Io`] for malformed or truncated input, corrupt blocks, checksum
+///   mismatches and oversized windows that zstd itself rejects (for example in
+///   a later concatenated frame or behind a skippable prefix).
 pub fn decompress_with_limits(payload: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>> {
     if payload.is_empty() {
         return Err(Error::BadZstdFrame {
             reason: "empty zstd input",
         });
+    }
+
+    // A skippable prefix has no declared window, so it is left to zstd; the
+    // zstd-level limit below still applies to every standard frame.
+    if let Some(header) = parse_standard_frame_header(payload)? {
+        enforce_window_limit(&header, limits.max_window_log)?;
     }
 
     let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(payload))?;
@@ -135,14 +150,17 @@ impl<W: Write> Write for StreamEncoder<W> {
 
 /// Streaming zstd decoder (no dictionary).
 ///
-/// The decoder enforces a zstd window log limit of 27 by default, matching
-/// `docs/wire-v3.md` §9. Use [`StreamDecoder::new_with_window_log_max`] to
-/// tighten it (or to relax it for a trusted peer).
+/// [`StreamDecoder::new`] enforces a zstd window log limit of 27 by default,
+/// matching `docs/wire-v3.md` §7/§9. Use
+/// [`StreamDecoder::new_with_window_log_max`] to tighten it (or to relax it for
+/// a trusted peer). The limit is checked when the first frame header arrives
+/// (at construction for buffered readers with data already available) and
+/// surfaces as [`Error::WindowTooLarge`] rather than an opaque zstd error.
 ///
 /// This type imposes no output limit: the session layer must count plaintext
 /// bytes against `body_len`/`max_frame` and abort when they exceed it.
 pub struct StreamDecoder<R: BufRead> {
-    inner: zstd::stream::read::Decoder<'static, R>,
+    inner: zstd::stream::read::Decoder<'static, PrefixedReader<R>>,
 }
 
 impl<R: BufRead> StreamDecoder<R> {
@@ -151,22 +169,34 @@ impl<R: BufRead> StreamDecoder<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the zstd context cannot be configured.
+    /// Returns [`Error::WindowTooLarge`] if the first frame declares a window
+    /// larger than `2^27`, [`Error::BadZstdFrame`] if the input does not start
+    /// with a zstd frame, or [`Error::Io`] if the zstd context cannot be
+    /// configured.
     pub fn new(reader: R) -> Result<Self> {
         Self::new_with_window_log_max(reader, DecodeLimits::DEFAULT_MAX_WINDOW_LOG)
     }
 
     /// Creates a decoder that rejects zstd windows larger than `2^max_window_log`.
     ///
-    /// The limit is applied before any input is consumed, so an oversized
-    /// window is rejected without allocating it.
+    /// The first frame's header is read (and buffered for replay) before the
+    /// zstd decoder is created, so an oversized window is rejected without
+    /// allocating for it. This may block until the header bytes or EOF arrive
+    /// on a live stream.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the zstd context cannot be configured or the
-    /// window log value is invalid for zstd.
+    /// Returns [`Error::WindowTooLarge`] if the first frame declares a window
+    /// larger than `2^max_window_log`, [`Error::BadZstdFrame`] if the input does
+    /// not start with a complete zstd frame header, or [`Error::Io`] if the
+    /// reader or the zstd context fails.
     pub fn new_with_window_log_max(reader: R, max_window_log: u32) -> Result<Self> {
-        let mut inner = zstd::stream::read::Decoder::with_buffer(reader)?;
+        let (header, prefixed) = read_frame_prefix(reader)?;
+        if let Some(header) = &header {
+            enforce_window_limit(header, max_window_log)?;
+        }
+
+        let mut inner = zstd::stream::read::Decoder::with_buffer(prefixed)?;
         inner.window_log_max(max_window_log)?;
         Ok(Self { inner })
     }
@@ -185,9 +215,15 @@ impl<R: BufRead> StreamDecoder<R> {
     /// [`StreamDecoder::finish_checked`] when that matters. In the protocol,
     /// response completeness is authoritative from `RESPONSE_END`, not from
     /// this call.
+    ///
+    /// The frame header inspected by [`StreamDecoder::new`] was taken from the
+    /// underlying reader and is buffered here. It is replayed once zstd reads
+    /// it, so the returned reader is positioned correctly after any `read`
+    /// call; calling `finish` without reading discards those buffered header
+    /// bytes (at most 18) instead of returning them.
     #[must_use]
     pub fn finish(self) -> R {
-        self.inner.finish()
+        self.inner.finish().into_inner()
     }
 
     /// Drains the remaining plaintext, requires the zstd stream to end
@@ -197,19 +233,26 @@ impl<R: BufRead> StreamDecoder<R> {
     /// [`Error::Io`] instead of silently succeeding; the decoder consumes input
     /// to EOF, so this can block on a live stream.
     ///
-    /// This checks zstd framing only. Trailing bytes (a second frame, padding)
-    /// are not rejected here, and protocol-level completeness is defined by
-    /// `RESPONSE_END`. Use this on a stream that is known to be complete.
+    /// Trailing bytes are handled by zstd as it keeps reading: a second valid
+    /// frame is decoded as a concatenated stream and this call waits for its
+    /// footer, zero padding and any other non-frame trailing bytes fail with
+    /// [`Error::Io`] (`Unknown frame descriptor`), and a truncated second frame
+    /// fails with [`Error::Io`] (`incomplete frame`). A decoder put in
+    /// [`StreamDecoder::single_frame`] mode stops at the first frame footer and
+    /// leaves trailing bytes unread instead. Protocol-level completeness is
+    /// defined by `RESPONSE_END`; use this on a stream that is known to be
+    /// complete.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] when the stream ends before the zstd frame footer,
-    /// or when the decoder or underlying reader fails.
+    /// when trailing bytes are not decodable frames, or when the decoder or
+    /// underlying reader fails.
     pub fn finish_checked(mut self) -> Result<R> {
         let mut sink = [0u8; 16 * 1024];
         loop {
             match self.inner.read(&mut sink) {
-                Ok(0) => return Ok(self.inner.finish()),
+                Ok(0) => return Ok(self.inner.finish().into_inner()),
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(Error::Io(err)),
@@ -218,9 +261,13 @@ impl<R: BufRead> StreamDecoder<R> {
     }
 
     /// Returns a reference to the underlying reader.
+    ///
+    /// The same buffering caveat as [`StreamDecoder::finish`] applies: before
+    /// the decoder has read the buffered frame header, this reader is already
+    /// advanced past it.
     #[must_use]
     pub fn get_ref(&self) -> &R {
-        self.inner.get_ref()
+        self.inner.get_ref().inner()
     }
 }
 

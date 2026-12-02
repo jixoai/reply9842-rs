@@ -10,7 +10,15 @@
 //! | [`Error::OutputTooLarge`], [`Error::WindowTooLarge`] | `1006 FRAME_TOO_LARGE` |
 //! | [`Error::BadZstdFrame`], [`Error::TrailingData`] | `1011 INTEGRITY_MISMATCH` |
 //! | [`Error::DictionaryMismatch`] | `1011 INTEGRITY_MISMATCH` |
+//! | [`Error::BadDcz2Magic`], [`Error::TruncatedDcz2Header`] | `1011 INTEGRITY_MISMATCH` (dcz header mismatch) |
 //! | [`Error::Io`] from a decoder (truncated frame, corrupt block, CRC failure) | `1011 INTEGRITY_MISMATCH` |
+//!
+//! The rule of thumb is: *resource limits* (output size, window log) are the
+//! only `1006` cases; everything about the compressed input itself — bad or
+//! truncated frames, trailing bytes, checksum/hash failures, a bad dcz2 magic
+//! or a short dcz2 header — is `1011`. [`Error::EmptyDictionary`] and encoder
+//! `Io` errors never reach the wire: they are local caller/configuration
+//! errors, rejected before a frame is built or while spooling to disk.
 //!
 //! Frame-level problems are deliberately *not* folded into [`Error::Io`], so
 //! conformance tests and metrics can distinguish them.
@@ -38,8 +46,9 @@ pub enum Error {
     ///
     /// This covers a missing/short frame, bad frame magic, set reserved bits,
     /// a declared dictionary ID, a missing content checksum, and a truncated
-    /// frame header. The protocol layer maps it to
-    /// `1011 INTEGRITY_MISMATCH`.
+    /// frame header. The plain zstd decoders raise the frame-shape subset; the
+    /// dcz2 decoder additionally raises the invariant subset. The protocol
+    /// layer maps it to `1011 INTEGRITY_MISMATCH`.
     #[cfg(feature = "zstd")]
     #[error("invalid zstd frame: {reason}")]
     BadZstdFrame {
@@ -71,7 +80,11 @@ pub enum Error {
 
     /// The zstd frame declares a window larger than the configured limit.
     ///
-    /// The protocol layer maps it to `1006 FRAME_TOO_LARGE`.
+    /// Raised by `decompress`/`decompress_with_limits`/`StreamDecoder` when the
+    /// first frame's header declares an oversized window, and by the dcz2
+    /// decoder for the single frame it requires. Without this check zstd
+    /// reports the same condition as an opaque [`Error::Io`]. The protocol
+    /// layer maps it to `1006 FRAME_TOO_LARGE`.
     #[cfg(feature = "zstd")]
     #[error("zstd frame window of {window_size} bytes exceeds 2^{max_window_log}")]
     WindowTooLarge {
