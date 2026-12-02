@@ -51,7 +51,8 @@ invalid UTF-8 in string fields, and trailing bytes in fixed-layout frames.
 - `value` MUST be UTF-8 and MUST NOT contain CR, LF, NUL, other C0 controls
   (except HTAB) or DEL. A value MUST NOT begin with SP/HTAB (no obs-fold).
 - The canonical encoder form is `name: value\n` with exactly one SP after the
-  colon. Decoders accept zero or one SP and preserve any further bytes.
+  colon. Decoders accept zero or one SP after the colon; any further leading
+  SP/HTAB is rejected (no obs-fold).
 - A header block MUST be at most 256 KiB and at most 1024 lines. Both sides
   MUST enforce this **before allocating the parsed representation**; the limit
   is fixed in v3 and is not negotiated.
