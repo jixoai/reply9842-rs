@@ -592,6 +592,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9842-testserver"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "r9842-codec",
+ "r9842-transport",
+ "r9842-wire",
+ "rcgen",
+ "rustls",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "r9842-transport"
 version = "0.1.0"
 dependencies = [
