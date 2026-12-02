@@ -10,9 +10,13 @@
 //!   `CANCEL` when the downstream disappears);
 //! - [`Event`] stream sufficient to rebuild the Go `stats.Record`.
 //!
-//! `FeaturePolicy` is the plug point for `delta` and `downlink-zstd`. Phase 1
-//! implements neither; `Off` bypasses them entirely and `On` is rejected at
-//! startup with [`ClientError::UnsupportedFeature`].
+//! `FeaturePolicy` gates the optional AI-SSE layers. `delta` sends request
+//! bodies as dcz2 against a base picked from [`r9842_history::DiskHistory`];
+//! `downlink-zstd` asks the server to compress and lets
+//! [`r9842_session::Session`] decode it; `resume` drives retention and resend.
+//! `Off` bypasses a layer completely. `Auto` is the Phase 1 pass-through: the
+//! traffic classifier has not landed, so `Auto` behaves like `Off` for the two
+//! data layers.
 //!
 //! # Runtime ownership
 //!
@@ -21,20 +25,13 @@
 //! a dedicated tokio runtime thread and returns a [`ClientHandle`] usable from
 //! any thread.
 //!
-//! # Integration note
+//! # Integration
 //!
-//! `r9842-session` and `r9842-history` are being implemented in parallel and
-//! are not available at the time this crate was written. Their contracts are
-//! encoded in [`session`] (client-facing surface) and in the route/history
-//! seams; the plan integration tasks are:
-//!
-//! - replace [`session`] with `r9842_session::Session<S>` (same methods and
-//!   error variants as `docs/phase1-contracts.md`), keeping the pipeline
-//!   unchanged;
-//! - swap the local Phase 1 estimate (`0.2 * body_len`) for
-//!   `r9842_history::DiskHistory::pick(...).reused_bytes` once the delta layer
-//!   lands;
-//! - declare the two path dependencies in `Cargo.toml` and drop the stand-in.
+//! Tunnel framing, HELLO, one-request-at-a-time exchange and downlink decoding
+//! live in [`r9842_session`]; base history lives in [`r9842_history`]. The
+//! [`session`] module is only a thin adapter (type translation plus wire
+//! accounting), and every history call runs in `spawn_blocking` so the async
+//! request path never performs blocking filesystem I/O.
 //!
 //! The public surface below (`Config`, `EventSink`, `Event`, `Client`,
 //! `ClientHandle`, `start`, `spawn`) matches the contract exactly.
@@ -82,6 +79,7 @@ impl Client {
         let cfg = Arc::new(cfg.normalize()?);
         let listener = http::HttpListener::bind(cfg.listen).await?;
         let local_addr = listener.local_addr();
+        let history = pipeline::Engine::open_history(&cfg).await?.map(Arc::new);
         let engine = Arc::new(pipeline::Engine {
             config: Arc::clone(&cfg),
             policy: Arc::new(RoutePolicy::new(&cfg.routes)?),
@@ -89,6 +87,8 @@ impl Client {
                 .map(|_| tunnel::RoutePool::new())
                 .collect(),
             sink: Arc::clone(&sink),
+            history,
+            request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let join = tokio::spawn(async move {
@@ -199,34 +199,51 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
                     }
                 };
                 let local_addr = listener.local_addr();
-                if ready_tx.send(Ok(local_addr)).is_err() {
-                    return;
-                }
+                // Resolve everything that can fail *before* reporting
+                // readiness: a host must never receive a bound-but-dead handle.
                 let policy = match RoutePolicy::new(&cfg.routes) {
                     Ok(policy) => Arc::new(policy),
                     Err(error) => {
-                        // The listener is bound but the configuration proved
-                        // invalid; the host sees the error only through the
-                        // readiness channel, so it must not be dropped.
-                        let _ = error;
+                        let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
                 let pools = (0..policy.len())
                     .map(|_| tunnel::RoutePool::new())
                     .collect();
+                let history = match pipeline::Engine::open_history(&cfg).await {
+                    Ok(history) => history.map(Arc::new),
+                    Err(error) => {
+                        let _ = error;
+                        None
+                    }
+                };
                 let engine = Arc::new(pipeline::Engine {
                     config: Arc::clone(&cfg),
                     policy,
                     pools,
                     sink,
+                    history,
+                    request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 });
+                // The listener owns its own shutdown channel; `spawn` keeps
+                // driving `serve` until it returns, so the bounded drain in
+                // `HttpListener::serve` actually runs before the runtime is
+                // dropped. Cancelling `serve` here would abort in-flight
+                // responses instead of draining them.
+                // The listener is bound and the configuration is valid.
+                if ready_tx.send(Ok(local_addr)).is_err() {
+                    return;
+                }
                 let (internal_tx, internal_rx) = tokio::sync::watch::channel(false);
-                let serve = listener.serve(engine, internal_rx);
+                let mut serve = std::pin::pin!(listener.serve(engine, internal_rx));
                 tokio::select! {
-                    _ = serve => {}
+                    _ = &mut serve => {}
                     _ = shutdown_rx => {
+                        // Signal the listener and keep awaiting it so its
+                        // bounded drain runs before the runtime is dropped.
                         let _ = internal_tx.send(true);
+                        let _ = (&mut serve).await;
                     }
                 }
             });
@@ -294,20 +311,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_delta_is_rejected_at_startup() {
+    async fn delta_on_is_accepted_at_startup() {
+        let mut cfg = test_config();
+        cfg.features.delta = FeatureSwitch::On;
+        cfg.history_bytes = 1 << 20;
+        // A directory that can be created: delta=On is a supported
+        // configuration once a usable history exists.
+        let dir = std::env::temp_dir().join(format!("r9842-client-test-{}", std::process::id()));
+        cfg.history_dir = dir.clone();
+        let handle = Client::start(cfg, Arc::new(NoopSink))
+            .await
+            .expect("delta=On with a history directory starts");
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delta_on_without_history_dir_is_rejected() {
         let mut cfg = test_config();
         cfg.features.delta = FeatureSwitch::On;
         let error = match Client::start(cfg, Arc::new(NoopSink)).await {
             Ok(handle) => {
                 handle.shutdown().await;
-                panic!("start should have rejected delta=On");
+                panic!("start should have rejected delta=On without history_dir");
             }
             Err(error) => error,
         };
-        assert!(matches!(
-            error,
-            ClientError::UnsupportedFeature { layer: "delta" }
-        ));
+        assert!(
+            matches!(error, ClientError::Config { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn downlink_zstd_on_is_accepted_at_startup() {
+        let mut cfg = test_config();
+        cfg.features.downlink_zstd = FeatureSwitch::On;
+        let handle = Client::start(cfg, Arc::new(NoopSink))
+            .await
+            .expect("downlink-zstd=On starts");
+        handle.shutdown().await;
     }
 
     #[test]

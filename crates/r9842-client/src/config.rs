@@ -73,10 +73,14 @@ impl fmt::Display for FeatureSwitch {
 
 /// Feature policy for the optional AI-SSE layers.
 ///
-/// Phase 1 implements `resume` and leaves `delta`/`downlink-zstd` as compile-
-/// and config-level plug points: `Off` bypasses the layer entirely, `On`
-/// reports [`ClientError::UnsupportedFeature`] at startup instead of silently
-/// pretending to accelerate.
+/// Every layer has three positions:
+///
+/// - `Off` bypasses the layer completely: no history lookup, no dictionary,
+///   no compression request, nothing added to the tunnel stream;
+/// - `On` enables the layer unconditionally;
+/// - `Auto` is the Phase 1 pass-through for `delta`/`downlink-zstd`: the
+///   traffic classifier has not landed yet, so `Auto` currently behaves like
+///   `Off` for those two layers and like `On` for `resume`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FeaturePolicy {
     /// Delta request encoding (dcz2).
@@ -108,20 +112,54 @@ impl FeaturePolicy {
         }
     }
 
-    /// Rejects the Phase 1 combination `layer = On` that has no implementation.
+    /// The delta layer for the AI-SSE optimization group, everything else off.
+    #[must_use]
+    pub const fn delta_only() -> Self {
+        Self {
+            delta: FeatureSwitch::On,
+            downlink_zstd: FeatureSwitch::Off,
+            resume: FeatureSwitch::Off,
+        }
+    }
+
+    /// The downlink compression layer, everything else off.
+    #[must_use]
+    pub const fn downlink_only() -> Self {
+        Self {
+            delta: FeatureSwitch::Off,
+            downlink_zstd: FeatureSwitch::On,
+            resume: FeatureSwitch::Off,
+        }
+    }
+
+    /// Whether the delta layer is active for this request.
+    #[must_use]
+    pub const fn delta_active(&self) -> bool {
+        matches!(self.delta, FeatureSwitch::On)
+    }
+
+    /// Whether the downlink zstd layer is active for this request.
+    #[must_use]
+    pub const fn downlink_active(&self) -> bool {
+        matches!(self.downlink_zstd, FeatureSwitch::On)
+    }
+
+    /// Validates the policy against what the binary can honour.
     ///
-    /// `Auto` is accepted because the classifier only lands with the feature
-    /// layers; for Phase 1 an `Auto` layer simply stays off.
+    /// Both layers are compiled in, so every combination is accepted; the
+    /// check remains so a future build without a layer can reject `On` instead
+    /// of silently ignoring it. `history_dir` must be non-empty for `delta=On`
+    /// because the delta layer needs a baseline store to pick from.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::UnsupportedFeature`] for `delta` or
-    /// `downlink_zstd` set to `On`.
-    pub fn validate(&self) -> Result<(), crate::ClientError> {
-        for (switch, layer) in [(self.delta, "delta"), (self.downlink_zstd, "downlink-zstd")] {
-            if matches!(switch, FeatureSwitch::On) {
-                return Err(crate::ClientError::UnsupportedFeature { layer });
-            }
+    /// Returns [`ClientError::Config`] when `delta=On` is requested without a
+    /// usable history directory.
+    pub fn validate(&self, history_dir: &std::path::Path) -> Result<(), crate::ClientError> {
+        if self.delta_active() && history_dir.as_os_str().is_empty() {
+            return Err(crate::ClientError::Config {
+                message: "delta = On requires a non-empty history_dir".to_owned(),
+            });
         }
         Ok(())
     }
@@ -370,11 +408,10 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ClientError::Config`] for duplicate route ids, no enabled
-    /// route, unparsable server authorities, or non-positive route weights;
-    /// and [`ClientError::UnsupportedFeature`] for Phase 1 `On` layers that are
-    /// not implemented.
+    /// route, unparsable server authorities, non-positive route weights, or a
+    /// `delta = On` policy without a history directory.
     pub fn normalize(self) -> Result<Self, crate::ClientError> {
-        self.features.validate()?;
+        self.features.validate(&self.history_dir)?;
         let mut cfg = self;
         if cfg.routes.is_empty() {
             cfg.routes.push(RouteConfig {

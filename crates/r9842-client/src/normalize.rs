@@ -19,7 +19,18 @@ use r9842_wire::{Header, Headers, Request};
 use crate::target::Target;
 
 /// Maximum request body buffered for one downstream request (32 MiB).
-pub const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+///
+/// This is the absolute ceiling a local client may hand the proxy. The
+/// tunnel's negotiated `max_frame` is lower in practice because a `REQUEST`
+/// frame also carries fixed fields, the method, the path, the header block and
+/// a u64 body-length prefix; [`MAX_REQUEST_BODY`] is `max_frame` minus a
+/// reserved overhead so an accepted body can always be framed.
+pub const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024 - FRAME_OVERHEAD_RESERVE;
+
+/// Bytes reserved inside `max_frame` for everything a `REQUEST` carries
+/// besides the body: the 10-byte frame header, fixed fields, method, path,
+/// header block and the u64 body-length prefix.
+pub const FRAME_OVERHEAD_RESERVE: usize = 64 * 1024;
 
 /// Headers the proxy owns and never forwards (`docs/wire-v3.md` §2).
 ///

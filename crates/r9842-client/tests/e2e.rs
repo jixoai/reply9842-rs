@@ -516,3 +516,144 @@ async fn headers_preserve_duplicate_response_values() {
     assert_port_closed(addr).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn head_committed_then_reset_never_reissues_on_another_route() {
+    // Route A sends a 200 head and dies before its first chunk. The client has
+    // already handed that head to hyper, so a retry on route B would append B's
+    // body to A's 200 status. The only honest outcome is an aborted body.
+    let server_b = FakeServer::start(|_| {
+        vec![Step::Respond(Response::ok(vec![Bytes::from_static(
+            b"different-body",
+        )]))]
+    })
+    .await
+    .expect("server B binds");
+    let server_a = FakeServer::start(move |_| {
+        let mut header_set = Headers::new();
+        header_set.push("content-type", "text/event-stream");
+        vec![Step::ResetAfterHead(r9842_wire::ResponseHead {
+            request_id: 1,
+            status: 200,
+            flags: r9842_wire::ResponseFlags::NONE,
+            encoding: r9842_wire::ResponseEncoding::Identity,
+            body_len: 14,
+            headers: header_set,
+        })]
+    })
+    .await
+    .expect("server A binds");
+    let _ = &server_b;
+
+    let routes = vec![
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("a", format!("127.0.0.1:{}", server_a.addr.port()))
+        },
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("b", format!("127.0.0.1:{}", server_b.addr.port()))
+        },
+    ];
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server_a.addr, FeaturePolicy::plain(), routes),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    // The head is legitimate (A sent it), but the body must be aborted: no
+    // clean chunked terminator and no content from route B.
+    assert!(
+        response.raw.is_empty() || !response.raw.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "the body must not end cleanly: {:?}",
+        response.raw
+    );
+    assert!(
+        !response.body.windows(14).any(|w| w == b"different-body"),
+        "route B's body must never follow route A's 200: {:?}",
+        response.raw
+    );
+    assert_eq!(
+        server_b.snapshot().requests.len(),
+        0,
+        "no re-issue may reach another route once the head was delivered"
+    );
+    assert_eq!(server_a.snapshot().requests.len(), 1);
+
+    let events = sink.snapshot().await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Completed { .. })),
+        "a truncated response must never be Completed: {events:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server_a.stop().await;
+    server_b.stop().await;
+}
+
+#[tokio::test]
+async fn short_body_with_end_is_aborted_as_a_protocol_error() {
+    // body_len=18 but only "abc" plus an END claiming 3 arrive: the END
+    // matches what was produced, so only the declared body_len reveals the
+    // truncation. The downstream must see an aborted body, not a short 200.
+    let server = FakeServer::start(|_| {
+        let mut header_set = Headers::new();
+        header_set.push("content-type", "text/plain");
+        vec![Step::Respond(Response {
+            head: r9842_wire::ResponseHead {
+                request_id: 1,
+                status: 200,
+                flags: r9842_wire::ResponseFlags::NONE,
+                encoding: r9842_wire::ResponseEncoding::Identity,
+                body_len: 18,
+                headers: header_set,
+            },
+            chunks: vec![Bytes::from_static(b"abc")],
+        })]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert!(
+        response.raw.is_empty() || !response.raw.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "a short response must not end cleanly: {:?}",
+        response.raw
+    );
+    let events = sink.snapshot().await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Completed { .. })),
+        "a short response must never be Completed: {events:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}

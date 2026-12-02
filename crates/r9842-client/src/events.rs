@@ -126,6 +126,8 @@ pub struct Record {
     pub response_encoding: &'static str,
     /// Plaintext request body bytes.
     pub up_raw: u64,
+    /// Bytes of the request body covered by the delta base (0 for identity).
+    pub delta_reused_bytes: u64,
     /// Bytes actually written to the tunnel (frame headers included).
     pub up_wire: u64,
     /// Plaintext response bytes delivered downstream.

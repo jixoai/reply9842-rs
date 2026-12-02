@@ -21,10 +21,16 @@ use tokio::sync::Mutex;
 
 use crate::config::{RouteConfig, RouteTarget, TransportKind};
 use crate::error::SessionError;
-use crate::session::Session;
+use crate::session::{Session, SessionConfig, client_features};
 
 /// Time an idle pooled session may be reused.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Total budget for one dial: DNS, TCP/QUIC connect, TLS and HELLO.
+///
+/// `docs/wire-v3.md` §9 budgets 10 s. The budget bounds the whole attempt, so
+/// a black-holed address or a slow resolver cannot hang a request past it.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A boxed tunnel byte stream.
 pub trait TunnelStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -142,33 +148,45 @@ impl RoutePool {
 /// Dials `route` and completes `HELLO`.
 ///
 /// `cfg.auth_token` is the token for every route; per-route tokens are not part
-/// of the Phase 1 contract.
+/// of the Phase 1 contract. The advertised feature bits follow
+/// `cfg.features`: only layers explicitly `On` are requested, so a server never
+/// compresses or deltas a response the client cannot consume.
 async fn dial(
     route: &RouteConfig,
     cfg: &crate::config::Config,
     head_timeout: Duration,
 ) -> Result<Dialed, SessionError> {
-    let (host, port) = route.host_port().map_err(|error| SessionError::Protocol {
-        message: error.to_string(),
-    })?;
-    let sni = route.sni().map_err(|error| SessionError::Protocol {
-        message: error.to_string(),
-    })?;
+    match tokio::time::timeout(DIAL_TIMEOUT, dial_within(route, cfg, head_timeout)).await {
+        Ok(result) => result,
+        Err(_) => Err(SessionError::Timeouts { phase: "dial" }),
+    }
+}
+
+/// One dial attempt inside the [`DIAL_TIMEOUT`] budget.
+async fn dial_within(
+    route: &RouteConfig,
+    cfg: &crate::config::Config,
+    head_timeout: Duration,
+) -> Result<Dialed, SessionError> {
+    let (host, port) = route
+        .host_port()
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
+    let sni = route
+        .sni()
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
     let transport = resolve_transport(route.transport);
-    let session_cfg = crate::session::SessionConfig {
+    let session_cfg = SessionConfig {
         auth_token: cfg.auth_token.clone(),
-        features: crate::session::CLIENT_FEATURES,
+        features: client_features(&cfg.features),
         max_frame: r9842_wire::DEFAULT_MAX_FRAME,
         client_name: crate::session::CLIENT_NAME.to_owned(),
         head_timeout,
+        ..SessionConfig::default()
     };
 
-    let mut addresses =
-        lookup_host((host.as_str(), port))
-            .await
-            .map_err(|source| SessionError::Protocol {
-                message: format!("DNS lookup for {host}:{port} failed: {source}"),
-            })?;
+    let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
+        SessionError::Protocol(format!("DNS lookup for {host}:{port} failed: {source}"))
+    })?;
     let mut last_error = None;
     for address in addresses.by_ref() {
         let attempt = match transport {
@@ -180,8 +198,10 @@ async fn dial(
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| SessionError::Protocol {
-        message: format!("DNS lookup for {host}:{port} returned no addresses"),
+    Err(last_error.unwrap_or_else(|| {
+        SessionError::Protocol(format!(
+            "DNS lookup for {host}:{port} returned no addresses"
+        ))
     }))
 }
 
@@ -206,16 +226,14 @@ async fn dial_tcp(
     route: &RouteConfig,
     address: std::net::SocketAddr,
     sni: &str,
-    session_cfg: &crate::session::SessionConfig,
+    session_cfg: &SessionConfig,
 ) -> Result<Dialed, SessionError> {
     let connector = if route.insecure {
         TlsConnector::insecure()
     } else {
         TlsConnector::verified()
     }
-    .map_err(|source| SessionError::Protocol {
-        message: source.to_string(),
-    })?;
+    .map_err(|source| SessionError::Protocol(source.to_string()))?;
     let stream: BoxedStream = match &route.target {
         RouteTarget::Direct { local_addr } => match local_addr {
             Some(ip) => connect_bound(&connector, address, *ip, sni).await?,
@@ -227,11 +245,8 @@ async fn dial_tcp(
             ),
         },
         RouteTarget::Proxy { proxy } => {
-            let spec = r9842_transport::proxy::ProxySpec::parse(proxy).map_err(|source| {
-                SessionError::Protocol {
-                    message: source.to_string(),
-                }
-            })?;
+            let spec = r9842_transport::proxy::ProxySpec::parse(proxy)
+                .map_err(|source| SessionError::Protocol(source.to_string()))?;
             Box::new(
                 connector
                     .connect_via_proxy_authority(&spec, &authority(address), sni)
@@ -252,16 +267,14 @@ async fn dial_quic(
     route: &RouteConfig,
     address: std::net::SocketAddr,
     sni: &str,
-    session_cfg: &crate::session::SessionConfig,
+    session_cfg: &SessionConfig,
 ) -> Result<Dialed, SessionError> {
     let dialer = if route.insecure {
         r9842_transport::quic::QuicDialer::insecure()
     } else {
         r9842_transport::quic::QuicDialer::verified()
     }
-    .map_err(|source| SessionError::Protocol {
-        message: source.to_string(),
-    })?;
+    .map_err(|source| SessionError::Protocol(source.to_string()))?;
     let stream = dialer.dial(address, sni).await.map_err(transport_error)?;
     let session = Session::handshake(Box::new(stream) as BoxedStream, session_cfg.clone()).await?;
     Ok(Dialed {
@@ -275,11 +288,11 @@ async fn dial_quic(
     _route: &RouteConfig,
     _address: std::net::SocketAddr,
     _sni: &str,
-    _session_cfg: &crate::session::SessionConfig,
+    _session_cfg: &SessionConfig,
 ) -> Result<Dialed, SessionError> {
-    Err(SessionError::UnsupportedFeature {
-        message: "QUIC support is not compiled in".to_owned(),
-    })
+    Err(SessionError::UnsupportedFeature(
+        "QUIC support is not compiled in".to_owned(),
+    ))
 }
 
 /// Connects with a source-address binding, or refuses when the transport was
@@ -302,9 +315,9 @@ async fn connect_bound(
     #[cfg(not(feature = "bind-source"))]
     {
         let _ = (connector, address, ip, sni);
-        Err(SessionError::UnsupportedFeature {
-            message: "source-address binding is not compiled in".to_owned(),
-        })
+        Err(SessionError::UnsupportedFeature(
+            "source-address binding is not compiled in".to_owned(),
+        ))
     }
 }
 
@@ -318,13 +331,11 @@ fn authority(address: std::net::SocketAddr) -> String {
 fn transport_error(source: r9842_transport::TransportError) -> SessionError {
     use r9842_transport::TransportError;
     match source {
-        TransportError::Timeout { phase, timeout } => SessionError::Protocol {
-            message: format!("{phase} timed out after {timeout:?}"),
-        },
-        TransportError::Io(io_error) => SessionError::Io { source: io_error },
-        other => SessionError::Protocol {
-            message: other.to_string(),
-        },
+        TransportError::Timeout { phase, timeout } => {
+            SessionError::Protocol(format!("{phase} timed out after {timeout:?}"))
+        }
+        TransportError::Io(io_error) => SessionError::Io(io_error),
+        other => SessionError::Protocol(other.to_string()),
     }
 }
 
