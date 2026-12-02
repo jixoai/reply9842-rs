@@ -32,6 +32,16 @@ use crate::pipeline::{Engine, HeadInfo, RequestPlan};
 /// Capacity of the per-request body channel.
 const BODY_CHANNEL_CAPACITY: usize = 8;
 
+/// Maximum time from request acceptance to a response head.
+///
+/// `docs/wire-v3.md` §9 budgets 10 s for dialing; the session adds its own
+/// 120 s head deadline after HELLO. This outer bound also covers a dial that
+/// never reaches HELLO, which no inner deadline can observe.
+pub const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+
+/// How long a shutdown waits for in-flight connections before aborting them.
+pub const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The bound HTTP listener, ready to be served.
 pub struct HttpListener {
     listener: TcpListener,
@@ -64,14 +74,15 @@ impl HttpListener {
     }
 
     /// Serves until `shutdown` flips to `true`, then drains in-flight
-    /// connections.
+    /// connections for at most [`SHUTDOWN_DRAIN_TIMEOUT`].
     ///
-    /// Returns once the accept loop has stopped and every connection task has
-    /// finished.
+    /// The drain is bounded because a long SSE body would otherwise keep
+    /// `shutdown().await` blocked forever. Connections still live when the
+    /// deadline passes are aborted.
     pub async fn serve(self, engine: Arc<Engine>, mut shutdown: watch::Receiver<bool>) {
         let normalizer = Arc::new(Normalizer::new(engine.config.upstream_host()));
+        let request_ids = Arc::clone(&engine.request_ids);
         let mut connections = JoinSet::new();
-        let mut next_request_id: u64 = 1;
 
         loop {
             tokio::select! {
@@ -86,17 +97,22 @@ impl HttpListener {
                     };
                     let engine = Arc::clone(&engine);
                     let normalizer = Arc::clone(&normalizer);
+                    let request_ids = Arc::clone(&request_ids);
                     let shutdown = shutdown.clone();
-                    let request_id = next_request_id;
-                    next_request_id = next_request_id.saturating_add(1);
                     connections.spawn(async move {
-                        serve_connection(stream, engine, normalizer, request_id, shutdown).await;
+                        serve_connection(stream, engine, normalizer, request_ids, shutdown).await;
                     });
                 }
             }
         }
 
-        while connections.join_next().await.is_some() {}
+        // Bounded drain: graceful shutdown for up to the deadline, then abort
+        // whatever is left so the caller is never blocked by one long stream.
+        let drain = async { while connections.join_next().await.is_some() {} };
+        match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain).await {
+            Ok(()) => {}
+            Err(_) => connections.abort_all(),
+        }
     }
 }
 
@@ -104,17 +120,18 @@ async fn serve_connection(
     stream: TcpStream,
     engine: Arc<Engine>,
     normalizer: Arc<Normalizer>,
-    first_request_id: u64,
+    request_ids: Arc<std::sync::atomic::AtomicU64>,
     shutdown: watch::Receiver<bool>,
 ) {
     let io = TokioIo::new(stream);
-    let counter = Arc::new(std::sync::atomic::AtomicU64::new(first_request_id));
     let service = service_fn(move |request: HttpRequest<Incoming>| {
         let engine = Arc::clone(&engine);
         let normalizer = Arc::clone(&normalizer);
-        let counter = Arc::clone(&counter);
+        let request_ids = Arc::clone(&request_ids);
         async move {
-            let request_id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // One process-wide id per request, so events and records can be
+            // correlated even across connections.
+            let request_id = allocate_request_id(request_ids.as_ref());
             Ok::<_, Infallible>(handle(request, engine, normalizer, request_id).await)
         }
     });
@@ -130,6 +147,16 @@ async fn serve_connection(
                 pinned.as_mut().graceful_shutdown();
             }
             let _ = pinned.await;
+        }
+    }
+}
+
+/// Allocates a non-zero process-wide request id.
+fn allocate_request_id(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    loop {
+        let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
         }
     }
 }
@@ -220,13 +247,23 @@ async fn handle(
             .await
     });
 
-    let head = match head_rx.await {
-        Ok(head) => head,
-        Err(_) => {
+    // The head wait covers dialing, HELLO and the upstream response head, so
+    // it is the request path's total pre-body deadline (the session has its
+    // own 120 s head deadline once connected).
+    let head = match tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, head_rx).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(_)) => {
             task.abort();
             return full_body(
                 StatusCode::BAD_GATEWAY,
                 "tunnel request ended before producing a response head",
+            );
+        }
+        Err(_) => {
+            task.abort();
+            return full_body(
+                StatusCode::GATEWAY_TIMEOUT,
+                "tunnel request produced no response head before the deadline",
             );
         }
     };
@@ -240,14 +277,9 @@ async fn handle(
     let mut response = HttpResponse::new(body);
     *response.status_mut() = status;
     copy_response_headers(&head, response.headers_mut());
-    if head.encoding == "zstd" {
-        // Phase 1 has no downlink decoder; the tunnel must not compress. Reaching
-        // this branch means the server ignored the negotiated feature set.
-        return full_body(
-            StatusCode::BAD_GATEWAY,
-            "server compressed a response but downlink-zstd is not implemented",
-        );
-    }
+    // The session layer decodes `encoding=zstd` chunks before they reach the
+    // pipeline, so the downstream body is always plaintext. `head.encoding`
+    // stays available for diagnostics in the event record.
     response
 }
 

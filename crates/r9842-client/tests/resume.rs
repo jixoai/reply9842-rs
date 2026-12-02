@@ -532,3 +532,85 @@ async fn resume_backoff_is_at_least_300ms() {
     assert_port_closed(addr).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_pooled_session_survives_a_reset_plus_resume() {
+    // Regression for the "failed session returned to the pool" bug:
+    // connection 0 dies with a RST after 6 of 12 bytes (`SessionError::Io`),
+    // the resume succeeds on connection 1, and a *second* request on the same
+    // route must complete on the pooled session rather than hit `SessionBusy`.
+    let body = b"first-second";
+    let server = FakeServer::start(move |connection| {
+        if connection == 0 {
+            vec![Step::ResetMidBody(
+                head(12),
+                vec![Bytes::from_static(b"first-")],
+            )]
+        } else {
+            vec![
+                Step::Resume {
+                    status: 200,
+                    complete_head: None,
+                    chunks: vec![Bytes::from_static(b"second")],
+                },
+                Step::ServeRepeatedly(Response::ok(vec![Bytes::from_static(b"next")])),
+            ]
+        }
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let first = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Req: one\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("first request completes");
+    assert_eq!(first.status, 200, "raw: {:?}", first.raw);
+    assert_eq!(first.body, body);
+
+    // The pooled session must be the resumed (healthy) one. A dirty session
+    // from the first lease would answer SessionBusy and produce a 502.
+    let second = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Req: two\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("second request completes");
+    assert_eq!(second.status, 200, "raw: {:?}", second.raw);
+    assert_eq!(second.body, b"next");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.resumes.len(), 1, "{snapshot:?}");
+    // Both logical requests were served; the second one reused a pooled
+    // connection instead of dialing a third one.
+    assert_eq!(snapshot.requests.len(), 2, "{snapshot:?}");
+    assert_eq!(snapshot.connections, 2, "{snapshot:?}");
+
+    let events = sink.snapshot().await;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Failed { record } if record.status == 502
+        )),
+        "a reused pooled session must not fail: {events:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}

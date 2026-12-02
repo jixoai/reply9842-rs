@@ -3,7 +3,7 @@
 //! ```text
 //!                    ┌───────────────────────────► 502 (nothing written downstream)
 //!                    │
-//! Handshake ─► Request ─► Head ─► Streaming ─► Completed
+//! Pick base ─► Encode ─► Request ─► Head ─► Streaming ─► Completed ─► remember
 //!                          │          │
 //!                          │          ├─ tunnel error ─► RESUME (same route, from = bytes written downstream)
 //!                          │          │        RESUME_INFO ─► Streaming
@@ -28,18 +28,40 @@
 //! A full re-issue is only possible while no body byte has been written
 //! downstream: replaying from zero after partial delivery would duplicate
 //! output the local HTTP client already consumed.
+//!
+//! # Feature layers
+//!
+//! | layer | `Off` | `On` |
+//! |---|---|---|
+//! | `delta` | identity body, no history call | `DiskHistory::pick` then `encode_dcz2`, `base_id` on the wire |
+//! | `downlink-zstd` | no `ACCEPT_DOWN_ZSTD` flag | flag set; the session decodes the zstd stream |
+//! | `resume` | no retention/resume | retention requested and resume orchestration |
+//!
+//! The delta layer needs a picked base; when no base matches (new body, empty
+//! history, history unavailable) the request simply goes out as identity. A
+//! `DELTA_MISS` re-issues identity and forgets the base the server rejected.
+//! `Auto` is a Phase 1 no-op for the two data layers (the traffic classifier
+//! has not landed): it behaves like `Off`.
+//!
+//! # Blocking I/O
+//!
+//! `r9842-history` is a synchronous `std::fs` API (`docs/phase1-contracts.md`).
+//! Every call (`open`, `pick`, `remember`, `forget`) therefore runs inside
+//! [`tokio::task::spawn_blocking`], never on the async request path, and no lock
+//! is held across an await point (I1/I2/I7).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use r9842_codec::BaseId;
-use r9842_wire::{RequestEncoding, RequestFlags};
+use r9842_codec::{BaseId, encode_dcz2, pick_body_level};
+use r9842_history::{DiskHistory, PickedBase};
+use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, FeatureSwitch};
-use crate::error::{ClientError, SessionError, StreamError};
+use crate::error::{ClientError, SessionError, SessionErrorExt, StreamError};
 use crate::events::{Event, EventSink, Record, unix_millis};
 use crate::idem::{IdemMaterial, derive};
 use crate::normalize::NormalizedRequest;
@@ -56,6 +78,10 @@ pub const RESUME_BACKOFF: Duration = Duration::from_millis(300);
 pub type BodySender = mpsc::Sender<Result<Bytes, StreamError>>;
 
 /// Response head information once the tunnel produced it.
+///
+/// `encoding` mirrors `RESPONSE_HEAD.encoding`. The session has already decoded
+/// a compressed body by the time chunks arrive, so the downstream always
+/// receives plaintext; the value is kept for diagnostics and the event record.
 #[derive(Debug, Clone)]
 pub struct HeadInfo {
     /// Upstream status.
@@ -66,12 +92,35 @@ pub struct HeadInfo {
     pub encoding: &'static str,
 }
 
-/// Shared kernel state: config, route policy, per-route pools, event sink.
+/// Shared kernel state: config, route policy, pools, history and event sink.
 pub struct Engine {
     pub(crate) config: Arc<Config>,
     pub(crate) policy: Arc<RoutePolicy>,
     pub(crate) pools: Vec<RoutePool>,
     pub(crate) sink: Arc<dyn EventSink>,
+    /// Base history, `None` when the delta layer is off or the directory could
+    /// not be opened. Every access goes through `spawn_blocking`.
+    pub(crate) history: Option<Arc<DiskHistory>>,
+    /// Process-wide request-id source.
+    ///
+    /// `docs/wire-v3.md` only requires an id unique among in-flight requests
+    /// on one connection, but the event/record contract promises a
+    /// process-wide unique id, so both shares come from one counter.
+    pub(crate) request_ids: Arc<AtomicU64>,
+}
+
+impl Engine {
+    /// Allocates the next request id for a tunnel exchange.
+    ///
+    /// Ids start at 1; zero is reserved for "connection-level" on the wire.
+    pub(crate) fn next_request_id(&self) -> u64 {
+        loop {
+            let id = self.request_ids.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
 }
 
 /// Everything the request path derives from a normalized request.
@@ -82,17 +131,34 @@ pub struct RequestPlan {
     pub idem_key: [u8; 32],
     /// BLAKE3 of the plaintext body.
     pub result_id: BaseId,
-    /// Estimated tunnel bytes used for route selection.
+    /// Estimated tunnel bytes used for route selection with no history reuse.
     pub estimated_bytes: u64,
 }
 
 impl RequestPlan {
     /// Derives the plan from a normalized request.
     ///
+    /// `reused_bytes` is the base-history contribution for the route estimate;
+    /// planning happens before the base is picked, so the plan carries the
+    /// no-reuse figure and the delta layer recomputes the estimate once a base
+    /// is known.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::ZeroIdemKey`] if the derived key is all zero.
     pub fn build(request: NormalizedRequest) -> Result<Self, ClientError> {
+        Self::build_reusing(request, 0)
+    }
+
+    /// Like [`RequestPlan::build`] with an explicit history reuse estimate.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`RequestPlan::build`].
+    pub fn build_reusing(
+        request: NormalizedRequest,
+        reused_bytes: usize,
+    ) -> Result<Self, ClientError> {
         let selected = crate::idem::selected_headers(&request.headers);
         let caller = crate::idem::caller_id(&request.headers);
         let material = IdemMaterial {
@@ -104,7 +170,7 @@ impl RequestPlan {
         };
         let idem_key = derive(&material)?;
         let result_id = BaseId::hash(&request.body);
-        let estimated_bytes = RoutePolicy::estimate_bytes(request.body.len(), 0);
+        let estimated_bytes = RoutePolicy::estimate_bytes(request.body.len(), reused_bytes);
         Ok(Self {
             request,
             idem_key,
@@ -124,13 +190,70 @@ pub struct Outcome {
 
 /// Result of one exchange.
 enum Exchange {
-    Completed,
+    /// The response ended at `RESPONSE_END` on this lease.
+    Completed {
+        /// Whether the *current* lease finished it cleanly and may be pooled.
+        ///
+        /// `false` when the response was continued through a resume on another
+        /// session: the original lease is still dirty and must be dropped.
+        clean: bool,
+    },
     /// The exchange failed; `written` is `down_raw` at failure time.
     Failed(SessionError, u64),
     DownstreamGone,
 }
 
+/// Outcome of one resume attempt, before the lease is returned or cancelled.
+enum ResumeStep {
+    /// The resumed response ended normally.
+    Completed,
+    /// The downstream disappeared; cancel with `keep_upstream`.
+    Gone,
+    /// The resumed stream broke; a retry is allowed when resumable. The SSE
+    /// cursor observed up to the break travels with the error.
+    Failed {
+        /// The tunnel error.
+        error: SessionError,
+        /// Last SSE event id seen in the resumed stream.
+        event_id: String,
+    },
+    /// The server has no retention (`DELTA_MISS`); re-issue fully.
+    Miss,
+    /// Waiting for the resumed head failed.
+    HeadFailed(SessionError),
+    /// `RESUME` itself failed; another attempt is allowed unless the error is
+    /// terminal (auth or an unsupported feature).
+    ResumeFailed(SessionError),
+}
+
 impl Engine {
+    /// Opens the base history when `cfg.features.delta` is `On` and a budget is
+    /// configured.
+    ///
+    /// A history that cannot be opened (uncreatable directory, foreign path,
+    /// `budget = 0`) degrades to "no baseline": requests still complete, they
+    /// just never delta. Opening runs on a blocking thread so it never stalls
+    /// an async worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ClientError`] only when the blocking task itself cannot run;
+    /// a filesystem error merely disables the layer.
+    pub async fn open_history(cfg: &Config) -> Result<Option<DiskHistory>, ClientError> {
+        if !cfg.features.delta_active() || cfg.history_bytes == 0 {
+            return Ok(None);
+        }
+        let dir = cfg.history_dir.clone();
+        let budget = cfg.history_bytes;
+        match tokio::task::spawn_blocking(move || DiskHistory::open(dir, budget)).await {
+            Ok(Ok(history)) => Ok(Some(history)),
+            Ok(Err(_)) => Ok(None),
+            Err(source) => Err(ClientError::Thread {
+                message: format!("history open task failed: {source}"),
+            }),
+        }
+    }
+
     /// Runs the attempt loop for one downstream request.
     ///
     /// The head is reported through `head` before any chunk is sent on `body`,
@@ -161,8 +284,16 @@ impl Engine {
         let mut started_emitted = false;
         let enabled_routes = self.policy.len();
 
+        // The delta layer picks a base once per request. A `DELTA_MISS`
+        // re-issue drops the rejected base and goes out as identity.
+        let mut delta = if self.config.features.delta_active() {
+            self.prepare_delta(&plan, &mut record).await
+        } else {
+            DeltaPlan::Identity
+        };
+
         loop {
-            let choice = match self.policy.pick(plan.estimated_bytes, &excluded) {
+            let choice = match self.policy.pick(delta.estimate(&plan), &excluded) {
                 Ok(choice) => choice,
                 Err(error) => {
                     record.err = error.to_string();
@@ -230,11 +361,12 @@ impl Engine {
                     &mut record,
                     &mut resume_attempts,
                     choice.index,
+                    &delta,
                 )
                 .await;
 
             match exchange {
-                Exchange::Completed => {
+                Exchange::Completed { clean } => {
                     // A successful attempt clears the failure text of earlier
                     // route attempts: the request as a whole completed.
                     record.err = String::new();
@@ -243,12 +375,17 @@ impl Engine {
                         record.up_wire.saturating_add(record.down_wire),
                         started.elapsed(),
                     );
-                    let reusable = !lease.session.is_broken();
-                    lease.release(pool, reusable).await;
+                    // Only a lease that itself finished this exchange at
+                    // RESPONSE_END may go back to the pool. Never release a
+                    // lease whose response completed on a *different* lease
+                    // (the original failed one): that session is still dirty.
+                    let healthy = clean && !lease.session.is_broken();
+                    lease.release(pool, healthy).await;
                     record.ms_total = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                     self.sink.emit(Event::Completed {
                         record: record.clone(),
                     });
+                    self.remember(&plan);
                     return Outcome {
                         record,
                         completed: true,
@@ -263,7 +400,13 @@ impl Engine {
                         error,
                         SessionError::DeltaMiss { .. } | SessionError::ResumeMiss { .. }
                     );
-                    let reissuable = miss && written == 0 && !reissued_after_miss;
+                    // A retry or a full re-issue is only honest while the
+                    // downstream has not seen a response head: after that the
+                    // status and headers are already committed and a new
+                    // response would be appended to the old one.
+                    let head_uncommitted = head.is_some();
+                    let reissuable =
+                        miss && written == 0 && head_uncommitted && !reissued_after_miss;
                     if reissuable {
                         reissued_after_miss = true;
                         self.sink.emit(Event::DeltaMiss {
@@ -273,17 +416,24 @@ impl Engine {
                         });
                         // The same route may serve the re-issue; it is not
                         // excluded because the miss is a state event, not a
-                        // route failure.
+                        // route failure. A rejected delta base is dropped so
+                        // the next pick cannot choose it again.
+                        self.forget_delta(&delta).await;
+                        delta = DeltaPlan::Identity;
                         resume_attempts = 0;
                         continue;
                     }
-                    if !miss && written == 0 && self.fail_before_head_is_retryable(&error) {
+                    if !miss
+                        && written == 0
+                        && head_uncommitted
+                        && self.fail_before_head_is_retryable(&error)
+                    {
                         excluded.push(choice.index);
                         if excluded.len() < enabled_routes {
                             continue;
                         }
                     }
-                    if written == 0 {
+                    if head_uncommitted {
                         return self.fail(record, head, &body).await;
                     }
                     return self.abort(record, &body).await;
@@ -314,7 +464,7 @@ impl Engine {
         !matches!(
             error,
             SessionError::AuthFailed
-                | SessionError::UnsupportedFeature { .. }
+                | SessionError::UnsupportedFeature(_)
                 | SessionError::SessionBusy
         )
     }
@@ -331,30 +481,40 @@ impl Engine {
         record: &mut Record,
         resume_attempts: &mut u8,
         route_index: usize,
+        delta: &DeltaPlan,
     ) -> Exchange {
+        // A server that did not negotiate DELTA must not receive a dcz2 body:
+        // the session would reject the request before it is written.
+        let effective = delta.for_session(lease.session.features());
         let encode_start = Instant::now();
         let spec = RequestSpec {
             request_id,
             idem_key: plan.idem_key,
             result_id: plan.result_id,
-            base_id: None,
-            encoding: RequestEncoding::Identity,
+            base_id: effective.base_id(),
+            encoding: effective.encoding(),
             method: plan.request.method.clone(),
             path: plan.request.path.clone(),
             headers: plan.request.headers.clone(),
-            body: Bytes::copy_from_slice(&plan.request.body),
-            flags: self.request_flags(),
+            body: effective.body(plan),
+            flags: self.request_flags(lease.session.features()),
         };
+        let up_raw = plan.request.body.len() as u64;
         let mut reader = match lease.session.request(spec).await {
             Ok(reader) => reader,
-            Err(error) => return Exchange::Failed(error, down_raw.load(Ordering::SeqCst)),
+            Err(error) => {
+                record.request_encoding = effective.name();
+                record.up_raw = up_raw;
+                return Exchange::Failed(error, down_raw.load(Ordering::SeqCst));
+            }
         };
+        record.request_encoding = effective.name();
         record.ms_encode = encode_start
             .elapsed()
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        record.up_raw = plan.request.body.len() as u64;
+        record.up_raw = up_raw;
 
         let head = match reader.head().await {
             Ok(head) => head.clone(),
@@ -372,6 +532,8 @@ impl Engine {
             .try_into()
             .unwrap_or(u64::MAX);
         record.ms_upstream = record.ms_wire;
+        record.up_wire = reader.up_wire();
+        record.down_wire = reader.down_wire();
         self.sink.emit(Event::Headed {
             request_id,
             status: head.status,
@@ -386,6 +548,7 @@ impl Engine {
             });
         }
 
+        let decode_start = Instant::now();
         loop {
             // A downstream that disappears while the tunnel is silent must
             // still send CANCEL; waiting only on the tunnel would strand the
@@ -408,6 +571,11 @@ impl Engine {
                     record.down_raw = total;
                     record.down_wire = reader.down_wire();
                     record.up_wire = reader.up_wire();
+                    record.ms_decode = decode_start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
                     self.sink.emit(Event::Bytes {
                         request_id,
                         down_raw: total,
@@ -417,11 +585,21 @@ impl Engine {
                 Ok(None) => {
                     record.down_wire = reader.down_wire();
                     record.up_wire = reader.up_wire();
-                    return Exchange::Completed;
+                    record.ms_decode = decode_start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
+                    return Exchange::Completed { clean: true };
                 }
                 Err(error) => {
                     record.down_wire = reader.down_wire();
                     record.up_wire = reader.up_wire();
+                    record.ms_decode = decode_start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
                     let event_id = reader.last_event_id().to_owned();
                     drop(reader);
                     let from = down_raw.load(Ordering::SeqCst);
@@ -445,16 +623,37 @@ impl Engine {
         }
     }
 
-    fn request_flags(&self) -> RequestFlags {
+    /// Per-request flags, gated by what the session actually negotiated.
+    ///
+    /// A flag whose feature was not negotiated is a protocol violation the
+    /// server answers with `1003`; the client therefore never asks for
+    /// retention or compression it cannot obtain, even when the local policy
+    /// says `On`.
+    fn request_flags(&self, features: r9842_session::Feature) -> RequestFlags {
         let mut flags = RequestFlags::NONE;
-        if self.resume_enabled() {
+        if self.resume_enabled() && features.contains(r9842_session::Feature::RESUME) {
             flags.insert(RequestFlags::RESUME_ENABLED);
+        }
+        if self.config.features.downlink_active()
+            && features.contains(r9842_session::Feature::DOWNLINK_ZSTD)
+        {
+            flags.insert(RequestFlags::ACCEPT_DOWN_ZSTD);
         }
         flags
     }
 
     fn resume_enabled(&self) -> bool {
         !matches!(self.config.features.resume, FeatureSwitch::Off)
+    }
+
+    fn resume_flags(&self, features: r9842_session::Feature) -> ResumeFlags {
+        if self.config.features.downlink_active()
+            && features.contains(r9842_session::Feature::DOWNLINK_ZSTD)
+        {
+            ResumeFlags::ACCEPT_DOWN_ZSTD
+        } else {
+            ResumeFlags::NONE
+        }
     }
 
     /// Continues an interrupted response on the **same route**, within the
@@ -474,7 +673,16 @@ impl Engine {
         event_id: String,
         first_error: SessionError,
     ) -> Exchange {
-        if !self.resume_enabled() || !first_error.is_resumable() {
+        // Resume is only possible when the client asked for it, the session
+        // negotiated it, and the failure itself is resumable. A server without
+        // the RESUME feature must not even be asked.
+        if !self.resume_enabled()
+            || !failed_lease
+                .session
+                .features()
+                .contains(r9842_session::Feature::RESUME)
+            || !first_error.is_resumable()
+        {
             return Exchange::Failed(first_error, from);
         }
         let route = match self
@@ -522,79 +730,99 @@ impl Engine {
                 }
             };
             record.transport = lease.transport;
+            // The reader borrows the session for the whole exchange, so every
+            // action that needs the session again (`cancel`, returning the
+            // lease) is deferred until the reader's scope has ended. The block
+            // below returns a decision; the match after it acts on the lease.
+            // `RESUME.request_id` names a *new* stream (§4.8); reusing the
+            // original id would collide with the abandoned one.
+            let resume_id = self.next_request_id();
             let spec = ResumeSpec {
-                request_id,
+                request_id: resume_id,
                 idem_key: plan.idem_key,
                 from: offset,
                 event_id: cursor.clone(),
-                flags: r9842_wire::ResumeFlags::NONE,
+                flags: self.resume_flags(lease.session.features()),
             };
-            match lease.session.resume(spec).await {
-                Ok(ResumeOutcome::Info { mut reader, .. }) => {
-                    if !reader.is_headed() {
-                        match reader.head().await {
-                            Ok(head) => {
-                                record.status = head.status;
-                                record.response_encoding = encoding_name(head.encoding);
+            let step = {
+                let resumed = lease.session.resume(spec).await;
+                match resumed {
+                    Ok(ResumeOutcome::Info {
+                        status,
+                        encoding,
+                        written,
+                        reader,
+                        ..
+                    }) => {
+                        // The server must retain at least everything the
+                        // downstream already received; a shorter prefix means
+                        // the retention is unusable for this offset.
+                        if written < offset {
+                            drop(reader);
+                            ResumeStep::Miss
+                        } else {
+                            let mut reader = reader;
+                            // A resumed stream carries no head only when the
+                            // server had not yet produced one; `RESUME_INFO`
+                            // status/encoding fill in otherwise.
+                            if reader.is_headed() {
+                                if let Some(status) = status {
+                                    record.status = status;
+                                }
+                                if let Some(encoding) = encoding {
+                                    record.response_encoding = encoding_name(encoding);
+                                }
                             }
-                            Err(head_error) => {
-                                let _ = lease.session.cancel(request_id, false).await;
-                                lease.release(pool, false).await;
-                                last_error = head_error;
-                                continue;
+                            match reader.head().await {
+                                Ok(head) => {
+                                    record.status = head.status;
+                                    record.response_encoding = encoding_name(head.encoding);
+                                    self.stream_resumed(
+                                        *reader,
+                                        body,
+                                        down_raw,
+                                        record,
+                                        &mut offset,
+                                    )
+                                    .await
+                                }
+                                Err(head_error) => {
+                                    drop(reader);
+                                    ResumeStep::HeadFailed(head_error)
+                                }
                             }
                         }
                     }
-                    loop {
-                        let next = tokio::select! {
-                            _closed = body.closed() => {
-                                let _ = lease.session.cancel(request_id, true).await;
-                                lease.release(pool, false).await;
-                                record.down_raw = down_raw.load(Ordering::SeqCst);
-                                return Exchange::DownstreamGone;
-                            }
-                            next = reader.next_chunk() => next,
-                        };
-                        match next {
-                            Ok(Some(chunk)) => {
-                                let chunk_len = chunk.len() as u64;
-                                if body.send(Ok(chunk)).await.is_err() {
-                                    let _ = lease.session.cancel(request_id, true).await;
-                                    lease.release(pool, false).await;
-                                    record.down_raw = down_raw.load(Ordering::SeqCst);
-                                    return Exchange::DownstreamGone;
-                                }
-                                let total =
-                                    down_raw.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
-                                record.down_raw = total;
-                                offset = total;
-                                let _ = &cursor;
-                                self.sink.emit(Event::Bytes {
-                                    request_id,
-                                    down_raw: total,
-                                    down_wire: record.down_wire,
-                                });
-                            }
-                            Ok(None) => {
-                                drop(reader);
-                                lease.release(pool, true).await;
-                                return Exchange::Completed;
-                            }
-                            Err(next_error) => {
-                                cursor = reader.last_event_id().to_owned();
-                                let _ = &cursor;
-                                drop(reader);
-                                lease.release(pool, false).await;
-                                last_error = next_error;
-                                if !last_error.is_resumable() {
-                                    return Exchange::Failed(last_error, offset);
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    Ok(ResumeOutcome::Miss { .. }) => ResumeStep::Miss,
+                    Err(error) => ResumeStep::ResumeFailed(error),
                 }
-                Ok(ResumeOutcome::Miss { .. }) => {
+            };
+
+            match step {
+                ResumeStep::Completed => {
+                    // The resumed response finished on this lease, so it is
+                    // reusable; the lease that started the request stays
+                    // dirty and is never released by the caller.
+                    lease.release(pool, true).await;
+                    return Exchange::Completed { clean: false };
+                }
+                ResumeStep::Gone => {
+                    let _ = lease.session.cancel(request_id, true).await;
+                    lease.release(pool, false).await;
+                    record.down_raw = down_raw.load(Ordering::SeqCst);
+                    return Exchange::DownstreamGone;
+                }
+                ResumeStep::Failed { error, event_id } => {
+                    let _ = lease.session.cancel(request_id, true).await;
+                    lease.release(pool, false).await;
+                    cursor = event_id;
+                    if !error.is_resumable() {
+                        return Exchange::Failed(error, offset);
+                    }
+                    last_error = error;
+                    continue;
+                }
+                ResumeStep::Miss => {
                     let _ = lease.session.cancel(request_id, false).await;
                     lease.release(pool, false).await;
                     self.sink.emit(Event::DeltaMiss {
@@ -604,12 +832,18 @@ impl Engine {
                     });
                     return Exchange::Failed(SessionError::ResumeMiss { request_id }, offset);
                 }
-                Err(resume_error) => {
+                ResumeStep::HeadFailed(error) => {
+                    let _ = lease.session.cancel(request_id, false).await;
                     lease.release(pool, false).await;
-                    last_error = resume_error;
+                    last_error = error;
+                    continue;
+                }
+                ResumeStep::ResumeFailed(error) => {
+                    lease.release(pool, false).await;
+                    last_error = error;
                     if matches!(
                         last_error,
-                        SessionError::AuthFailed | SessionError::UnsupportedFeature { .. }
+                        SessionError::AuthFailed | SessionError::UnsupportedFeature(_)
                     ) {
                         return Exchange::Failed(last_error, offset);
                     }
@@ -617,6 +851,126 @@ impl Engine {
             }
         }
         Exchange::Failed(last_error, offset)
+    }
+
+    /// Streams a resumed response until it ends, breaks or the downstream
+    /// disappears. Updates `record` and `offset` as chunks are delivered.
+    async fn stream_resumed<S>(
+        self: &Arc<Self>,
+        mut reader: crate::session::ResponseReader<'_, S>,
+        body: &BodySender,
+        down_raw: &Arc<AtomicU64>,
+        record: &mut Record,
+        offset: &mut u64,
+    ) -> ResumeStep
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        loop {
+            let next = tokio::select! {
+                _closed = body.closed() => {
+                    return ResumeStep::Gone;
+                }
+                next = reader.next_chunk() => next,
+            };
+            match next {
+                Ok(Some(chunk)) => {
+                    let chunk_len = chunk.len() as u64;
+                    if body.send(Ok(chunk)).await.is_err() {
+                        return ResumeStep::Gone;
+                    }
+                    let total = down_raw.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
+                    record.down_raw = total;
+                    record.down_wire = reader.down_wire();
+                    record.up_wire = reader.up_wire();
+                    *offset = total;
+                    self.sink.emit(Event::Bytes {
+                        request_id: record.request_id,
+                        down_raw: total,
+                        down_wire: record.down_wire,
+                    });
+                }
+                Ok(None) => {
+                    record.down_wire = reader.down_wire();
+                    record.up_wire = reader.up_wire();
+                    return ResumeStep::Completed;
+                }
+                Err(error) => {
+                    record.down_wire = reader.down_wire();
+                    record.up_wire = reader.up_wire();
+                    return ResumeStep::Failed {
+                        event_id: reader.last_event_id().to_owned(),
+                        error,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Picks a delta base and encodes the body; identity when nothing matches.
+    async fn prepare_delta(self: &Arc<Self>, plan: &RequestPlan, record: &mut Record) -> DeltaPlan {
+        let Some(history) = self.history.as_ref().cloned() else {
+            return DeltaPlan::Identity;
+        };
+        let probe = plan.request.body.clone();
+        let picked = tokio::task::spawn_blocking(move || history.pick(&probe)).await;
+
+        let Some(PickedBase {
+            id,
+            body: base,
+            reused_bytes,
+        }) = picked.ok().flatten()
+        else {
+            return DeltaPlan::Identity;
+        };
+
+        let plaintext = plan.request.body.clone();
+        let level_len = plaintext.len();
+        let encoded = tokio::task::spawn_blocking(move || {
+            encode_dcz2(&plaintext, &base, pick_body_level(level_len))
+        })
+        .await;
+        match encoded {
+            Ok(Ok(encoded)) => {
+                record.delta_reused_bytes = reused_bytes as u64;
+                DeltaPlan::Delta {
+                    body: Bytes::from(encoded),
+                    base_id: id,
+                    reused_bytes,
+                }
+            }
+            // An encoder failure (an empty base, for example) is not fatal:
+            // the request goes out as identity.
+            _ => DeltaPlan::Identity,
+        }
+    }
+
+    /// Drops a rejected base so the next pick cannot select it again.
+    async fn forget_delta(self: &Arc<Self>, delta: &DeltaPlan) {
+        let DeltaPlan::Delta { base_id, .. } = delta else {
+            return;
+        };
+        let Some(history) = self.history.as_ref().cloned() else {
+            return;
+        };
+        let base_id = *base_id;
+        let _ = tokio::task::spawn_blocking(move || history.forget(&base_id)).await;
+    }
+
+    /// Stores the completed plaintext body as a future delta base.
+    ///
+    /// Detached on purpose: the response is already complete, so a cache
+    /// write must not extend the request (or keep the downstream body open).
+    /// Dropping the `JoinHandle` does not cancel the blocking task; the write
+    /// runs on the blocking pool, never on an async worker (I1). `remember`
+    /// is idempotent, so a body that already was this request's base is not
+    /// written twice.
+    fn remember(self: &Arc<Self>, plan: &RequestPlan) {
+        let Some(history) = self.history.as_ref().cloned() else {
+            return;
+        };
+        let body = plan.request.body.clone();
+        drop(tokio::task::spawn_blocking(move || history.remember(&body)));
     }
 
     async fn fail(
@@ -670,6 +1024,76 @@ impl Engine {
     }
 }
 
+/// The body actually sent on the tunnel for one request.
+#[derive(Debug, Clone)]
+enum DeltaPlan {
+    /// Send the plaintext body unchanged.
+    Identity,
+    /// Send the plaintext body as a dcz2 delta against `base_id`.
+    Delta {
+        /// Encoded dcz2 payload (header + one zstd frame).
+        body: Bytes,
+        /// Base body id carried on the wire.
+        base_id: BaseId,
+        /// Bytes of the base covered by block hits.
+        reused_bytes: usize,
+    },
+}
+
+impl DeltaPlan {
+    /// Plan to use on a session with the negotiated `features`.
+    ///
+    /// A server that did not negotiate `DELTA` cannot decode a dcz2 body, so
+    /// the request falls back to identity rather than failing.
+    fn for_session(&self, features: r9842_session::Feature) -> DeltaPlan {
+        match self {
+            Self::Delta { .. } if !features.contains(r9842_session::Feature::DELTA) => {
+                Self::Identity
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn encoding(&self) -> RequestEncoding {
+        match self {
+            Self::Identity => RequestEncoding::Identity,
+            Self::Delta { .. } => RequestEncoding::Dcz2,
+        }
+    }
+
+    fn base_id(&self) -> Option<BaseId> {
+        match self {
+            Self::Identity => None,
+            Self::Delta { base_id, .. } => Some(*base_id),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Delta { .. } => "dcz2",
+        }
+    }
+
+    /// Body bytes for a `REQUEST`; the identity plan borrows the plan body.
+    fn body(&self, plan: &RequestPlan) -> Bytes {
+        match self {
+            Self::Identity => Bytes::copy_from_slice(&plan.request.body),
+            Self::Delta { body, .. } => body.clone(),
+        }
+    }
+
+    /// Route-estimation figure for this plan.
+    fn estimate(&self, plan: &RequestPlan) -> u64 {
+        match self {
+            Self::Identity => RoutePolicy::estimate_bytes(plan.request.body.len(), 0),
+            Self::Delta { reused_bytes, .. } => {
+                RoutePolicy::estimate_bytes(plan.request.body.len(), *reused_bytes)
+            }
+        }
+    }
+}
+
 fn encoding_name(encoding: r9842_wire::ResponseEncoding) -> &'static str {
     match encoding {
         r9842_wire::ResponseEncoding::Zstd => "zstd",
@@ -687,6 +1111,7 @@ mod tests {
         assert_eq!(RESUME_BACKOFF, Duration::from_millis(300));
         assert_eq!(RequestFlags::RESUME_ENABLED.bits(), 0x02);
         assert_eq!(RequestFlags::ACCEPT_DOWN_ZSTD.bits(), 0x01);
+        assert_eq!(ResumeFlags::ACCEPT_DOWN_ZSTD.bits(), 0x01);
     }
 
     #[test]
@@ -696,5 +1121,36 @@ mod tests {
             "identity"
         );
         assert_eq!(encoding_name(r9842_wire::ResponseEncoding::Zstd), "zstd");
+    }
+
+    #[test]
+    fn delta_plan_reports_identity_and_delta() {
+        let plan = RequestPlan::build_reusing(
+            NormalizedRequest {
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: r9842_wire::Headers::new(),
+                body: vec![b'a'; 8192],
+                content_type: None,
+            },
+            4096,
+        )
+        .expect("plan builds");
+        assert_eq!(DeltaPlan::Identity.name(), "identity");
+        assert_eq!(DeltaPlan::Identity.encoding(), RequestEncoding::Identity);
+        assert_eq!(DeltaPlan::Identity.base_id(), None);
+        assert_eq!(plan.request.body.len(), 8192);
+        // No history reuse: the established Phase 1 estimate.
+        assert_eq!(DeltaPlan::Identity.estimate(&plan), 1639);
+        let encoded = DeltaPlan::Delta {
+            body: Bytes::from_static(b"x"),
+            base_id: BaseId::hash(b"base"),
+            reused_bytes: 4096,
+        };
+        assert_eq!(encoded.name(), "dcz2");
+        assert_eq!(encoded.encoding(), RequestEncoding::Dcz2);
+        assert_eq!(encoded.base_id(), Some(BaseId::hash(b"base")));
+        // Half the body is reused, so the estimate halves.
+        assert_eq!(encoded.estimate(&plan), 820);
     }
 }

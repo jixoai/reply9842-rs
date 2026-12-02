@@ -26,14 +26,27 @@ use tokio::task::JoinHandle;
 /// What the fake server saw.
 #[derive(Debug, Default, Clone)]
 pub struct ServerLog {
+    /// Every `HELLO` frame received.
+    pub hellos: Vec<Hello>,
     /// Every `REQUEST` frame received.
     pub requests: Vec<Request>,
+    /// Decoded dcz2 bodies, paired with each dcz2 request by index.
+    pub deltas: Vec<DecodedDelta>,
     /// Every `RESUME` frame received.
     pub resumes: Vec<Resume>,
     /// Every `CANCEL` frame received.
     pub cancels: Vec<Cancel>,
     /// Number of connections accepted.
     pub connections: usize,
+}
+
+/// One dcz2 request body as the server decoded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedDelta {
+    /// Base id that the request named.
+    pub base_id: [u8; 32],
+    /// Plaintext recovered with that base (or the decoder error text).
+    pub plaintext: Result<Vec<u8>, String>,
 }
 
 /// One connection's script.
@@ -60,9 +73,22 @@ pub enum Step {
     },
     /// Answer the next `RESUME` with `DELTA_MISS`.
     ResumeMiss,
+    /// Send this head and chunks, then abort the connection (RST) so the
+    /// client observes an `Io` error rather than a clean EOF. This is the
+    /// production resume trigger: a middlebox or reset peer.
+    ResetMidBody(ResponseHead, Vec<Bytes>),
+    /// Send the head, then abort (RST) before a single chunk.
+    ResetAfterHead(ResponseHead),
     /// Send this head and chunks, then wait for a `CANCEL` (the downstream
     /// disappears while the tunnel is still healthy).
     HoldForCancel(ResponseHead, Vec<Bytes>),
+    /// Answer the next `REQUEST` with `response` and keep answering every
+    /// following `REQUEST` on this connection with it until the client closes.
+    ///
+    /// This models a live tunnel server whose connection survives past the
+    /// script: a pooled session can then carry a second request, which is what
+    /// multi-request integration tests need.
+    ServeRepeatedly(Response),
 }
 
 /// A complete scripted response.
@@ -86,6 +112,35 @@ impl Response {
                 flags: r9842_wire::ResponseFlags::NONE,
                 encoding: r9842_wire::ResponseEncoding::Identity,
                 body_len,
+                headers: Headers::new(),
+            },
+            chunks,
+        }
+    }
+
+    /// A 200 response whose chunks form one zstd stream.
+    ///
+    /// Only the integration suite uses it; e2e/resume compile `common` too.
+    #[allow(dead_code)]
+    ///
+    /// `body_len` is the *plaintext* length, which is what the session's
+    /// reader validates against; the chunks carry the compressed stream.
+    #[must_use]
+    pub fn zstd(plaintext: &[u8]) -> Self {
+        let compressed = r9842_codec::compress(plaintext, r9842_codec::Level::Fast)
+            .expect("test zstd compression");
+        let split = compressed.len() / 2;
+        let chunks = vec![
+            Bytes::from(compressed[..split].to_vec()),
+            Bytes::from(compressed[split..].to_vec()),
+        ];
+        Self {
+            head: ResponseHead {
+                request_id: 1,
+                status: 200,
+                flags: r9842_wire::ResponseFlags::NONE,
+                encoding: r9842_wire::ResponseEncoding::Zstd,
+                body_len: plaintext.len() as i64,
                 headers: Headers::new(),
             },
             chunks,
@@ -122,6 +177,19 @@ impl FakeServer {
     where
         F: Fn(usize) -> Vec<Step> + Send + Sync + 'static,
     {
+        Self::start_with_features(Feature::RESUME, script).await
+    }
+
+    /// Binds a loopback port and serves each connection with
+    /// `connection_script(connection_index)`, advertising `features`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the listener cannot bind.
+    pub async fn start_with_features<F>(features: Feature, script: F) -> std::io::Result<Self>
+    where
+        F: Fn(usize) -> Vec<Step> + Send + Sync + 'static,
+    {
         let acceptor = test_acceptor()?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
@@ -146,7 +214,7 @@ impl FakeServer {
                         let acceptor = acceptor.clone();
                         tokio::spawn(async move {
                             if let Ok(stream) = acceptor.accept(stream).await {
-                                let _ = serve_connection(stream, steps, log).await;
+                                let _ = serve_connection(stream, steps, log, features).await;
                             }
                         });
                     }
@@ -184,14 +252,12 @@ fn test_acceptor() -> std::io::Result<TlsAcceptor> {
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
-async fn serve_connection<S>(
-    mut stream: S,
+async fn serve_connection(
+    mut stream: r9842_transport::tls::ServerTlsStream,
     steps: Vec<Step>,
     log: Arc<Mutex<ServerLog>>,
-) -> std::io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+    features: Feature,
+) -> std::io::Result<()> {
     {
         let mut guard = log
             .lock()
@@ -205,9 +271,15 @@ where
     }
     let hello =
         Hello::from_frame(&hello).map_err(|error| std::io::Error::other(error.to_string()))?;
+    {
+        let mut guard = log
+            .lock()
+            .map_err(|_| std::io::Error::other("log poisoned"))?;
+        guard.hellos.push(hello.clone());
+    }
     let ack = HelloAck {
         protocol_version: r9842_wire::PROTOCOL_VERSION,
-        features: Feature::RESUME,
+        features,
         max_frame: r9842_wire::DEFAULT_MAX_FRAME,
         max_request_bytes: r9842_wire::DEFAULT_MAX_REQUEST_BYTES,
         resume_ttl_secs: 600,
@@ -220,8 +292,6 @@ where
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     )
     .await?;
-    let _ = hello;
-
     for step in steps {
         match step {
             Step::Respond(response) => {
@@ -302,6 +372,11 @@ where
                         .await?;
                     }
                 }
+                let sent_chunks = chunks.clone();
+                let replayed: u64 = sent_chunks
+                    .iter()
+                    .map(|chunk| chunk.len() as u64)
+                    .sum::<u64>();
                 for chunk in chunks {
                     write_frame(
                         &mut stream,
@@ -314,11 +389,13 @@ where
                     )
                     .await?;
                 }
+                // `body_written` is the total plaintext for the logical
+                // response: the retained prefix plus everything replayed now.
                 write_frame(
                     &mut stream,
                     &ResponseEnd {
                         request_id: resume.request_id,
-                        body_written: resume.from,
+                        body_written: resume.from.saturating_add(replayed),
                     }
                     .to_frame()
                     .map_err(|error| std::io::Error::other(error.to_string()))?,
@@ -336,6 +413,46 @@ where
                     .map_err(|error| std::io::Error::other(error.to_string()))?,
                 )
                 .await?;
+            }
+            Step::ResetAfterHead(mut head) => {
+                let request = read_request(&mut stream, &mut buffer, &log).await?;
+                head.request_id = request.request_id;
+                write_frame(
+                    &mut stream,
+                    &head
+                        .to_frame()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                )
+                .await?;
+                reset_abortively(&stream)?;
+                return Ok(());
+            }
+            Step::ResetMidBody(mut head, chunks) => {
+                let request = read_request(&mut stream, &mut buffer, &log).await?;
+                head.request_id = request.request_id;
+                write_frame(
+                    &mut stream,
+                    &head
+                        .to_frame()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                )
+                .await?;
+                for chunk in chunks {
+                    write_frame(
+                        &mut stream,
+                        &ResponseChunk {
+                            request_id: request.request_id,
+                            data: chunk,
+                        }
+                        .to_frame()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                    )
+                    .await?;
+                }
+                // Abortive close: SO_LINGER(0) on the raw socket turns the
+                // close into a RST, which the client sees as an I/O error.
+                reset_abortively(&stream)?;
+                return Ok(());
             }
             Step::HoldForCancel(mut head, chunks) => {
                 let request = read_request(&mut stream, &mut buffer, &log).await?;
@@ -361,6 +478,17 @@ where
                 }
                 wait_for_cancel(&mut stream, &mut buffer, &log).await?;
                 return Ok(());
+            }
+            Step::ServeRepeatedly(response) => {
+                loop {
+                    let request = match read_request(&mut stream, &mut buffer, &log).await {
+                        Ok(request) => request,
+                        // The client closed the pooled session: nothing left
+                        // to serve.
+                        Err(_) => return Ok(()),
+                    };
+                    send_response(&mut stream, response.clone(), request.request_id).await?;
+                }
             }
         }
     }
@@ -435,7 +563,52 @@ where
             .map_err(|_| std::io::Error::other("log poisoned"))?;
         guard.requests.push(request.clone());
     }
+    if request.encoding == r9842_wire::RequestEncoding::Dcz2 {
+        // A dcz2 body is decoded through the base the request names. The
+        // server keeps the bases it has seen as decoded request plaintexts,
+        // so a second request against the first body must decode.
+        let base = {
+            let guard = log
+                .lock()
+                .map_err(|_| std::io::Error::other("log poisoned"))?;
+            guard
+                .requests
+                .iter()
+                .rev()
+                .skip(1)
+                .find(|candidate| blake3_id(&candidate.body) == request.base_id)
+                .map(|candidate| candidate.body.to_vec())
+        };
+        let decoded = match base {
+            Some(base) => {
+                r9842_codec::decode_dcz2(&request.body, &base).map_err(|error| error.to_string())
+            }
+            None => Err("unknown base".to_owned()),
+        };
+        if let Ok(mut guard) = log.lock() {
+            guard.deltas.push(DecodedDelta {
+                base_id: request.base_id,
+                plaintext: decoded,
+            });
+        }
+    }
     Ok(request)
+}
+
+/// Closes the underlying socket with `SO_LINGER(0)` so the peer sees a RST.
+///
+/// `TcpStream::set_linger` is marked deprecated because a non-zero linger can
+/// block on drop; a *zero* linger is the opposite (abortive close) and returns
+/// immediately, so it is exactly what this harness needs.
+#[allow(deprecated)]
+fn reset_abortively(stream: &r9842_transport::tls::ServerTlsStream) -> std::io::Result<()> {
+    let (tcp, _tls) = stream.get_ref();
+    tcp.set_linger(Some(std::time::Duration::ZERO))
+}
+
+/// BLAKE3 id of a body, matching `BaseId::hash`.
+fn blake3_id(body: &[u8]) -> [u8; 32] {
+    *blake3::hash(body).as_bytes()
 }
 
 /// Reads frames until a `CANCEL` arrives, recording it. Other frames are

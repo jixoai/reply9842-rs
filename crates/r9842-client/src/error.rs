@@ -1,13 +1,14 @@
 //! Error types for the client kernel.
 //!
 //! Every public entry point returns [`ClientError`]; the tunnel-facing layer
-//! has its own [`SessionError`] so the wire adapter can stay independent of the
-//! HTTP side. Library code never unwraps or panics on operational input.
+//! re-exports [`r9842_session::SessionError`] so the client and the session
+//! crate agree on one error type instead of drifting conversions. Library code
+//! never unwraps or panics on operational input.
 
 use std::io;
 use std::net::SocketAddr;
 
-use r9842_wire::{DecodeError, EncodeError, ErrorFrame};
+pub use r9842_session::SessionError;
 
 /// Errors produced while starting or running the embedded client.
 #[derive(Debug, thiserror::Error)]
@@ -30,11 +31,13 @@ pub enum ClientError {
         message: String,
     },
 
-    /// A layer was switched `On` although Phase 1 does not implement it.
-    #[error("feature layer `{layer}` = On is not implemented in Phase 1")]
+    /// A layer was requested in a configuration that cannot honour it.
+    #[error("feature layer `{layer}` is not supported: {reason}")]
     UnsupportedFeature {
         /// Layer name: `delta` or `downlink-zstd`.
         layer: &'static str,
+        /// Human-readable description.
+        reason: &'static str,
     },
 
     /// The dedicated runtime thread could not be created or reported back.
@@ -53,116 +56,36 @@ pub enum ClientError {
     Session(#[from] SessionError),
 }
 
-/// Errors from the wire-level session adapter.
+/// Client-side helpers the session crate does not provide.
 ///
-/// This mirrors the variants required by `docs/phase1-contracts.md` for
-/// `r9842-session`. The adapter in this crate is a Phase 1 stand-in so the
-/// client can compile and be tested before the session crate merges; the
-/// client-facing semantics are the contract's.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum SessionError {
-    /// Socket read/write failure, including a peer closing the connection.
-    #[error("tunnel I/O failed: {source}")]
-    Io {
-        /// Underlying socket error.
-        #[source]
-        source: io::Error,
-    },
-
-    /// A frame could not be decoded.
-    #[error("tunnel frame decode failed: {source}")]
-    Frame {
-        /// Decoder error.
-        #[source]
-        source: DecodeError,
-    },
-
-    /// A frame could not be encoded (invalid method/path/header or oversized).
-    #[error("tunnel frame encode failed: {source}")]
-    Encode {
-        /// Encoder error.
-        #[source]
-        source: EncodeError,
-    },
-
-    /// A frame arrived that the state machine did not expect at this point.
-    #[error("tunnel protocol error: {message}")]
-    Protocol {
-        /// Human-readable description.
-        message: String,
-    },
-
-    /// A request- or connection-level `ERROR` frame arrived.
-    #[error("server error frame: {frame:?}")]
-    Remote {
-        /// The decoded error frame.
-        frame: ErrorFrame,
-    },
-
-    /// The server cannot resolve the delta base; the caller may re-issue the
-    /// same logical request before any response head.
-    #[error("delta miss for request {request_id}")]
-    DeltaMiss {
-        /// Request that missed.
-        request_id: u64,
-        /// Identity of the logical request, unchanged on the re-issue.
-        idem_key: [u8; 32],
-    },
-
-    /// A requested resume cannot continue (expired, non-reusable, unknown).
-    #[error("resume miss for request {request_id}")]
-    ResumeMiss {
-        /// Request whose retention is gone.
-        request_id: u64,
-    },
-
-    /// HELLO was rejected: token mismatch or token required.
-    #[error("tunnel authentication failed")]
-    AuthFailed,
-
-    /// A negotiated capability is missing or was not implemented locally.
-    #[error("unsupported tunnel feature: {message}")]
-    UnsupportedFeature {
-        /// Human-readable description.
-        message: String,
-    },
-
-    /// A bounded phase exceeded its deadline.
-    #[error("{phase} timed out")]
-    Timeout {
-        /// Phase name, e.g. `"response head"`.
-        phase: &'static str,
-    },
-
-    /// A second request was started while a reader was still alive.
-    #[error("tunnel session busy: a response is already in flight")]
-    SessionBusy,
-
-    /// The peer closed the connection without a terminator.
-    #[error("tunnel connection closed by peer")]
-    Closed,
-}
-
-impl From<io::Error> for SessionError {
-    fn from(source: io::Error) -> Self {
-        Self::Io { source }
-    }
-}
-
-impl SessionError {
-    /// Whether a disconnected response may be continued with `RESUME`.
+/// `r9842_session::SessionError` is a foreign type, so these live in an
+/// extension trait instead of an inherent `impl`.
+pub trait SessionErrorExt {
+    /// Whether a response that failed mid-stream may be continued with
+    /// `RESUME`.
     ///
-    /// `false` for protocol-level corruption: replaying from a byte offset
-    /// would only repeat the same failure.
-    #[must_use]
-    pub const fn is_resumable(&self) -> bool {
-        matches!(self, Self::Io { .. } | Self::Closed | Self::Timeout { .. })
+    /// `false` for protocol-level corruption and for local misuse: replaying
+    /// from a byte offset would only repeat the same failure.
+    fn is_resumable(&self) -> bool;
+
+    /// A short diagnostic string suitable for a failed
+    /// [`Record`](crate::Record).
+    fn summary(&self) -> String;
+}
+
+impl SessionErrorExt for SessionError {
+    fn is_resumable(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::ConnectionClosed | Self::Timeouts { .. } => true,
+            // An abandoned exchange is recoverable only by starting a brand
+            // new session on the same route; that is exactly what the resume
+            // loop does.
+            Self::Unusable(_) => true,
+            _ => false,
+        }
     }
 
-    /// A short diagnostic string suitable for a failed [`Record`](crate::Record).
-    #[must_use]
-    pub fn summary(&self) -> String {
+    fn summary(&self) -> String {
         self.to_string()
     }
 }

@@ -27,6 +27,7 @@ fn cfg(features: Feature) -> SessionConfig {
         max_frame: DEFAULT_MAX_FRAME,
         client_name: "test-client/0.0".to_owned(),
         head_timeout: Duration::from_secs(5),
+        ..SessionConfig::default()
     }
 }
 
