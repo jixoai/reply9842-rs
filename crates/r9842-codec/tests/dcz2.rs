@@ -45,6 +45,24 @@ const RUST_VECTOR_BODY: &str = "reply9842 rust dcz2 cross-implementation vector 
 /// is decoded (not byte-compared) by the tests below.
 const RUST_VECTOR_HEX: &str = "5e2a4d1820000000ad77141df54fa71a79ff42cd5a386341be163e0877ea1a0dadd1edcb7ba71ccc28b52ffd0420ad0200d2441017a0356d0049caf72d9f7cffd3a634a7b34bae1586aa5103831e99af9d95bc36b8b3b2e033e017fce2d502b43332eb1f82e1f131ad55e44225c0b477c4c94114460500230bda179ba2325703907ecd506305bf484cdd";
 
+/// Dictionary of the Go v1/v2 empty-body vector.
+const GO_EMPTY_DICT: &str = "reply9842 dcz2 empty-body vector v1 dictionary. The quick brown fox jumps over the lazy dog. 0123456789 abcdefghijklmnopqrstuvwxyz.";
+
+/// SHA-256(GO_EMPTY_DICT), computed with `shasum -a 256` (independent of this
+/// crate).
+const GO_EMPTY_DICT_SHA256: &str =
+    "e8981966c3becdfe93c106d77c9ba4c7d5cc93b4ca0311154fcfd5ca5e33ee56";
+
+/// `codec.EncodeDcz2(nil, 19, dict)` from the Go reference implementation
+/// (`github.com/jixoai/reply9842`, `internal/codec`, commit 8a87d91), run from
+/// an unmodified temp copy of the package via `go test -overlay`; the Go
+/// repository was not modified.
+///
+/// Bytes 40.. are a 9-byte single-segment frame (`descriptor = 0x20`) with
+/// `Content_Checksum_flag=0`, i.e. the non-conforming empty-body form that
+/// `docs/wire-v3.md` §7 requires v3 decoders to reject.
+const GO_EMPTY_VECTOR_HEX: &str = "5e2a4d1820000000e8981966c3becdfe93c106d77c9ba4c7d5cc93b4ca0311154fcfd5ca5e33ee5628b52ffd2000010000";
+
 fn decode_hex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "odd hex length");
     (0..text.len())
@@ -472,4 +490,62 @@ fn rust_encoding_vector_decodes() {
 
     let got = decode_dcz2(&payload, RUST_VECTOR_BASE.as_bytes()).expect("decode Rust vector");
     assert_eq!(got, RUST_VECTOR_BODY.as_bytes());
+}
+
+#[test]
+fn go_empty_body_vector_is_rejected() {
+    // The Go v1/v2 reference implementation writes empty-body dcz2 frames
+    // without a content checksum (`dcz2.go` uses `WithEncoderCRC(true)`, but
+    // klauspost/compress only writes the checksum for non-empty input; the
+    // resulting descriptor here is 0x20 = single-segment, checksum flag clear).
+    // docs/wire-v3.md §7's compatibility note says v3 MUST NOT accept this form.
+    assert_eq!(GO_EMPTY_DICT.len(), 131);
+
+    let payload = decode_hex(GO_EMPTY_VECTOR_HEX);
+    assert_eq!(payload.len(), 49);
+    assert_eq!(&payload[..8], &DCZ2_MAGIC);
+    assert_eq!(hex(&payload[8..DCZ2_HEADER_LEN]), GO_EMPTY_DICT_SHA256);
+    assert_eq!(
+        peek_dcz2_sha256(&payload).expect("peek"),
+        DictSha::hash(GO_EMPTY_DICT.as_bytes())
+    );
+
+    let frame = &payload[DCZ2_HEADER_LEN..];
+    assert_eq!(frame.len(), 9, "Go writes a header-only, 9-byte frame");
+    assert_eq!(&frame[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+    assert_eq!(
+        (frame[4] >> 2) & 1,
+        0,
+        "fixture must reproduce the Go missing-checksum shape"
+    );
+
+    match decode_dcz2(&payload, GO_EMPTY_DICT.as_bytes()) {
+        Err(Error::BadZstdFrame { reason }) => {
+            assert_eq!(reason, "zstd frame has no content checksum");
+        }
+        other => panic!("v3 must reject the Go empty-body form, got {other:?}"),
+    }
+}
+
+#[test]
+fn output_limit_default_boundary() {
+    // The default 32 MiB cap, exercised at the exact boundary through
+    // `decode_dcz2`, which applies `DecodeLimits::default()`.
+    let base = b"dictionary for the default output limit boundary";
+    let exact_body = sample(DecodeLimits::DEFAULT_MAX_OUTPUT_BYTES, 23);
+    let payload = encode_dcz2(&exact_body, base, Level::Fast).expect("encode");
+    assert_eq!(
+        decode_dcz2(&payload, base).expect("exactly at the default limit"),
+        exact_body
+    );
+
+    let mut one_more = exact_body;
+    one_more.push(0x5a);
+    let payload = encode_dcz2(&one_more, base, Level::Fast).expect("encode");
+    match decode_dcz2(&payload, base) {
+        Err(Error::OutputTooLarge { limit }) => {
+            assert_eq!(limit, DecodeLimits::DEFAULT_MAX_OUTPUT_BYTES);
+        }
+        other => panic!("expected OutputTooLarge, got {other:?}"),
+    }
 }

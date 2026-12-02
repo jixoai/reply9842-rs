@@ -1,13 +1,18 @@
 //! Decoder resource limits.
 //!
-//! Both the one-shot dcz2/zstd decoders and [`crate::StreamDecoder`] expose a
-//! bounded amount of work: a maximum decoded-output size and a maximum zstd
+//! The one-shot decoders (`decode_dcz2` and `decompress`) apply both limits
+//! from [`DecodeLimits`]: a maximum decoded-output size and a maximum zstd
 //! window log. The defaults match `docs/wire-v3.md` §9 (32 MiB decoded body,
 //! window log 27 = 128 MiB).
 //!
-//! Callers that negotiate smaller values (for example the server applying
-//! `max_request_bytes`, or a client applying `body_len`) should tighten the
-//! limits with [`DecodeLimits`] instead of relying on the defaults.
+//! The streaming [`StreamDecoder`] only enforces the window limit; it has no
+//! output cap because a session-layer caller bounds the plaintext by
+//! `body_len`/`max_frame` as it forwards bytes. Callers that negotiated smaller
+//! values (for example the server applying `max_request_bytes`, or a client
+//! applying `body_len`) should tighten the one-shot limits with
+//! [`DecodeLimits`] instead of relying on the defaults.
+//!
+//! [`StreamDecoder`]: crate::StreamDecoder
 
 use std::io::Read;
 
