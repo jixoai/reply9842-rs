@@ -1,0 +1,24 @@
+[package]
+name = "r9842-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["quic", "proxy-dial", "bind-source"]
+quic = ["dep:quinn"]
+proxy-dial = []
+bind-source = []
+
+[dependencies]
+bytes.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+quinn = { workspace = true, optional = true }

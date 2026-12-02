@@ -1,0 +1,18 @@
+[package]
+name = "r9842-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["zstd", "dcz2"]
+zstd = ["dep:zstd"]
+dcz2 = ["zstd", "dep:blake3", "dep:sha2"]
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+zstd = { workspace = true, optional = true }
