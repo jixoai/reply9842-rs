@@ -105,6 +105,29 @@ pub enum EncodeError {
         /// Observed block length.
         len: usize,
     },
+    /// A header block exceeds the fixed v3 limit (256 KiB).
+    ///
+    /// `docs/wire-v3.md` §2 makes the limit non-negotiable and requires both
+    /// sides to enforce it, so encoding refuses to produce a frame that a
+    /// conforming peer must reject.
+    #[error("header block is {len} bytes, exceeding the v3 limit of {max} bytes")]
+    HeaderBlockExceedsLimit {
+        /// Observed encoded block length.
+        len: usize,
+        /// Fixed v3 maximum block length.
+        max: u32,
+    },
+    /// A header block has more lines than the fixed v3 limit (1024).
+    #[error("header block has {count} lines, exceeding the v3 limit of {max}")]
+    TooManyHeaders {
+        /// Observed line count.
+        count: usize,
+        /// Fixed v3 maximum line count.
+        max: u32,
+    },
+    /// A `RESUME` violates a structural invariant.
+    #[error("invalid resume: {0}")]
+    InvalidResume(#[from] ResumeStructureError),
     /// A body is longer than the u64 length field can express.
     #[error("body is {len} bytes, exceeding the u64 wire limit")]
     BodyTooLarge {
@@ -266,6 +289,9 @@ pub enum DecodeError {
     /// A `REQUEST` violates a structural or HTTP-syntax invariant.
     #[error("invalid request: {0}")]
     InvalidRequest(#[from] RequestStructureError),
+    /// A `RESUME` violates a structural invariant.
+    #[error("invalid resume: {0}")]
+    InvalidResume(#[from] ResumeStructureError),
     /// `RESPONSE_HEAD.flags` is reserved and must be zero in v3.
     #[error("RESPONSE_HEAD reserved flags must be zero, got {bits:#010x}")]
     ReservedFlagsNonZero {
@@ -471,4 +497,20 @@ pub enum RequestStructureError {
     /// control, DEL or `#`.
     #[error("path must be origin-form starting with '/' and contain no SP/CTL/DEL/'#'")]
     InvalidPath,
+}
+
+/// A [`Resume`](crate::Resume) violates a v3 structural invariant.
+///
+/// `docs/wire-v3.md` §6 makes the `idem_key` mandatory: a zero key is a
+/// protocol error, exactly as for [`Request`](crate::Request). The new
+/// `request_id` is non-zero for the same reason a `REQUEST` id is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ResumeStructureError {
+    /// `request_id` is zero; the specification requires a non-zero id.
+    #[error("request_id must be non-zero")]
+    ZeroRequestId,
+    /// `idem_key` is all zero; the specification requires a non-zero key.
+    #[error("idem_key must be non-zero")]
+    ZeroIdemKey,
 }

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, ResumeStructureError};
 use crate::features::{ResumeFlags, ResumeInfoFlags};
 use crate::frame::FrameType;
 use crate::headers::Headers;
@@ -11,11 +11,16 @@ use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
 /// Client resume request (`RESUME`, frame type 8).
+///
+/// `idem_key` identifies the logical request being resumed and is mandatory in
+/// v3: a zero key is a protocol error (`docs/wire-v3.md` §6), and the new
+/// `request_id` must be non-zero like a `REQUEST` id. Both decoding and
+/// encoding enforce these invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resume {
-    /// New request id for the resumed stream.
+    /// New request id for the resumed stream; non-zero.
     pub request_id: u64,
-    /// Identity of the logical request being resumed.
+    /// Identity of the logical request being resumed; non-zero.
     pub idem_key: [u8; 32],
     /// Plaintext bytes already delivered downstream; authoritative offset.
     pub from: u64,
@@ -25,10 +30,28 @@ pub struct Resume {
     pub flags: ResumeFlags,
 }
 
+impl Resume {
+    /// Checks the v3 structural invariants of a resume request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first violated invariant.
+    pub fn validate_structure(&self) -> Result<(), ResumeStructureError> {
+        if self.request_id == 0 {
+            return Err(ResumeStructureError::ZeroRequestId);
+        }
+        if self.idem_key == [0u8; 32] {
+            return Err(ResumeStructureError::ZeroIdemKey);
+        }
+        Ok(())
+    }
+}
+
 impl EncodePayload for Resume {
     const FRAME_TYPE: FrameType = FrameType::Resume;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        self.validate_structure()?;
         let mut writer = Writer::new();
         writer.u64(self.request_id);
         writer.bytes32(&self.idem_key);
@@ -53,13 +76,15 @@ impl DecodePayload for Resume {
         let event_id = reader.str16("resume.event_id")?.to_owned();
         let flags = ResumeFlags::from_bits(reader.u32()?);
         reader.finish()?;
-        Ok(Self {
+        let resume = Self {
             request_id,
             idem_key,
             from,
             event_id,
             flags,
-        })
+        };
+        resume.validate_structure()?;
+        Ok(resume)
     }
 }
 
