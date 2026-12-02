@@ -341,12 +341,31 @@ the flag):
   - bytes 8–39: SHA-256 of the plaintext base body (raw content dictionary)
   - bytes 40–: zstd stream compressed with that dictionary, **no dictionary ID
     in the frame header** (ID 0), CRC enabled.
-- Response compression: when `COMPRESSED` is set, chunks concatenate into one
-  zstd stream (no dictionary, CRC on). The server MUST flush when 4 KiB of
-  plaintext has accumulated or 200 ms have elapsed since the last flush, so SSE
-  events stay real-time.
+- Response compression: when `encoding=1`, chunks concatenate into one zstd
+  stream (no dictionary, CRC on). The server MUST flush when 4 KiB of plaintext
+  has accumulated or 200 ms have elapsed since the last flush, so SSE events
+  stay real-time.
 - Each response stream is independent; a resume starts a fresh zstd stream at
   the requested plaintext offset.
+
+Additional requirements:
+
+- A dcz2 payload MUST contain exactly one complete zstd frame. A header-only
+  payload (40 bytes with no zstd frame), a truncated frame, or concatenated
+  frames are invalid.
+- The zstd frame MUST have `Dict_ID_flag=0` and `Content_Checksum_flag=1`.
+- Decoders MUST enforce a window log ≤ 27 (128 MiB) and an output limit of
+  32 MiB (or the negotiated `max_request_bytes` / `body_len`, whichever is
+  smaller). Exceeding either limit is `1006 FRAME_TOO_LARGE`; corrupt or
+  non-conforming frames are `1011 INTEGRITY_MISMATCH`.
+- Compressed bytes are **not** normative. Encoders may emit different bytes for
+  the same plaintext; do not compare or hash compressed bytes across
+  implementations or zstd versions. Only the decoded plaintext (and its
+  `result_id`) is authoritative.
+
+Compatibility note: the Go v1/v2 reference implementation writes an empty-body
+dcz2 frame without CRC and can produce a header-only payload. v3 implementations
+MUST NOT accept either form; the Go behavior is non-conforming to this spec.
 
 ## 8. Error codes
 
@@ -394,6 +413,8 @@ are forwarded with their real status and are never reusable.
 | max frame | 32 MiB |
 | max request body | 32 MiB |
 | max header block | 256 KiB |
+| max decoded body | 32 MiB |
+| max zstd window log | 27 (128 MiB) |
 | resume retention | 600 s |
 | max resume attempts (client) | 3, backoff 300 ms × attempt |
 | resume byte offset | plaintext bytes delivered downstream |
