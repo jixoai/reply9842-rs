@@ -48,6 +48,8 @@ pub struct ResponseReader<'a, S> {
     written: u64,
     /// `RESPONSE_END` was received.
     finished: bool,
+    /// `RESPONSE_END.body_written` awaiting the final plaintext check (zstd).
+    declared_end: Option<u64>,
     /// The compressed stream was fully decoded.
     stream_complete: bool,
     /// The exchange ended normally or with an error already reported.
@@ -101,6 +103,7 @@ where
             encoding,
             written,
             finished: false,
+            declared_end: None,
             stream_complete: false,
             terminal: false,
             sse: SseIdScanner::default(),
@@ -235,6 +238,7 @@ where
                     if end.request_id != self.request_id {
                         return Err(self.foreign_id("RESPONSE_END", end.request_id));
                     }
+                    self.check_end(end.body_written)?;
                     self.complete();
                     return Ok(None);
                 }
@@ -333,6 +337,10 @@ where
                     if end.request_id != self.request_id {
                         return Err(self.foreign_id("RESPONSE_END", end.request_id));
                     }
+                    // zstd completeness is not plaintext completeness: the
+                    // resolved plaintext length is checked after the decoder
+                    // drains, in `finish_stream`.
+                    self.declared_end = Some(end.body_written);
                     self.finished = true;
                     if self.decoder.is_some() {
                         if let Some(state) = &self.feed {
@@ -462,10 +470,42 @@ where
                 .mark_unusable("trailing compressed data after the zstd frame");
             return Err(SessionError::Codec(CodecError::TrailingData { trailing }));
         }
+        if let Some(body_written) = self.declared_end {
+            self.check_end(body_written)?;
+        }
         self.terminal = true;
         self.sse.finish();
         self.session.mark_idle();
         Ok(None)
+    }
+
+    /// Validates `RESPONSE_END.body_written` against the plaintext produced.
+    ///
+    /// `body_written` is the total plaintext for the logical response: it must
+    /// equal `plaintext_written`, which already starts at `ResumeSpec::from`
+    /// for a resumed stream. A declared `body_len` must also be met exactly,
+    /// otherwise a short response could end "cleanly" while truncated.
+    fn check_end(&mut self, body_written: u64) -> Result<(), SessionError> {
+        if body_written != self.written {
+            self.session
+                .mark_unusable("RESPONSE_END.body_written does not match the plaintext produced");
+            return Err(SessionError::protocol(format!(
+                "RESPONSE_END reports {body_written} plaintext bytes but {} were produced",
+                self.written
+            )));
+        }
+        if let Some(head) = &self.head
+            && head.body_len >= 0
+            && self.written != head.body_len as u64
+        {
+            self.session
+                .mark_unusable("response ended before the declared body_len");
+            return Err(SessionError::protocol(format!(
+                "response ended after {} plaintext bytes but declared body_len was {}",
+                self.written, head.body_len
+            )));
+        }
+        Ok(())
     }
 
     fn invalid_compressed(&mut self, reason: &'static str) -> SessionError {

@@ -26,6 +26,7 @@ fn cfg(features: Feature, head_timeout: Duration) -> SessionConfig {
         max_frame: DEFAULT_MAX_FRAME,
         client_name: "test-client/0.0".to_owned(),
         head_timeout,
+        ..SessionConfig::default()
     }
 }
 
@@ -722,4 +723,215 @@ async fn unsupported_request_flags_are_rejected_locally() {
         "got {err:?}"
     );
     let _ = server.finish().await;
+}
+
+#[tokio::test]
+async fn short_identity_response_with_end_is_a_protocol_error() {
+    // body_len=11 but only 3 plaintext bytes and an END claiming 3: the END
+    // agrees with what was produced, so only the declared body_len exposes
+    // the truncation.
+    let server = FakeServer::start(|conn| async move {
+        serve_response(
+            conn,
+            ResponsePlan {
+                chunks: vec![b"abc".to_vec()],
+                body_written: 3,
+                ..ResponsePlan::new(REQ_ID, ResponseEncoding::Identity, 11)
+            },
+        )
+        .await
+    })
+    .await;
+
+    let stream = TcpStream::connect(server.addr).await.expect("connect");
+    let mut session = Session::handshake(stream, cfg(Feature::AI_SSE, Duration::from_secs(5)))
+        .await
+        .expect("handshake");
+
+    let mut reader = session.request(spec(REQ_ID)).await.expect("request");
+    let chunk = reader.next_chunk().await.expect("chunk");
+    assert_eq!(chunk.as_deref(), Some(&b"abc"[..]));
+    let error = reader.next_chunk().await.expect_err("truncated end");
+    assert!(
+        matches!(error, SessionError::Protocol(ref message) if message.contains("body_len")),
+        "unexpected error: {error}"
+    );
+    drop(reader);
+    // A truncated response poisons the session: its state is unknown.
+    assert!(matches!(
+        session.request(spec(REQ_ID + 1)).await,
+        Err(SessionError::Unusable(_))
+    ));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn end_body_written_that_disagrees_with_plaintext_is_a_protocol_error() {
+    // No declared body_len, but END claims 100 while 3 bytes arrived.
+    let server = FakeServer::start(|conn| async move {
+        serve_response(
+            conn,
+            ResponsePlan {
+                chunks: vec![b"abc".to_vec()],
+                body_written: 100,
+                ..ResponsePlan::new(REQ_ID, ResponseEncoding::Identity, -1)
+            },
+        )
+        .await
+    })
+    .await;
+
+    let stream = TcpStream::connect(server.addr).await.expect("connect");
+    let mut session = Session::handshake(stream, cfg(Feature::AI_SSE, Duration::from_secs(5)))
+        .await
+        .expect("handshake");
+
+    let mut reader = session.request(spec(REQ_ID)).await.expect("request");
+    let _ = reader.next_chunk().await.expect("chunk");
+    let error = reader.next_chunk().await.expect_err("mismatched end");
+    assert!(
+        matches!(error, SessionError::Protocol(ref message) if message.contains("RESPONSE_END")),
+        "unexpected error: {error}"
+    );
+    drop(reader);
+    assert!(matches!(
+        session.request(spec(REQ_ID + 1)).await,
+        Err(SessionError::Unusable(_))
+    ));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn zstd_short_plaintext_against_body_len_is_a_protocol_error() {
+    // The zstd frame is complete but decodes to fewer bytes than declared.
+    let plaintext = b"abc";
+    let compressed = zstd_compress(plaintext);
+    let server = FakeServer::start(move |conn| async move {
+        serve_response(
+            conn,
+            ResponsePlan {
+                chunks: vec![compressed.clone()],
+                body_written: 11,
+                ..ResponsePlan::new(REQ_ID, ResponseEncoding::Zstd, 11)
+            },
+        )
+        .await
+    })
+    .await;
+
+    let stream = TcpStream::connect(server.addr).await.expect("connect");
+    let mut session = Session::handshake(stream, cfg(Feature::AI_SSE, Duration::from_secs(5)))
+        .await
+        .expect("handshake");
+
+    let mut reader = session.request(spec(REQ_ID)).await.expect("request");
+    assert_eq!(
+        reader.next_chunk().await.expect("chunk").as_deref(),
+        Some(&b"abc"[..])
+    );
+    let error = reader.next_chunk().await.expect_err("short zstd stream");
+    assert!(
+        matches!(error, SessionError::Protocol(ref message) if message.contains("plaintext")),
+        "unexpected error: {error}"
+    );
+    drop(reader);
+    assert!(matches!(
+        session.request(spec(REQ_ID + 1)).await,
+        Err(SessionError::Unusable(_))
+    ));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn request_body_over_max_request_bytes_is_rejected_locally() {
+    // The fake server advertises a tiny max_request_bytes; a request with a
+    // larger plaintext body must be refused before anything is written.
+    let server = FakeServer::start(|mut conn| async move {
+        let frame = conn.read_frame().await.expect("hello");
+        let hello = r9842_wire::Hello::from_frame(&frame).expect("hello payload");
+        conn.observed.hello = Some(hello);
+        let ack = r9842_wire::HelloAck {
+            protocol_version: r9842_wire::PROTOCOL_VERSION,
+            features: Feature::AI_SSE,
+            max_frame: DEFAULT_MAX_FRAME,
+            max_request_bytes: 16,
+            resume_ttl_secs: r9842_wire::DEFAULT_RESUME_TTL_SECS,
+            auth_mode: AuthMode::Anonymous,
+            server: "fake-server/0.0".to_owned(),
+        };
+        use r9842_wire::EncodePayload;
+        conn.write(&ack.to_frame().expect("ack"))
+            .await
+            .expect("ack");
+        conn.observed
+    })
+    .await;
+
+    let stream = TcpStream::connect(server.addr).await.expect("connect");
+    let mut session = Session::handshake(stream, cfg(Feature::AI_SSE, Duration::from_secs(5)))
+        .await
+        .expect("handshake");
+
+    let mut oversized = spec(REQ_ID);
+    oversized.body = Bytes::from_static(b"this body is far too large for the negotiated limit");
+    let error = session
+        .request(oversized)
+        .await
+        .expect_err("oversized body");
+    assert!(
+        matches!(error, SessionError::Protocol(ref message) if message.contains("max_request_bytes")),
+        "unexpected error: {error}"
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn silent_upstream_times_out_after_the_idle_deadline() {
+    // The server sends a head and then goes silent. With a 200 ms idle
+    // deadline, `next_chunk` must fail with phase `idle` and leave the session
+    // unusable instead of waiting forever.
+    let server = FakeServer::start(|mut conn| async move {
+        let _hello = conn
+            .accept_hello(Feature::AI_SSE, DEFAULT_MAX_FRAME, AuthMode::Anonymous)
+            .await
+            .expect("hello");
+        let request = conn.read_request().await.expect("request");
+        conn.send_head(
+            request.request_id,
+            200,
+            ResponseEncoding::Identity,
+            -1,
+            Headers::default(),
+        )
+        .await
+        .expect("head");
+        // Stay silent and keep the connection open until the test tears it
+        // down; the socket must not close before the client's idle deadline.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        conn.observed
+    })
+    .await;
+
+    let mut config = cfg(Feature::AI_SSE, Duration::from_secs(5));
+    config.idle_timeout = Duration::from_millis(200);
+    config.heartbeat_interval = Duration::from_millis(100);
+    let stream = TcpStream::connect(server.addr).await.expect("connect");
+    let mut session = Session::handshake(stream, config).await.expect("handshake");
+
+    let mut reader = session.request(spec(REQ_ID)).await.expect("request");
+    assert_eq!(reader.status(), 200);
+    let error = reader
+        .next_chunk()
+        .await
+        .expect_err("silent upstream must time out");
+    assert!(
+        matches!(error, SessionError::Timeouts { phase: "idle" }),
+        "unexpected error: {error}"
+    );
+    drop(reader);
+    assert!(matches!(
+        session.request(spec(REQ_ID + 1)).await,
+        Err(SessionError::Unusable(_))
+    ));
+    server.finish().await;
 }

@@ -46,7 +46,11 @@ pub struct Session<S> {
     write_buf: Vec<u8>,
     state: State,
     head_timeout: Duration,
+    idle_timeout: Duration,
+    heartbeat_interval: Duration,
     max_frame: u32,
+    /// Last heartbeat nonce issued; wraps, only used to correlate PONGs.
+    nonce: u64,
     pub(crate) negotiated: Negotiated,
     pub(crate) server_name: String,
 }
@@ -89,7 +93,10 @@ where
             write_buf: Vec::with_capacity(4 * 1024),
             state: State::Idle,
             head_timeout: cfg.head_timeout,
+            idle_timeout: cfg.idle_timeout,
+            heartbeat_interval: cfg.heartbeat_interval,
             max_frame,
+            nonce: 0,
             negotiated: Negotiated {
                 features: Feature::NONE,
                 max_frame,
@@ -219,6 +226,7 @@ where
     ) -> Result<ResponseReader<'_, S>, SessionError> {
         self.ensure_idle()?;
         self.check_request_features(&spec)?;
+        self.check_request_limits(&spec)?;
 
         let request = Request {
             request_id: spec.request_id,
@@ -568,8 +576,61 @@ where
         Ok(())
     }
 
+    /// Enforces the negotiated request-size limits before anything is written.
+    ///
+    /// `HELLO_ACK.max_request_bytes` bounds the *plaintext* body and
+    /// `max_frame` bounds the encoded `REQUEST` frame. Both are checked here so
+    /// a request the server would reject is never half-written: the session
+    /// stays idle and the caller can re-plan as identity or a smaller body.
+    fn check_request_limits(&self, spec: &RequestSpec) -> Result<(), SessionError> {
+        let body_len = spec.body.len() as u64;
+        if body_len > self.negotiated.max_request_bytes {
+            return Err(SessionError::protocol(format!(
+                "request body of {body_len} bytes exceeds the negotiated max_request_bytes of {}",
+                self.negotiated.max_request_bytes
+            )));
+        }
+        // The encoded frame length is deterministic: the fixed fields, method,
+        // path, header block and a u64 body length prefix all add up exactly.
+        let header_block = spec.headers.encoded_len() as u64;
+        let frame_len = Frame::HEADER_LEN as u64
+            + 8
+            + 32
+            + 32
+            + 32
+            + 4
+            + 1
+            + 2
+            + spec.method.len() as u64
+            + 2
+            + spec.path.len() as u64
+            + 4
+            + header_block
+            + 8
+            + body_len;
+        if frame_len > u64::from(self.max_frame) {
+            return Err(SessionError::protocol(format!(
+                "encoded REQUEST of {frame_len} bytes exceeds the negotiated max_frame of {}",
+                self.max_frame
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn head_timeout(&self) -> Duration {
         self.head_timeout
+    }
+
+    /// Longest silence tolerated while a response streams.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Interval between heartbeat `PING`s during a quiet response.
+    #[must_use]
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
     }
 
     /// Records a request-level `ERROR` as recoverable (the connection returns
@@ -594,8 +655,36 @@ where
 
     /// Reads the next frame, answering `PING` and ignoring `PONG`.
     pub(crate) async fn read_frame_with_heartbeats(&mut self) -> Result<Frame, SessionError> {
+        // Silence since the last frame on this exchange. A dead peer is
+        // detected by `idle_timeout`; a live but quiet one is pinged every
+        // `heartbeat_interval` so the peer can prove it is alive.
+        let mut silent_since = Duration::ZERO;
+        let mut awaiting_pong = false;
         loop {
-            let frame = self.read_frame().await?;
+            if silent_since >= self.idle_timeout {
+                self.state = State::Unusable("idle timeout while waiting for a frame");
+                return Err(SessionError::Timeouts { phase: "idle" });
+            }
+            let wait = self
+                .heartbeat_interval
+                .min(self.idle_timeout - silent_since);
+            // The read future is only polled here; `read_frame` keeps every
+            // received byte in `read_buf`, so dropping it on a heartbeat tick
+            // cannot lose data.
+            let frame = match tokio::time::timeout(wait, self.read_frame()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    silent_since = silent_since.saturating_add(wait);
+                    // One heartbeat at a time: only ping again once the
+                    // previous PONG arrived (or the ping itself failed).
+                    if !awaiting_pong {
+                        self.send_heartbeat().await?;
+                        awaiting_pong = true;
+                    }
+                    continue;
+                }
+            };
+            silent_since = Duration::ZERO;
             match frame.frame_type {
                 FrameType::Ping => {
                     let ping = Ping::from_frame(&frame)?;
@@ -604,10 +693,31 @@ where
                         .map_err(SessionError::encode)?;
                     self.write_frame(&pong).await?;
                 }
-                FrameType::Pong => {}
+                FrameType::Pong => {
+                    awaiting_pong = false;
+                }
                 _ => return Ok(frame),
             }
         }
+    }
+
+    /// Sends one heartbeat `PING` without waiting for the `PONG`.
+    ///
+    /// The matching `PONG` is consumed by [`Self::read_frame_with_heartbeats`]
+    /// on a later read, so a quiet-but-alive peer only costs one extra frame
+    /// per interval.
+    async fn send_heartbeat(&mut self) -> Result<(), SessionError> {
+        let ping = Ping {
+            nonce: self.next_nonce(),
+        };
+        let frame = ping.to_frame().map_err(SessionError::encode)?;
+        self.write_frame(&frame).await
+    }
+
+    /// Monotonic nonce source for heartbeat pings.
+    fn next_nonce(&mut self) -> u64 {
+        self.nonce = self.nonce.wrapping_add(1);
+        self.nonce
     }
 
     /// Reads one frame from the buffered stream.

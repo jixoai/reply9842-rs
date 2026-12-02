@@ -18,6 +18,7 @@ fn cfg(features: Feature, token: Option<&[u8]>, max_frame: u32) -> SessionConfig
         max_frame,
         client_name: "test-client/0.0".to_owned(),
         head_timeout: Duration::from_secs(5),
+        ..SessionConfig::default()
     }
 }
 
