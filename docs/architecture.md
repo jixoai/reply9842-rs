@@ -23,7 +23,7 @@ with Go v1/v2 deployments.
 |---|---|---|
 | `r9842-wire` | frame/meta types, encode/decode, error codes, HELLO negotiation | tokio, I/O, zstd |
 | `r9842-codec` | zstd framing, dcz2, BLAKE3/SHA-256 identity helpers | sockets, frames |
-| `r9842-transport` | TCP+TLS, optional QUIC, ALPN, proxy CONNECT/SOCKS5, source binding | proxy/HTTP logic |
+| `r9842-transport` | TCP+TLS, optional QUIC, ALPN, proxy CONNECT/SOCKS5, source binding | downstream HTTP serving logic |
 | `r9842-client` | local HTTP/1.1 proxy, request pipeline, resume state machine, history, route scoring, events | GUI, settings files, update |
 | `r9842-server` | upstream forwarding, dictionary store, response spool, resume/replay | GUI, CLI defaults |
 | `r9842-conformance` | golden vectors, scripted client/server harness, fuzzing entry points | — |

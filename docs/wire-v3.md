@@ -10,6 +10,9 @@ invalid UTF-8 in string fields, and trailing bytes in fixed-layout frames.
 ## 1. Transport and framing
 
 - ALPN: `reply9842/3` (exactly one protocol name is offered).
+- If the peer does not select `reply9842/3`, the connection MUST be rejected.
+  For TCP this is a post-handshake check (TLS can complete without ALPN); for
+  QUIC the handshake fails when there is no common protocol.
 - Two transports:
   - **TCP + TLS** (required): one connection carries sessions serially.
   - **QUIC** (optional feature): one bidirectional stream per session; the QUIC
@@ -43,7 +46,15 @@ invalid UTF-8 in string fields, and trailing bytes in fixed-layout frames.
 `headers` rules:
 
 - One line per value; duplicate names are preserved and sent in order.
-- Names and values MUST NOT contain `\r`, `\n` or NUL. The sender rejects them.
+- `name` MUST be an RFC 9110 token: ASCII letters, digits and
+  `!#$%&'*+-.^_`|~`. Empty names and leading whitespace are invalid.
+- `value` MUST be UTF-8 and MUST NOT contain CR, LF, NUL, other C0 controls
+  (except HTAB) or DEL. A value MUST NOT begin with SP/HTAB (no obs-fold).
+- The canonical encoder form is `name: value\n` with exactly one SP after the
+  colon. Decoders accept zero or one SP and preserve any further bytes.
+- A header block MUST be at most 256 KiB and at most 1024 lines. Both sides
+  MUST enforce this **before allocating the parsed representation**; the limit
+  is fixed in v3 and is not negotiated.
 - Case is preserved on the wire. Consumers compare names case-insensitively.
 - Hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Content-Length`,
   `Host`, `Keep-Alive`, `Upgrade`, `Proxy-*`, `TE`, `Trailer`) are owned by the
@@ -63,7 +74,11 @@ Feature bits are negotiated once per connection (TCP) or per stream (QUIC):
 
 The server advertises its enabled set in `HELLO_ACK`; the effective set is the
 intersection. A client MUST NOT use a per-request flag whose feature was not
-negotiated.
+negotiated; the server rejects it with `1003 UNSUPPORTED_FEATURE`.
+
+Unknown feature bits are ignored in the intersection (forward compatibility).
+Unknown **request** flag bits are rejected with `1003`; unknown **response**
+flag bits are ignored. An unknown `auth_mode` is rejected.
 
 `DELTA`, `DOWNLINK_ZSTD` and `RESUME` are the **AI-SSE** optimization group. The
 Rust crates expose them as Cargo features and runtime switches (off / auto /
@@ -112,6 +127,12 @@ On bad version, bad token or policy refusal the server sends `ERROR` with
 | headers | headers |
 | body | body (encoded form; `body.len` is the encoded length) |
 
+`method` MUST be an RFC 9110 token (non-empty, no SP/CTL/CR/LF/NUL). `path` MUST
+be origin-form: it starts with `/` and contains no SP, HTAB, CR, LF, NUL, other
+C0 controls, DEL or `#`; absolute-form, authority-form and `*` are invalid. The
+server MUST reject violations with `1007 INVALID_REQUEST` before touching the
+upstream.
+
 Flags:
 
 | bit | name | meaning |
@@ -136,19 +157,17 @@ with `encoding=0` or `1` and a new `request_id` on the same connection.
 |---|---|
 | request_id | u64 |
 | status | u16 (100–599) |
-| flags | u32 |
+| flags | u32 (reserved; MUST be 0 in v3) |
 | encoding | u8 (0 identity, 1 zstd) |
 | body_len | i64 (plaintext length; −1 when unknown) |
 | headers | headers |
 
-Flags:
+`encoding` is the single authority for response compression; there is no
+duplicate flag. When `encoding=1`, the chunk payloads concatenate into one zstd
+stream. When `encoding=0`, chunks are plaintext. Any other value is invalid.
 
-| bit | name | meaning |
-|---|---|---|
-| 0x01 | `COMPRESSED` | the following chunk payloads concatenate into one zstd stream |
-
-When `COMPRESSED` is set, the zstd stream starts with the first chunk after the
-head and ends at `RESPONSE_END`. No dictionary is used; CRC is enabled.
+When `encoding=1`, the zstd stream starts with the first chunk after the head
+and ends at `RESPONSE_END`. No dictionary is used; CRC is enabled.
 
 ### 4.5 RESPONSE_CHUNK (type 5, server → client)
 
@@ -203,12 +222,14 @@ connection-level error closes the connection after the frame is written.
 After `RESUME_INFO`:
 
 - If `status != 0`, the client already has the response head; chunks follow.
-- If `status == 0`, a `RESPONSE_HEAD` frame follows when headers become
-  available, then chunks.
+- If `status == 0`, headers MUST be empty and `COMPLETE` MUST NOT be set; a
+  `RESPONSE_HEAD` frame with the **same `request_id`** follows when headers
+  become available, then chunks.
+- `COMPLETE` implies `status != 0`.
 - `from` is authoritative. Servers MAY use `event_id` to refine the offset when
   they maintain an index; if the event id is unknown, `from` wins.
-- If the entry is gone, expired, or not resumable, the server replies
-  `DELTA_MISS` instead.
+- If the entry is gone, expired, not resumable, or completed with a non-reusable
+  response, the server replies `DELTA_MISS` instead.
 
 ### 4.10 DELTA_MISS (type 10, server → client)
 
@@ -260,6 +281,30 @@ Client disconnect mid-response:
   the response for `resume_ttl_secs`; a later `RESUME` continues it.
 - Without it, the server sends `CANCEL(keep_upstream=0)` semantics internally
   and aborts.
+
+Not supported in v3 (implementations MUST NOT invent frames for them):
+
+- interim 1xx responses: the server collapses them and forwards only the final
+  response head;
+- HTTP trailers: they are dropped;
+- streaming request uploads: the request body is one complete frame (≤ 32 MiB);
+- response multiplexing: one request in flight per TCP connection / QUIC stream.
+
+### 5.1 Direction matrix
+
+| frame | client → server | server → client |
+|---|---|---|
+| HELLO | yes | — |
+| HELLO_ACK | — | yes |
+| REQUEST | yes | — |
+| RESPONSE_HEAD / CHUNK / END | — | yes |
+| ERROR | yes | yes |
+| RESUME | yes | — |
+| RESUME_INFO / DELTA_MISS | — | yes |
+| PING / PONG | yes | yes |
+| CANCEL | yes | — |
+
+Receiving a frame on the wrong side is a connection-level `1001 BAD_FRAME`.
 
 ## 6. Request identity and replay
 
@@ -327,6 +372,11 @@ the flag):
 | 4001 | DOWNSTREAM_GONE | no | local HTTP client disappeared |
 | 9001 | INTERNAL | yes | unexpected internal error |
 
+The `retryable` byte on the wire is authoritative. The table's retryable column
+is only the default used when constructing an `ERROR` frame; if they disagree,
+the receiver MUST follow the wire byte. Unknown codes are surfaced with their
+wire value and retryable flag.
+
 Upstream 4xx/5xx responses are **valid responses**, not `ERROR` frames. They
 are forwarded with their real status and are never reusable.
 
@@ -334,11 +384,12 @@ are forwarded with their real status and are never reusable.
 
 | item | default |
 |---|---|
-| TLS/QUIC handshake | 5 s |
-| HELLO/HELLO_ACK | 5 s |
+| DNS + TCP connect | 5 s |
+| TLS/QUIC handshake | 5 s (starts after the transport is connected) |
+| total dial budget | 10 s (connect + handshake) |
 | response head timeout | 120 s |
-| idle connection | 120 s |
-| heartbeat interval | 30 s (2 missed → close) |
+| idle connection | 120 s without any frame |
+| heartbeat interval | 30 s; 2 consecutive unanswered PINGs also close the connection (whichever comes first) |
 | downstream flush | 4 KiB or 200 ms |
 | max frame | 32 MiB |
 | max request body | 32 MiB |
@@ -346,6 +397,11 @@ are forwarded with their real status and are never reusable.
 | resume retention | 600 s |
 | max resume attempts (client) | 3, backoff 300 ms × attempt |
 | resume byte offset | plaintext bytes delivered downstream |
+
+Idle/heartbeat enforcement belongs to the session layer for TCP; QUIC also sets
+the transport-level `idle_timeout` to 120 s and a 30 s keepalive. DNS is the
+caller's responsibility when dialing by `SocketAddr`; `connect_host` puts DNS,
+connect and TLS under one budget.
 
 ## 10. Security notes
 
