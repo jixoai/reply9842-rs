@@ -1,7 +1,8 @@
 //! Transport error type.
 
+use std::error::Error;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 /// Errors produced while establishing or running a transport.
@@ -14,6 +15,40 @@ pub enum TransportError {
         /// Address that was dialed.
         addr: SocketAddr,
         /// Underlying socket error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The local socket could not be bound to the requested source address.
+    #[error("binding local socket {addr} failed: {source}")]
+    Bind {
+        /// Local address that was requested.
+        addr: SocketAddr,
+        /// Underlying socket error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The requested source address and the remote address use different
+    /// address families.
+    #[error(
+        "source address {local} and remote address {remote} belong to different address families"
+    )]
+    SourceFamilyMismatch {
+        /// Local address that was requested.
+        local: IpAddr,
+        /// Remote address that was requested.
+        remote: SocketAddr,
+    },
+
+    /// A host name could not be resolved.
+    #[error("DNS lookup for {host}:{port} failed: {source}")]
+    Dns {
+        /// Host name that was resolved.
+        host: String,
+        /// Port that was passed to the resolver.
+        port: u16,
+        /// Underlying resolver or socket error.
         #[source]
         source: io::Error,
     },
@@ -61,6 +96,9 @@ pub enum TransportError {
     Quic {
         /// Human-readable description.
         message: String,
+        /// Underlying quinn error, kept for typed inspection and error chains.
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
     },
 
     /// Proxy negotiation failed.
@@ -68,6 +106,9 @@ pub enum TransportError {
     Proxy {
         /// Human-readable description.
         message: String,
+        /// Underlying error, if the failure was caused by one.
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
     },
 
     /// A feature is compiled in but the requested capability is not implemented
@@ -83,6 +124,20 @@ impl TransportError {
     pub(crate) fn config(message: impl Into<String>) -> Self {
         Self::Config {
             message: message.into(),
+        }
+    }
+
+    pub(crate) fn proxy(message: impl Into<String>) -> Self {
+        Self::Proxy {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub(crate) fn quic_with_source(source: impl Error + Send + Sync + 'static) -> Self {
+        Self::Quic {
+            message: source.to_string(),
+            source: Some(Box::new(source)),
         }
     }
 }

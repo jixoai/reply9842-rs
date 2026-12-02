@@ -11,7 +11,9 @@
 //!   a newly accepted connection.
 //!
 //! Connection parameters follow wire v3 §9: a 5 s handshake deadline, a 120 s
-//! idle timeout and a 30 s keepalive interval.
+//! idle timeout and a 30 s keepalive interval. Opening or accepting a session
+//! stream is additionally bounded by [`DEFAULT_SESSION_TIMEOUT`] (5 s) so a
+//! peer cannot stall stream setup forever.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -36,6 +38,9 @@ pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// QUIC keepalive interval (wire v3 §9).
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default deadline for opening or accepting one session stream.
+pub const DEFAULT_SESSION_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
 
 fn transport_config() -> Result<Arc<TransportConfig>, TransportError> {
     let mut transport = TransportConfig::default();
@@ -79,10 +84,8 @@ fn server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<quinn::ServerConfig,
     Ok(config)
 }
 
-fn quic_error(err: impl std::fmt::Display) -> TransportError {
-    TransportError::Quic {
-        message: err.to_string(),
-    }
+fn quic_error(err: impl std::error::Error + Send + Sync + 'static) -> TransportError {
+    TransportError::quic_with_source(err)
 }
 
 fn negotiated_alpn(connection: &quinn::Connection) -> Option<Vec<u8>> {
@@ -138,8 +141,27 @@ impl QuicConnection {
     }
 
     /// Opens a new bidirectional stream for one session.
+    ///
+    /// Bounded by [`DEFAULT_SESSION_TIMEOUT`] (5 s) so a peer that exhausts its
+    /// stream limit cannot stall the caller forever. Use
+    /// [`Self::open_session_with_timeout`] for another deadline.
     pub async fn open_session(&self) -> Result<QuicStream, TransportError> {
-        let (send, recv) = self.inner.connection.open_bi().await.map_err(quic_error)?;
+        self.open_session_with_timeout(DEFAULT_SESSION_TIMEOUT)
+            .await
+    }
+
+    /// Opens a new bidirectional stream with an explicit deadline.
+    pub async fn open_session_with_timeout(
+        &self,
+        deadline: Duration,
+    ) -> Result<QuicStream, TransportError> {
+        let (send, recv) = tokio::time::timeout(deadline, self.inner.connection.open_bi())
+            .await
+            .map_err(|_| TransportError::Timeout {
+                phase: "QUIC stream open",
+                timeout: deadline,
+            })?
+            .map_err(quic_error)?;
         Ok(QuicStream {
             send,
             recv,
@@ -148,12 +170,25 @@ impl QuicConnection {
     }
 
     /// Accepts the next bidirectional stream opened by the peer.
+    ///
+    /// Bounded by [`DEFAULT_SESSION_TIMEOUT`] (5 s). Use
+    /// [`Self::accept_session_with_timeout`] for another deadline.
     pub async fn accept_session(&self) -> Result<QuicStream, TransportError> {
-        let (send, recv) = self
-            .inner
-            .connection
-            .accept_bi()
+        self.accept_session_with_timeout(DEFAULT_SESSION_TIMEOUT)
             .await
+    }
+
+    /// Accepts the next bidirectional stream with an explicit deadline.
+    pub async fn accept_session_with_timeout(
+        &self,
+        deadline: Duration,
+    ) -> Result<QuicStream, TransportError> {
+        let (send, recv) = tokio::time::timeout(deadline, self.inner.connection.accept_bi())
+            .await
+            .map_err(|_| TransportError::Timeout {
+                phase: "QUIC stream accept",
+                timeout: deadline,
+            })?
             .map_err(quic_error)?;
         Ok(QuicStream {
             send,
@@ -351,8 +386,24 @@ impl QuicListener {
     }
 
     /// Accepts the next connection and its first session stream.
+    ///
+    /// The handshake is bounded by the handshake deadline and the first stream
+    /// by [`DEFAULT_SESSION_TIMEOUT`], so this does not wait forever on a peer
+    /// that connects but never opens a stream.
     pub async fn accept(&self) -> Result<QuicStream, TransportError> {
-        self.accept_connection().await?.accept_session().await
+        self.accept_with_timeout(DEFAULT_SESSION_TIMEOUT).await
+    }
+
+    /// Accepts the next connection and its first session stream, using
+    /// `stream_timeout` for the stream-open wait.
+    pub async fn accept_with_timeout(
+        &self,
+        stream_timeout: Duration,
+    ) -> Result<QuicStream, TransportError> {
+        self.accept_connection()
+            .await?
+            .accept_session_with_timeout(stream_timeout)
+            .await
     }
 
     /// Closes the QUIC endpoint and all connections it owns.

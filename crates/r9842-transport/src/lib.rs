@@ -35,3 +35,10 @@ pub const ALPN_STR: &str = "reply9842/3";
 
 /// Default TLS and QUIC handshake timeout (wire v3 §9).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default TCP connect deadline for direct dials.
+///
+/// Kept separate from [`DEFAULT_HANDSHAKE_TIMEOUT`] so a server that accepts
+/// SYNs but never completes the TLS handshake still gets a bounded total dial
+/// time.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
