@@ -176,8 +176,8 @@ impl<'a> IntoIterator for &'a Headers {
 /// # Errors
 ///
 /// Rejects empty or non-token names, values containing C0 controls (except
-/// HTAB) or DEL, values beginning with SP/HTAB, and blocks larger than
-/// `u32::MAX` bytes.
+/// HTAB) or DEL, values beginning with SP/HTAB, blocks with more than 1024
+/// lines, blocks larger than 256 KiB and blocks larger than `u32::MAX` bytes.
 pub fn encode_headers(headers: &Headers) -> Result<Bytes, EncodeError> {
     let mut writer = Writer::new();
     writer.headers(headers)?;

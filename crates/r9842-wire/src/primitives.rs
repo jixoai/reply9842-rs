@@ -11,7 +11,7 @@ use bytes::Bytes;
 
 use crate::error::{DecodeError, EncodeError};
 use crate::headers::{self, BlockError, Headers};
-use crate::limits::DecodeLimits;
+use crate::limits::{DEFAULT_MAX_HEADER_BLOCK, DEFAULT_MAX_HEADER_COUNT, DecodeLimits};
 
 /// A cursor over a byte slice with bounds-checked primitive decoders.
 #[derive(Debug, Clone, Copy)]
@@ -366,17 +366,41 @@ impl Writer {
     /// NUL, other C0 controls (HTAB is allowed) or DEL, and must not begin
     /// with SP/HTAB.
     ///
+    /// The v3 header limits are enforced before anything is allocated: at most
+    /// [`DEFAULT_MAX_HEADER_COUNT`] lines and an encoded block of at most
+    /// [`DEFAULT_MAX_HEADER_BLOCK`] bytes. The specification makes both limits
+    /// fixed and requires every side to enforce them, so an encoder never
+    /// produces a frame that a conforming peer must reject.
+    ///
     /// # Errors
     ///
-    /// Returns [`EncodeError::Header`] for invalid names/values and
-    /// [`EncodeError::HeaderBlockTooLarge`] when the block exceeds `u32::MAX`.
-    /// This method does not enforce the 256 KiB/1024-line defaults; peers do
-    /// that during decoding.
+    /// Returns [`EncodeError::Header`] for invalid names/values,
+    /// [`EncodeError::TooManyHeaders`] above the line limit,
+    /// [`EncodeError::HeaderBlockExceedsLimit`] above the block limit and
+    /// [`EncodeError::HeaderBlockTooLarge`] if the block somehow exceeds
+    /// `u32::MAX`.
     pub fn headers(&mut self, headers: &Headers) -> Result<(), EncodeError> {
-        let mut block = Vec::new();
+        let count = headers.len();
+        if count > DEFAULT_MAX_HEADER_COUNT as usize {
+            return Err(EncodeError::TooManyHeaders {
+                count,
+                max: DEFAULT_MAX_HEADER_COUNT,
+            });
+        }
         for header in headers.iter() {
             headers::validate_name(&header.name)?;
             headers::validate_value(&header.value)?;
+        }
+        let block_len = headers.encoded_len();
+        if block_len > DEFAULT_MAX_HEADER_BLOCK as usize {
+            return Err(EncodeError::HeaderBlockExceedsLimit {
+                len: block_len,
+                max: DEFAULT_MAX_HEADER_BLOCK,
+            });
+        }
+
+        let mut block = Vec::with_capacity(block_len);
+        for header in headers.iter() {
             block.extend_from_slice(header.name.as_bytes());
             block.extend_from_slice(b": ");
             block.extend_from_slice(header.value.as_bytes());

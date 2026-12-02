@@ -28,7 +28,14 @@
 //! 100–599, `ERROR.retryable`, `CANCEL.keep_upstream` and
 //! `HELLO_ACK.auth_mode` must be 0 or 1, and a response `body_len` below −1 is
 //! rejected. Unknown feature and flag bits are preserved for forward
-//! compatibility.
+//! compatibility, with two v3 exceptions the specification states explicitly:
+//!
+//! - `RESPONSE_HEAD.flags` is reserved and MUST be 0 (§4.4), so any non-zero
+//!   value is a frame error. §4.4 is the field-level statement for this byte,
+//!   and this crate follows it; §3's "unknown response flag bits are ignored"
+//!   cannot be reconciled with a reserved field, so it does not apply here.
+//! - Unknown *request* flag bits are rejected by the server with `1003`; this
+//!   crate only preserves them so the policy can live in the session layer.
 //!
 //! # Default decode limits
 //!
@@ -38,6 +45,16 @@
 //! header block and 1024 header lines. Header limits are compared with the
 //! declared u32 length before any parsed representation is allocated. Use the
 //! `*_with_limits` entry points to tighten (or deliberately relax) the limits.
+//!
+//! # Encode-side header limits
+//!
+//! `docs/wire-v3.md` §2 fixes the header block at 256 KiB and 1024 lines and
+//! requires both sides to enforce it, so the encoders refuse to emit a block
+//! that a conforming peer must reject: [`Writer::headers`],
+//! [`encode_headers`] and every typed payload return
+//! [`EncodeError::HeaderBlockExceedsLimit`] or [`EncodeError::TooManyHeaders`]
+//! before allocating the block. Decoding applies [`DecodeLimits`], which
+//! defaults to exactly the same values.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -53,6 +70,7 @@ pub use bytes::Bytes;
 
 pub use error::{
     DecodeError, EncodeError, ErrorCode, HeaderError, HeaderPart, RequestStructureError,
+    ResumeStructureError,
 };
 pub use features::{
     AuthMode, Feature, RequestEncoding, RequestFlags, ResponseEncoding, ResponseFlags, ResumeFlags,

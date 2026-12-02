@@ -190,10 +190,17 @@ define_bits! {
 define_bits! {
     /// Per-response flags (`RESPONSE_HEAD.flags`).
     ///
-    /// Reserved in v3: every bit must be zero. Response compression is
-    /// described solely by [`ResponseEncoding`] in `RESPONSE_HEAD.encoding`.
-    /// The type preserves unknown bits for forward compatibility, but the
-    /// `RESPONSE_HEAD` codec rejects any non-zero value.
+    /// Reserved in v3: every bit must be zero (`docs/wire-v3.md` §4.4). This
+    /// type carries no defined bits and exists only to type the wire field.
+    /// Response compression is described solely by [`ResponseEncoding`] in
+    /// `RESPONSE_HEAD.encoding`.
+    ///
+    /// The `from_bits` constructor keeps raw bits for diagnostics, but the
+    /// `RESPONSE_HEAD` codec rejects any non-zero value on both sides:
+    /// [`crate::DecodeError::ReservedFlagsNonZero`] when decoding and
+    /// [`crate::EncodeError::InvalidValue`] when encoding. A v3 peer must
+    /// therefore treat a non-zero response flag as a frame error, not as a
+    /// forward-compatibility hint.
     pub struct ResponseFlags {}
 }
 

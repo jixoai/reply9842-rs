@@ -10,7 +10,8 @@ use r9842_wire::{
     ErrorFrame, Feature, Frame, FrameDirection, FrameType, Header, HeaderError, HeaderPart,
     Headers, Hello, HelloAck, PROTOCOL_VERSION, Ping, Pong, Request, RequestEncoding, RequestFlags,
     RequestStructureError, ResponseChunk, ResponseEncoding, ResponseEnd, ResponseFlags,
-    ResponseHead, Resume, ResumeFlags, ResumeInfo, ResumeInfoFlags, Writer, decode_headers,
+    ResponseHead, Resume, ResumeFlags, ResumeInfo, ResumeInfoFlags, ResumeStructureError, Writer,
+    decode_headers,
 };
 
 fn arr32(hex_string: &str) -> [u8; 32] {
@@ -278,6 +279,19 @@ fn assert_encodes_to<T: EncodePayload>(value: &T, bytes: &[u8]) {
     assert_eq!(&encoded[..], bytes);
 }
 
+/// Asserts that a deliberately field-swapped value does NOT encode to the
+/// golden bytes, which is what makes the distinct-value goldens a real
+/// regression guard against symmetric encode/decode layout errors.
+fn assert_encodes_differently<T: EncodePayload>(value: &T, bytes: &[u8]) {
+    let encoded = value.to_frame().unwrap().encode().unwrap();
+    assert_ne!(
+        &encoded[..],
+        bytes,
+        "a swapped field produced the golden bytes, so the golden cannot detect \
+         a symmetric layout error"
+    );
+}
+
 /// HELLO: version 3, client "r9842-rs/0.1.0", all four feature bits,
 /// max_frame 32 MiB, empty auth token.
 const HELLO_GOLDEN: &str = concat!(
@@ -435,6 +449,77 @@ const PONG_GOLDEN: &str = concat!("52463938030c00000008", "0000000000000000");
 
 /// CANCEL with the maximum request id and keep_upstream=1.
 const CANCEL_GOLDEN: &str = concat!("52463938030d00000009", "ffffffffffffffff", "01");
+
+/// HELLO_ACK whose four numeric fields are all different values, so swapping
+/// any two of them changes the bytes: features 0x00000007,
+/// max_frame 0x01000000, max_request_bytes 0x0000000011223344,
+/// resume_ttl_secs 0x00000bb8, anonymous auth and server "s".
+const HELLO_ACK_DISTINCT_GOLDEN: &str = concat!(
+    "5246393803020000001a",
+    "0003",
+    "00000007",
+    "01000000",
+    "0000000011223344",
+    "00000bb8",
+    "00",
+    "000173",
+);
+
+/// RESPONSE_END whose two u64 fields are distinct: request_id
+/// 0x0102030405060708 and body_written 0x1112131415161718.
+const RESPONSE_END_DISTINCT_GOLDEN: &str = concat!(
+    "52463938030600000010",
+    "0102030405060708",
+    "1112131415161718",
+);
+
+/// RESUME whose u64 fields are distinct and whose idem_key is a byte ramp:
+/// request_id 0x0102030405060708, idem_key 0xa0..=0xbf, from
+/// 0x1112131415161718, event_id "e42" and flags 0x80000001 (known bit 0x01
+/// plus an unknown high bit).
+const RESUME_DISTINCT_GOLDEN: &str = concat!(
+    "52463938030800000039",
+    "0102030405060708",
+    "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "1112131415161718",
+    "0003653432",
+    "80000001",
+);
+
+/// REQUEST carrying three headers including a duplicated name in mixed case:
+/// `x-dup: one`, `X-Dup: two`, `content-type: text/plain`. Order, case and
+/// duplicates must survive byte-exactly.
+const REQUEST_MULTI_HEADER_GOLDEN: &str = concat!(
+    "524639380303000000b1",
+    "0000000000000002",
+    "5555555555555555555555555555555555555555555555555555555555555555",
+    "6666666666666666666666666666666666666666666666666666666666666666",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "00000002",
+    "00",
+    "0004504f5354",
+    "00012f",
+    "0000002f",
+    "782d6475703a206f6e650a582d4475703a2074776f0a636f6e74656e742d747970653a20746578742f706c61696e0a",
+    "0000000000000000",
+);
+
+/// Frame header and fixed fields of a RESUME_INFO whose `upstream_error`
+/// `str16` is exactly the maximum 65535 bytes. The payload continues with
+/// 65535 `a` bytes; carrying them in the test as a repeated run keeps the
+/// hard-coded portion readable without weakening the byte-exact assertion.
+///
+/// id 13, status 200, COMPLETE, written 15, empty headers, str16 length
+/// 0xffff (payload 65563 = 0x1001b bytes).
+const RESUME_INFO_MAX_STR16_PREFIX: &str = concat!(
+    "5246393803090001001b",
+    "000000000000000d",
+    "00c8",
+    "00000002",
+    "000000000000000f",
+    "00000000",
+    "ffff",
+);
 
 #[test]
 fn golden_hello() {
@@ -792,6 +877,228 @@ fn golden_cancel() {
     assert_eq!(decoded.request_id, u64::MAX);
     assert!(decoded.keep_upstream);
     assert_encodes_to(&cancel, &bytes);
+}
+
+#[test]
+fn golden_hello_ack_distinct_fields() {
+    let ack = HelloAck {
+        protocol_version: PROTOCOL_VERSION,
+        features: Feature::from_bits(0x0000_0007),
+        max_frame: 0x0100_0000,
+        max_request_bytes: 0x0000_0000_1122_3344,
+        resume_ttl_secs: 0x0000_0bb8,
+        auth_mode: AuthMode::Anonymous,
+        server: "s".to_owned(),
+    };
+
+    let bytes = decode_hex(HELLO_ACK_DISTINCT_GOLDEN);
+    let frame = Frame::decode(&bytes).unwrap();
+    assert_eq!(frame.frame_type, FrameType::HelloAck);
+
+    let decoded = HelloAck::from_frame(&frame).unwrap();
+    assert_eq!(decoded, ack);
+    assert_eq!(decoded.features.bits(), 0x0000_0007);
+    assert_eq!(decoded.max_frame, 0x0100_0000);
+    assert_eq!(decoded.max_request_bytes, 0x0000_0000_1122_3344);
+    assert_eq!(decoded.resume_ttl_secs, 0x0000_0bb8);
+    assert_eq!(decoded.auth_mode, AuthMode::Anonymous);
+    assert_eq!(decoded.server, "s");
+    assert_encodes_to(&ack, &bytes);
+
+    // Swapping any two numeric fields must change the bytes. If encoder and
+    // decoder both wrote/read two fields in the wrong order, the swapped
+    // value would encode to the same golden bytes and this would fail.
+    let feature_bits = ack.features.bits();
+    let swaps = [
+        HelloAck {
+            features: Feature::from_bits(ack.max_frame),
+            max_frame: feature_bits,
+            ..ack.clone()
+        },
+        HelloAck {
+            features: Feature::from_bits(ack.resume_ttl_secs),
+            resume_ttl_secs: feature_bits,
+            ..ack.clone()
+        },
+        HelloAck {
+            max_frame: ack.resume_ttl_secs,
+            resume_ttl_secs: ack.max_frame,
+            ..ack.clone()
+        },
+        HelloAck {
+            max_frame: u32::try_from(ack.max_request_bytes).unwrap_or(u32::MAX),
+            max_request_bytes: u64::from(ack.max_frame),
+            ..ack.clone()
+        },
+        HelloAck {
+            resume_ttl_secs: u32::try_from(ack.max_request_bytes).unwrap_or(u32::MAX),
+            max_request_bytes: u64::from(ack.resume_ttl_secs),
+            ..ack.clone()
+        },
+    ];
+    for swapped in swaps {
+        assert_encodes_differently(&swapped, &bytes);
+    }
+}
+
+#[test]
+fn golden_response_end_distinct_fields() {
+    let end = ResponseEnd {
+        request_id: 0x0102_0304_0506_0708,
+        body_written: 0x1112_1314_1516_1718,
+    };
+
+    let bytes = decode_hex(RESPONSE_END_DISTINCT_GOLDEN);
+    let frame = Frame::decode(&bytes).unwrap();
+    assert_eq!(frame.frame_type, FrameType::ResponseEnd);
+
+    let decoded = ResponseEnd::from_frame(&frame).unwrap();
+    assert_eq!(decoded, end);
+    assert_eq!(decoded.request_id, 0x0102_0304_0506_0708);
+    assert_eq!(decoded.body_written, 0x1112_1314_1516_1718);
+    assert_encodes_to(&end, &bytes);
+
+    // The two u64 fields are different values, so a symmetric write/read swap
+    // of request_id and body_written changes the golden bytes.
+    assert_encodes_differently(
+        &ResponseEnd {
+            request_id: end.body_written,
+            body_written: end.request_id,
+        },
+        &bytes,
+    );
+}
+
+#[test]
+fn golden_resume_distinct_fields() {
+    let mut idem_key = [0u8; 32];
+    for (index, byte) in idem_key.iter_mut().enumerate() {
+        // 0xa0..=0xbf: every byte differs, so a field shift is detectable.
+        *byte = 0xa0 + u8::try_from(index).unwrap();
+    }
+    let resume = Resume {
+        request_id: 0x0102_0304_0506_0708,
+        idem_key,
+        from: 0x1112_1314_1516_1718,
+        event_id: "e42".to_owned(),
+        flags: ResumeFlags::from_bits(0x8000_0001),
+    };
+
+    let bytes = decode_hex(RESUME_DISTINCT_GOLDEN);
+    let frame = Frame::decode(&bytes).unwrap();
+    assert_eq!(frame.frame_type, FrameType::Resume);
+
+    let decoded = Resume::from_frame(&frame).unwrap();
+    assert_eq!(decoded, resume);
+    assert_eq!(decoded.request_id, 0x0102_0304_0506_0708);
+    assert_eq!(decoded.idem_key, idem_key);
+    assert_eq!(decoded.from, 0x1112_1314_1516_1718);
+    assert_eq!(decoded.event_id, "e42");
+    assert_eq!(decoded.flags.bits(), 0x8000_0001);
+    assert!(decoded.flags.contains(ResumeFlags::ACCEPT_DOWN_ZSTD));
+    assert_encodes_to(&resume, &bytes);
+
+    // request_id and from are distinct, so swapping them changes the bytes
+    // even though the 32-byte idem_key sits between them.
+    assert_encodes_differently(
+        &Resume {
+            request_id: resume.from,
+            from: resume.request_id,
+            ..resume.clone()
+        },
+        &bytes,
+    );
+
+    // The idem_key is a byte ramp, so any shift of that field is visible.
+    assert_encodes_differently(
+        &Resume {
+            idem_key: [0xa1; 32],
+            ..resume.clone()
+        },
+        &bytes,
+    );
+}
+
+#[test]
+fn golden_request_with_repeated_headers() {
+    let request = Request {
+        request_id: 2,
+        idem_key: [0x55; 32],
+        result_id: [0x66; 32],
+        base_id: [0; 32],
+        flags: RequestFlags::RESUME_ENABLED,
+        encoding: RequestEncoding::Identity,
+        method: "POST".to_owned(),
+        path: "/".to_owned(),
+        headers: Headers::from(vec![
+            Header::new("x-dup", "one"),
+            Header::new("X-Dup", "two"),
+            Header::new("content-type", "text/plain"),
+        ]),
+        body: Bytes::new(),
+    };
+
+    let bytes = decode_hex(REQUEST_MULTI_HEADER_GOLDEN);
+    let frame = Frame::decode(&bytes).unwrap();
+    assert_eq!(frame.frame_type, FrameType::Request);
+
+    let decoded = Request::from_frame(&frame).unwrap();
+    assert_eq!(decoded, request);
+    assert_eq!(decoded.headers.len(), 3);
+    assert_eq!(decoded.headers[0], Header::new("x-dup", "one"));
+    assert_eq!(decoded.headers[1], Header::new("X-Dup", "two"));
+    assert_eq!(
+        decoded.headers[2],
+        Header::new("content-type", "text/plain")
+    );
+    assert_eq!(
+        decoded.headers.get_all("x-DUP").collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert_encodes_to(&request, &bytes);
+}
+
+#[test]
+fn golden_resume_info_with_max_str16() {
+    let upstream_error = "a".repeat(usize::from(u16::MAX));
+    let info = ResumeInfo {
+        request_id: 13,
+        status: 200,
+        flags: ResumeInfoFlags::COMPLETE,
+        written: 15,
+        headers: Headers::new(),
+        upstream_error: upstream_error.clone(),
+    };
+
+    let mut bytes = decode_hex(RESUME_INFO_MAX_STR16_PREFIX);
+    bytes.extend_from_slice(upstream_error.as_bytes());
+    assert_eq!(bytes.len(), 10 + 65563);
+
+    let frame = Frame::decode(&bytes).unwrap();
+    assert_eq!(frame.frame_type, FrameType::ResumeInfo);
+    assert_eq!(frame.payload_len(), 65563);
+
+    let decoded = ResumeInfo::from_frame(&frame).unwrap();
+    assert_eq!(decoded, info);
+    assert_eq!(decoded.upstream_error.len(), 65535);
+    assert_eq!(decoded.upstream_error, upstream_error);
+    assert!(decoded.headers.is_empty());
+    assert_encodes_to(&info, &bytes);
+
+    // One byte more than the u16 length can express is a local encode error.
+    let too_long = "a".repeat(usize::from(u16::MAX) + 1);
+    assert_eq!(
+        ResumeInfo {
+            upstream_error: too_long,
+            ..info
+        }
+        .encode_payload()
+        .unwrap_err(),
+        EncodeError::FieldTooLong {
+            field: "resume_info.upstream_error",
+            len: 65_536,
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,13 +1700,27 @@ fn path_must_be_origin_form() {
             "path {path:?}"
         );
     }
+}
 
-    for path in ["/", "/v1/messages?beta=1", "/a%20b"] {
+#[test]
+fn utf8_and_percent_encoded_paths_round_trip_byte_exactly() {
+    // The v3 rule is origin-form only: printable ASCII other than '#' and
+    // non-ASCII UTF-8 are passed through untouched, and percent-encoding is
+    // never re-encoded or normalised.
+    for path in [
+        "/héllo/世界?q=✓&x=%E4%B8%96",
+        "/%2F%2E%2E/encoded%23hash",
+        "/a?x=%23not-a-fragment",
+        "/caf%C3%A9/☃",
+        "/100%25-done",
+    ] {
         let request = Request {
             path: path.to_owned(),
             ..valid_identity_request()
         };
-        assert_eq!(request.validate_http_syntax(), Ok(()), "path {path:?}");
+        let decoded = round_trip(&request);
+        assert_eq!(decoded.path, path, "path {path:?}");
+        assert_eq!(decoded.validate_http_syntax(), Ok(()));
     }
 }
 
@@ -1600,6 +1921,275 @@ fn header_block_exact_limit_boundary() {
         decode_headers(&headers_primitive(&block)).unwrap_err(),
         DecodeError::HeaderBlockTooLarge {
             len: 256 * 1024 + 256,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+}
+
+/// Builds `count` headers of `value_len` bytes each, for the encode-side
+/// limit tests. Names are single tokens; values are pure ASCII so the encoded
+/// block length is exactly `count * (1 + 2 + value_len + 1)`.
+fn headers_with(count: usize, value_len: usize) -> Headers {
+    let value = "x".repeat(value_len);
+    Headers::from(std::iter::repeat_n(Header::new("a", value.clone()), count).collect::<Vec<_>>())
+}
+
+/// Builds exactly 1024 headers whose encoded block is `262_144 + extra`
+/// bytes: 1023 lines of 256 bytes and a final line of `256 + extra` bytes.
+fn headers_of_block_len(extra: usize) -> Headers {
+    let mut headers: Vec<Header> =
+        std::iter::repeat_n(Header::new("a", "x".repeat(252)), 1023).collect();
+    headers.push(Header::new("a", "x".repeat(252 + extra)));
+    Headers::from(headers)
+}
+
+#[test]
+fn header_encode_limits_match_the_decode_limits_exactly() {
+    // Encoded block is 262,144 = 256 KiB exactly: both limits pass.
+    let headers = headers_of_block_len(0);
+    assert_eq!(headers.len(), 1024);
+    assert_eq!(headers.encoded_len(), 262_144);
+    let encoded = r9842_wire::encode_headers(&headers).unwrap();
+    let decoded = decode_headers(&encoded).unwrap();
+    assert_eq!(decoded.len(), 1024);
+
+    // Same line count, one byte more: 262,145 > 256 KiB is an encode error,
+    // so the block can never be put on the wire.
+    let headers = headers_of_block_len(1);
+    assert_eq!(headers.encoded_len(), 262_145);
+    assert_eq!(
+        r9842_wire::encode_headers(&headers).unwrap_err(),
+        EncodeError::HeaderBlockExceedsLimit {
+            len: 262_145,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+
+    // 1025 short lines are within the block budget but exceed the line limit.
+    let headers = headers_with(1025, 0);
+    assert_eq!(headers.encoded_len(), 1025 * 4);
+    assert_eq!(
+        r9842_wire::encode_headers(&headers).unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // The line limit is checked before the block limit, so 1025 long lines
+    // report the line count rather than the byte count.
+    let headers = headers_with(1025, 1024);
+    assert_eq!(
+        r9842_wire::encode_headers(&headers).unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // Zero headers is valid.
+    let headers = Headers::new();
+    assert_eq!(
+        &r9842_wire::encode_headers(&headers).unwrap()[..],
+        b"\0\0\0\0"
+    );
+}
+
+#[test]
+fn typed_encoders_apply_the_header_limits() {
+    // REQUEST: 1025 headers are refused locally, so the encoder can never
+    // produce a frame that `Request::decode_payload` must reject.
+    let request = Request {
+        headers: headers_with(1025, 0),
+        ..valid_identity_request()
+    };
+    assert_eq!(
+        request.encode_payload().unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+    assert_eq!(
+        request.to_frame().unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // REQUEST: a 256 KiB + 1 byte block is refused locally too.
+    let request = Request {
+        headers: headers_of_block_len(1),
+        ..valid_identity_request()
+    };
+    assert_eq!(
+        request.encode_payload().unwrap_err(),
+        EncodeError::HeaderBlockExceedsLimit {
+            len: 262_145,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+
+    // RESPONSE_HEAD and RESUME_INFO share `Writer::headers`, so the same
+    // limits apply to server-built frames.
+    let head = ResponseHead {
+        headers: headers_with(1025, 0),
+        ..sample_response_head()
+    };
+    assert_eq!(
+        head.encode_payload().unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    let info = ResumeInfo {
+        status: 200,
+        flags: ResumeInfoFlags::COMPLETE,
+        headers: headers_with(1025, 0),
+        ..sample_resume_info(200)
+    };
+    assert_eq!(
+        info.encode_payload().unwrap_err(),
+        EncodeError::TooManyHeaders {
+            count: 1025,
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // The exact limits still encode and decode through the typed path.
+    let request = Request {
+        headers: headers_of_block_len(0),
+        ..valid_identity_request()
+    };
+    let frame = request.to_frame().unwrap();
+    assert_eq!(Request::from_frame(&frame).unwrap(), request);
+}
+
+#[test]
+fn typed_decoders_enforce_the_same_header_limits() {
+    // RESPONSE_HEAD: a declared block over 256 KiB is refused before slicing.
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.u16(200);
+    writer.u32(0);
+    writer.u8(0);
+    writer.i64(-1);
+    writer.u32(DEFAULT_MAX_HEADER_BLOCK + 1);
+    let payload = writer.into_bytes();
+    assert_eq!(
+        ResponseHead::decode_payload(&payload).unwrap_err(),
+        DecodeError::HeaderBlockTooLarge {
+            len: DEFAULT_MAX_HEADER_BLOCK + 1,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+
+    // RESPONSE_HEAD: 1025 lines inside a legal block.
+    let block = encoded_block(usize::try_from(DEFAULT_MAX_HEADER_COUNT).unwrap() + 1);
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.u16(200);
+    writer.u32(0);
+    writer.u8(0);
+    writer.i64(-1);
+    writer.u32(u32::try_from(block.len()).unwrap());
+    writer.raw(&block);
+    let payload = writer.into_bytes();
+    assert_eq!(
+        ResponseHead::decode_payload(&payload).unwrap_err(),
+        DecodeError::TooManyHeaders {
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // RESUME_INFO: the same two checks on the resume-info header field.
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.u16(200);
+    writer.u32(0);
+    writer.u64(0);
+    writer.u32(DEFAULT_MAX_HEADER_BLOCK + 1);
+    let payload = writer.into_bytes();
+    assert_eq!(
+        ResumeInfo::decode_payload(&payload).unwrap_err(),
+        DecodeError::HeaderBlockTooLarge {
+            len: DEFAULT_MAX_HEADER_BLOCK + 1,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+
+    let block = encoded_block(usize::try_from(DEFAULT_MAX_HEADER_COUNT).unwrap() + 1);
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.u16(200);
+    writer.u32(0);
+    writer.u64(0);
+    writer.u32(u32::try_from(block.len()).unwrap());
+    writer.raw(&block);
+    writer.str16("resume_info.upstream_error", "").unwrap();
+    let payload = writer.into_bytes();
+    assert_eq!(
+        ResumeInfo::decode_payload(&payload).unwrap_err(),
+        DecodeError::TooManyHeaders {
+            max: DEFAULT_MAX_HEADER_COUNT,
+        }
+    );
+
+    // REQUEST: 256 KiB exactly is accepted, so the boundary is not off by one.
+    let block = encoded_block(usize::try_from(DEFAULT_MAX_HEADER_COUNT).unwrap());
+    let payload =
+        request_payload_with_declared_headers(u32::try_from(block.len()).unwrap(), &block);
+    let decoded = Request::decode_payload(&payload).unwrap();
+    assert_eq!(decoded.headers.len(), 1024);
+
+    // REQUEST: one byte over 256 KiB is rejected even though the encoded
+    // block's line count is still 1024. Encoding refuses locally, so the
+    // over-limit bytes are built by hand: 1023 lines of 256 bytes plus one of
+    // 257 bytes is 262,145 > 262,144.
+    let over = headers_of_block_len(1);
+    assert_eq!(over.encoded_len(), 262_145);
+    let request = Request {
+        headers: over,
+        ..valid_identity_request()
+    };
+    assert_eq!(
+        request.encode_payload().unwrap_err(),
+        EncodeError::HeaderBlockExceedsLimit {
+            len: 262_145,
+            max: DEFAULT_MAX_HEADER_BLOCK,
+        }
+    );
+
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.bytes32(&[1; 32]);
+    writer.bytes32(&[0; 32]);
+    writer.bytes32(&[0; 32]);
+    writer.u32(0);
+    writer.u8(0);
+    writer.str16("request.method", "GET").unwrap();
+    writer.str16("request.path", "/").unwrap();
+    writer.u32(262_145);
+    let mut block = Vec::with_capacity(262_145);
+    for _ in 0..1023 {
+        block.extend_from_slice(b"a: ");
+        block.extend(std::iter::repeat_n(b'x', 252));
+        block.push(b'\n');
+    }
+    block.extend_from_slice(b"a: ");
+    block.extend(std::iter::repeat_n(b'x', 253));
+    block.push(b'\n');
+    assert_eq!(block.len(), 262_145);
+    writer.raw(&block);
+    writer.body(b"").unwrap();
+    let payload = writer.into_bytes();
+    assert_eq!(
+        Request::decode_payload(&payload).unwrap_err(),
+        DecodeError::HeaderBlockTooLarge {
+            len: 262_145,
             max: DEFAULT_MAX_HEADER_BLOCK,
         }
     );
@@ -1879,6 +2469,124 @@ fn encode_rejects_values_that_decode_rejects() {
         .unwrap_err(),
         EncodeError::InvalidRequest(RequestStructureError::ZeroRequestId)
     );
+}
+
+#[test]
+fn response_head_flags_are_reserved_but_resume_info_flags_are_extensible() {
+    // docs §4.4: RESPONSE_HEAD.flags is reserved and MUST be 0 in v3. This is
+    // the single authority; §3's "unknown response flag bits are ignored"
+    // therefore cannot apply to RESPONSE_HEAD.
+    for bits in [0x0000_0001u32, 0x0000_0002, 0x8000_0000, u32::MAX] {
+        let head = ResponseHead {
+            flags: ResponseFlags::from_bits(bits),
+            ..sample_response_head()
+        };
+        assert_eq!(
+            head.encode_payload().unwrap_err(),
+            EncodeError::InvalidValue {
+                field: "response_head.flags",
+                value: i64::from(bits),
+            },
+            "bits {bits:#010x}"
+        );
+
+        let mut payload = sample_response_head().encode_payload().unwrap().to_vec();
+        payload[10..14].copy_from_slice(&bits.to_be_bytes());
+        assert_eq!(
+            ResponseHead::decode_payload(&payload).unwrap_err(),
+            DecodeError::ReservedFlagsNonZero { bits },
+            "bits {bits:#010x}"
+        );
+    }
+
+    // RESUME_INFO.flags is where "unknown bits are ignored" does apply: the
+    // known COMPRESSED/COMPLETE bits are interpreted, unknown bits are
+    // preserved untouched and re-emitted byte-exactly.
+    let mut writer = Writer::new();
+    writer.u64(1);
+    writer.u16(200);
+    writer.u32(0x8000_0003);
+    writer.u64(7);
+    writer.u32(0);
+    writer.str16("resume_info.upstream_error", "").unwrap();
+    let payload = writer.into_bytes();
+    let decoded = ResumeInfo::decode_payload(&payload).unwrap();
+    assert_eq!(decoded.flags.bits(), 0x8000_0003);
+    assert!(decoded.flags.contains(ResumeInfoFlags::COMPRESSED));
+    assert!(decoded.flags.contains(ResumeInfoFlags::COMPLETE));
+    assert_eq!(&decoded.encode_payload().unwrap()[..], &payload[..]);
+}
+
+#[test]
+fn resume_structural_checks_cover_ids_and_idem_key() {
+    assert_eq!(sample_resume().validate_structure(), Ok(()));
+
+    let zero_request_id = Resume {
+        request_id: 0,
+        ..sample_resume()
+    };
+    assert_eq!(
+        zero_request_id.validate_structure(),
+        Err(ResumeStructureError::ZeroRequestId)
+    );
+    assert_eq!(
+        zero_request_id.encode_payload().unwrap_err(),
+        EncodeError::InvalidResume(ResumeStructureError::ZeroRequestId)
+    );
+
+    let zero_idem_key = Resume {
+        idem_key: [0; 32],
+        ..sample_resume()
+    };
+    assert_eq!(
+        zero_idem_key.validate_structure(),
+        Err(ResumeStructureError::ZeroIdemKey)
+    );
+    assert_eq!(
+        zero_idem_key.encode_payload().unwrap_err(),
+        EncodeError::InvalidResume(ResumeStructureError::ZeroIdemKey)
+    );
+
+    // The checks run on the decode path too: a peer cannot inject either.
+    let zero_id = request_payload_with_zero_resume_id();
+    assert_eq!(
+        Resume::decode_payload(&zero_id).unwrap_err(),
+        DecodeError::InvalidResume(ResumeStructureError::ZeroRequestId)
+    );
+
+    let zero_key = request_payload_with_zero_resume_key();
+    assert_eq!(
+        Resume::decode_payload(&zero_key).unwrap_err(),
+        DecodeError::InvalidResume(ResumeStructureError::ZeroIdemKey)
+    );
+
+    // A valid RESUME with a zero `from` and empty event id is still legal:
+    // resuming from offset 0 is meaningful.
+    let from_zero = Resume {
+        from: 0,
+        event_id: String::new(),
+        ..sample_resume()
+    };
+    assert_eq!(from_zero.validate_structure(), Ok(()));
+    round_trip(&from_zero);
+}
+
+fn resume_payload_parts(request_id: u64, idem_key: &[u8; 32]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.u64(request_id);
+    writer.bytes32(idem_key);
+    writer.u64(0);
+    writer.str16("resume.event_id", "").unwrap();
+    writer.u32(0);
+    writer.into_bytes().to_vec()
+}
+
+fn request_payload_with_zero_resume_id() -> Vec<u8> {
+    resume_payload_parts(0, &[0x44; 32])
+}
+
+fn request_payload_with_zero_resume_key() -> Vec<u8> {
+    resume_payload_parts(8, &[0u8; 32])
 }
 
 #[test]

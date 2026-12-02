@@ -30,16 +30,24 @@ pub trait EncodePayload {
 
     /// Encodes only the payload bytes (without the 10-byte frame header).
     ///
-    /// Implementations perform the same value-domain checks as decoding, so a
-    /// successfully encoded payload can always be decoded again by a peer with
-    /// the same limits.
+    /// Implementations perform the same value-domain checks as decoding and
+    /// enforce the fixed v3 header limits (256 KiB and 1024 lines), so a
+    /// payload that encodes successfully passes every check the decoder
+    /// applies to the payload bytes themselves. Limits that depend on the
+    /// deployment stay the caller's responsibility: the negotiated `max_frame`
+    /// bounds the whole frame, and a peer may tighten the header limits with
+    /// [`DecodePayload::decode_payload_with_limits`].
+    ///
+    /// The encoder does not enforce the negotiated `max_frame`: payloads are
+    /// limited only by the u32 frame length field, and [`Self::to_frame`]
+    /// reports [`EncodeError::PayloadTooLarge`] when that field overflows.
     ///
     /// # Errors
     ///
     /// Returns an error for values that cannot be represented on the wire or
     /// violate a v3 value range (oversized fields, invalid status/version,
-    /// invalid HTTP method/path, forbidden header bytes, broken resume
-    /// invariants).
+    /// invalid HTTP method/path, forbidden header bytes, header blocks over
+    /// the fixed limits, broken resume invariants).
     fn encode_payload(&self) -> Result<Bytes, EncodeError>;
 
     /// Encodes the payload and wraps it in a [`Frame`] of the correct type.

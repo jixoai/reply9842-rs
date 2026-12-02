@@ -80,9 +80,11 @@ impl Request {
     /// Validates the HTTP method and origin-form path.
     ///
     /// `method` must be a non-empty RFC 9110 token. `path` must be
-    /// origin-form: it starts with `/` and contains no SP, HTAB, CR, LF, other
-    /// C0 control, DEL or `#`. Absolute-form, authority-form and `*` are
-    /// rejected.
+    /// origin-form per `docs/wire-v3.md` §4.3: it starts with `/` and contains
+    /// no SP, HTAB, CR, LF, other C0 control, DEL or `#`. Absolute-form,
+    /// authority-form and `*` are rejected. This is deliberately narrower than
+    /// full RFC 3986: percent-encoded and non-ASCII UTF-8 paths are accepted
+    /// unchanged, and the server owns any further forwarding restrictions.
     ///
     /// # Errors
     ///
@@ -100,6 +102,14 @@ impl Request {
 }
 
 /// Whether `path` is a valid origin-form request target.
+///
+/// This is the narrow v3 rule from `docs/wire-v3.md` §4.3, not the full RFC
+/// 3986 `absolute-path` grammar: the path must start with `/` and contain no
+/// SP, HTAB, CR, LF, other C0 control, DEL or `#`. Printable ASCII such as
+/// `\`, `"`, `<`, `>`, `{`, `|` or `}` and non-ASCII UTF-8 are therefore
+/// accepted, and percent-encoding is passed through untouched. Rejecting the
+/// control characters is what prevents request-line injection; the remaining
+/// character set is a forwarding decision for the server.
 fn is_origin_form(path: &str) -> bool {
     path.starts_with('/')
         && path
