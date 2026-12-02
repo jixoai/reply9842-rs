@@ -7,9 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["zstd", "dcz2"]
+default = ["identity", "zstd", "dcz2"]
 zstd = ["dep:zstd"]
-dcz2 = ["zstd", "dep:blake3", "dep:sha2"]
+identity = ["dep:blake3"]
+dcz2 = ["zstd", "identity", "dep:sha2"]
 
 [dependencies]
 blake3 = { workspace = true, optional = true }

@@ -1,4 +1,19 @@
 //! Error types.
+//!
+//! # Protocol mapping
+//!
+//! `docs/wire-v3.md` §7/§8 maps these errors onto wire `ERROR` codes. The
+//! session layer owns the actual mapping; the table below is the intended one:
+//!
+//! | error | wire code |
+//! |---|---|
+//! | [`Error::OutputTooLarge`], [`Error::WindowTooLarge`] | `1006 FRAME_TOO_LARGE` |
+//! | [`Error::BadZstdFrame`], [`Error::TrailingData`] | `1011 INTEGRITY_MISMATCH` |
+//! | [`Error::DictionaryMismatch`] | `1011 INTEGRITY_MISMATCH` |
+//! | [`Error::Io`] from a decoder (truncated frame, corrupt block, CRC failure) | `1011 INTEGRITY_MISMATCH` |
+//!
+//! Frame-level problems are deliberately *not* folded into [`Error::Io`], so
+//! conformance tests and metrics can distinguish them.
 
 use thiserror::Error;
 
@@ -12,8 +27,59 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Error)]
 pub enum Error {
     /// An underlying I/O or zstd operation failed.
+    ///
+    /// Decoder errors such as `incomplete frame`, corrupt blocks and checksum
+    /// mismatches surface here; the protocol layer maps them to
+    /// `1011 INTEGRITY_MISMATCH`.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// The zstd framing is invalid or violates the dcz2 invariants.
+    ///
+    /// This covers a missing/short frame, bad frame magic, set reserved bits,
+    /// a declared dictionary ID, a missing content checksum, and a truncated
+    /// frame header. The protocol layer maps it to
+    /// `1011 INTEGRITY_MISMATCH`.
+    #[cfg(feature = "zstd")]
+    #[error("invalid zstd frame: {reason}")]
+    BadZstdFrame {
+        /// Short static description of the violated invariant.
+        reason: &'static str,
+    },
+
+    /// Bytes remain after the single zstd frame that the payload must contain.
+    ///
+    /// This includes a second frame, zero padding and any other trailing
+    /// bytes. The protocol layer maps it to `1011 INTEGRITY_MISMATCH`.
+    #[cfg(feature = "zstd")]
+    #[error("{trailing} trailing bytes after the zstd frame")]
+    TrailingData {
+        /// Number of bytes left after the frame ended.
+        trailing: usize,
+    },
+
+    /// Decoding would produce more plaintext than the configured limit.
+    ///
+    /// The decoded output is discarded; no partial plaintext is returned. The
+    /// protocol layer maps it to `1006 FRAME_TOO_LARGE`.
+    #[cfg(feature = "zstd")]
+    #[error("decoded output exceeds the configured limit of {limit} bytes")]
+    OutputTooLarge {
+        /// Maximum decoded bytes the call was allowed to produce.
+        limit: usize,
+    },
+
+    /// The zstd frame declares a window larger than the configured limit.
+    ///
+    /// The protocol layer maps it to `1006 FRAME_TOO_LARGE`.
+    #[cfg(feature = "zstd")]
+    #[error("zstd frame window of {window_size} bytes exceeds 2^{max_window_log}")]
+    WindowTooLarge {
+        /// Window size declared by the frame, in bytes.
+        window_size: u64,
+        /// Maximum accepted window log.
+        max_window_log: u32,
+    },
 
     /// The payload is shorter than the 40-byte dcz2 header.
     #[cfg(feature = "dcz2")]
@@ -39,6 +105,8 @@ pub enum Error {
     EmptyDictionary,
 
     /// The SHA-256 declared in the dcz2 header does not match the dictionary.
+    ///
+    /// The protocol layer maps it to `1011 INTEGRITY_MISMATCH`.
     #[cfg(feature = "dcz2")]
     #[error("dcz2 dictionary mismatch: declared {declared}, computed {computed}")]
     DictionaryMismatch {
