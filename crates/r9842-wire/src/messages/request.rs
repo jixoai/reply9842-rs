@@ -5,7 +5,8 @@ use bytes::Bytes;
 use crate::error::{DecodeError, EncodeError, RequestStructureError};
 use crate::features::{RequestEncoding, RequestFlags};
 use crate::frame::FrameType;
-use crate::headers::Headers;
+use crate::headers::{self, Headers};
+use crate::limits::DecodeLimits;
 use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
@@ -15,10 +16,9 @@ use crate::primitives::{Reader, Writer};
 /// `request_id`, `idem_key`, `result_id`, `base_id`, `flags`, `encoding`,
 /// `method`, `path`, `headers`, `body`.
 ///
-/// Decoding checks bytes and fixed widths only. Call
-/// [`Request::validate_structure`] to enforce the v3 request invariants before
-/// using the request; feature negotiation, method/path syntax and digest
-/// verification belong to upper layers.
+/// Decoding rejects structural violations (`request_id`/`idem_key` zero,
+/// broken dcz2 base rules) and malformed HTTP method/path syntax. Digest
+/// verification and feature negotiation remain upper-layer checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// Non-zero request identifier, unique among in-flight requests.
@@ -33,7 +33,7 @@ pub struct Request {
     pub flags: RequestFlags,
     /// Body encoding.
     pub encoding: RequestEncoding,
-    /// HTTP method.
+    /// HTTP method, an RFC 9110 token.
     pub method: String,
     /// Origin-form path, including the query string.
     pub path: String,
@@ -46,15 +46,13 @@ pub struct Request {
 impl Request {
     /// Checks the structural invariants of a v3 request.
     ///
-    /// This is intentionally shallow:
     /// - `request_id` and `idem_key` must be non-zero;
     /// - `encoding=dcz2` requires a non-zero `base_id`;
-    /// - any other encoding requires an all-zero `base_id`.
+    /// - any other encoding requires an all-zero `base_id`;
+    /// - `method` and `path` must satisfy [`Self::validate_http_syntax`].
     ///
     /// It does **not** verify `result_id`/`base_id` digests (that needs
-    /// `r9842-codec`), does not check that a flag's feature was negotiated and
-    /// does not validate HTTP syntax. Those are semantic checks for the client
-    /// or server state machine.
+    /// `r9842-codec`) or that a flag's feature was negotiated.
     ///
     /// # Errors
     ///
@@ -68,19 +66,52 @@ impl Request {
         }
         let has_base = self.base_id != [0u8; 32];
         match self.encoding {
-            RequestEncoding::Dcz2 if !has_base => Err(RequestStructureError::MissingDeltaBase),
-            RequestEncoding::Identity | RequestEncoding::Zstd if has_base => {
-                Err(RequestStructureError::UnexpectedDeltaBase)
+            RequestEncoding::Dcz2 if !has_base => {
+                return Err(RequestStructureError::MissingDeltaBase);
             }
-            _ => Ok(()),
+            RequestEncoding::Identity | RequestEncoding::Zstd if has_base => {
+                return Err(RequestStructureError::UnexpectedDeltaBase);
+            }
+            _ => {}
         }
+        self.validate_http_syntax()
     }
+
+    /// Validates the HTTP method and origin-form path.
+    ///
+    /// `method` must be a non-empty RFC 9110 token. `path` must be
+    /// origin-form: it starts with `/` and contains no SP, HTAB, CR, LF, other
+    /// C0 control, DEL or `#`. Absolute-form, authority-form and `*` are
+    /// rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestStructureError::InvalidMethod`] or
+    /// [`RequestStructureError::InvalidPath`].
+    pub fn validate_http_syntax(&self) -> Result<(), RequestStructureError> {
+        if self.method.is_empty() || !self.method.bytes().all(headers::is_token_byte) {
+            return Err(RequestStructureError::InvalidMethod);
+        }
+        if !is_origin_form(&self.path) {
+            return Err(RequestStructureError::InvalidPath);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `path` is a valid origin-form request target.
+fn is_origin_form(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|byte| byte > 0x20 && byte != 0x7f && byte != b'#')
 }
 
 impl EncodePayload for Request {
     const FRAME_TYPE: FrameType = FrameType::Request;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        self.validate_structure()?;
         let mut writer = Writer::new();
         writer.u64(self.request_id);
         writer.bytes32(&self.idem_key);
@@ -99,7 +130,32 @@ impl EncodePayload for Request {
 impl DecodePayload for Request {
     const FRAME_TYPE: FrameType = FrameType::Request;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
+        let (mut request, body_start, body_len) = Self::decode_fields(payload, limits)?;
+        request.body = Bytes::copy_from_slice(&payload[body_start..body_start + body_len]);
+        Ok(request)
+    }
+
+    fn decode_payload_bytes(payload: &Bytes, limits: &DecodeLimits) -> Result<Self, DecodeError> {
+        let (mut request, body_start, body_len) = Self::decode_fields(payload, limits)?;
+        request.body = payload.slice(body_start..body_start + body_len);
+        Ok(request)
+    }
+}
+
+impl Request {
+    /// Parses every field except the body bytes.
+    ///
+    /// Returns the request with an empty `body` plus the range of the body
+    /// inside `payload`. The range has been checked against the input so both
+    /// callers can slice/copy without panicking.
+    fn decode_fields(
+        payload: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<(Self, usize, usize), DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let idem_key = reader.bytes32()?;
@@ -111,10 +167,29 @@ impl DecodePayload for Request {
             .ok_or(DecodeError::UnknownEncoding(encoding_byte))?;
         let method = reader.str16("request.method")?.to_owned();
         let path = reader.str16("request.path")?.to_owned();
-        let headers = reader.headers()?;
-        let body = Bytes::copy_from_slice(reader.body()?);
-        reader.finish()?;
-        Ok(Self {
+        let headers = reader.headers_with_limit(limits)?;
+
+        let body_len = reader.u64()?;
+        let body_start = reader.position();
+        let body_len = usize::try_from(body_len).map_err(|_| DecodeError::LengthOverflow {
+            field: "body",
+            len: body_len,
+        })?;
+        let remaining = reader.remaining();
+        if body_len > remaining {
+            return Err(DecodeError::UnexpectedEof {
+                needed: body_len,
+                remaining,
+            });
+        }
+        let body_end = body_start + body_len;
+        if body_end != payload.len() {
+            return Err(DecodeError::TrailingBytes {
+                remaining: payload.len() - body_end,
+            });
+        }
+
+        let request = Self {
             request_id,
             idem_key,
             result_id,
@@ -124,7 +199,9 @@ impl DecodePayload for Request {
             method,
             path,
             headers,
-            body,
-        })
+            body: Bytes::new(),
+        };
+        request.validate_structure()?;
+        Ok((request, body_start, body_len))
     }
 }

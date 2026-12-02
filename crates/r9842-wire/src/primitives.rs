@@ -10,7 +10,8 @@
 use bytes::Bytes;
 
 use crate::error::{DecodeError, EncodeError};
-use crate::headers::{self, Headers};
+use crate::headers::{self, BlockError, Headers};
+use crate::limits::DecodeLimits;
 
 /// A cursor over a byte slice with bounds-checked primitive decoders.
 #[derive(Debug, Clone, Copy)]
@@ -153,21 +154,47 @@ impl<'a> Reader<'a> {
         Ok(array)
     }
 
-    /// Reads a `headers` primitive (u32 length + header lines).
+    /// Reads a `headers` primitive (u32 length + header lines) with the
+    /// default [`DecodeLimits`].
     ///
     /// # Errors
     ///
-    /// Returns an error for truncation, malformed lines, invalid UTF-8 or
-    /// forbidden header bytes.
+    /// Rejects an oversized declared block, too many lines, truncation,
+    /// malformed lines, invalid UTF-8 and forbidden header bytes.
     pub fn headers(&mut self) -> Result<Headers, DecodeError> {
+        self.headers_with_limit(&DecodeLimits::default())
+    }
+
+    /// Reads a `headers` primitive with explicit limits.
+    ///
+    /// The declared u32 length is compared with
+    /// [`DecodeLimits::max_header_block`] **before** the block is sliced,
+    /// parsed or allocated, so a malicious length cannot cause a large
+    /// allocation. [`DecodeLimits::max_header_count`] bounds the number of
+    /// parsed lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::HeaderBlockTooLarge`] for an oversized declared
+    /// block, [`DecodeError::TooManyHeaders`] when the line limit is exceeded,
+    /// and the usual truncation/UTF-8/header errors otherwise.
+    pub fn headers_with_limit(&mut self, limits: &DecodeLimits) -> Result<Headers, DecodeError> {
         let declared = self.u32()?;
+        if declared > limits.max_header_block {
+            return Err(DecodeError::HeaderBlockTooLarge {
+                len: declared,
+                max: limits.max_header_block,
+            });
+        }
         let len = usize::try_from(declared).map_err(|_| DecodeError::LengthOverflow {
             field: "headers",
             len: u64::from(declared),
         })?;
         let block = self.take(len)?;
-        headers::decode_block(block)
-            .map_err(|(line, source)| DecodeError::InvalidHeader { line, source })
+        headers::decode_block(block, limits.max_header_count).map_err(|error| match error {
+            BlockError::Line { line, source } => DecodeError::InvalidHeader { line, source },
+            BlockError::TooManyHeaders { max } => DecodeError::TooManyHeaders { max },
+        })
     }
 
     /// Reads a `body`: u64 byte length + that many bytes.
@@ -335,11 +362,16 @@ impl Writer {
 
     /// Writes a `headers` primitive (u32 length + header lines).
     ///
+    /// Names must be RFC 9110 tokens; values must be UTF-8 without CR, LF,
+    /// NUL, other C0 controls (HTAB is allowed) or DEL, and must not begin
+    /// with SP/HTAB.
+    ///
     /// # Errors
     ///
-    /// Returns [`EncodeError::Header`] for empty names, names containing `:`,
-    /// names/values containing CR, LF or NUL, and
+    /// Returns [`EncodeError::Header`] for invalid names/values and
     /// [`EncodeError::HeaderBlockTooLarge`] when the block exceeds `u32::MAX`.
+    /// This method does not enforce the 256 KiB/1024-line defaults; peers do
+    /// that during decoding.
     pub fn headers(&mut self, headers: &Headers) -> Result<(), EncodeError> {
         let mut block = Vec::new();
         for header in headers.iter() {

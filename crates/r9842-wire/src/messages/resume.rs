@@ -6,6 +6,7 @@ use crate::error::{DecodeError, EncodeError};
 use crate::features::{ResumeFlags, ResumeInfoFlags};
 use crate::frame::FrameType;
 use crate::headers::Headers;
+use crate::limits::DecodeLimits;
 use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
@@ -41,7 +42,10 @@ impl EncodePayload for Resume {
 impl DecodePayload for Resume {
     const FRAME_TYPE: FrameType = FrameType::Resume;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let idem_key = reader.bytes32()?;
@@ -60,6 +64,12 @@ impl DecodePayload for Resume {
 }
 
 /// Server resume information (`RESUME_INFO`, frame type 9).
+///
+/// v3 invariants (`docs/wire-v3.md` §4.9):
+/// - `status == 0` requires empty `headers` and no [`ResumeInfoFlags::COMPLETE`];
+/// - `COMPLETE` implies `status != 0`.
+///
+/// Both decoding and encoding enforce these invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeInfo {
     /// Request id assigned to the resumed stream.
@@ -77,10 +87,36 @@ pub struct ResumeInfo {
     pub upstream_error: String,
 }
 
+impl ResumeInfo {
+    /// Checks the v3 status range and the `status == 0` invariants.
+    fn validate(&self) -> Result<(), EncodeError> {
+        if self.status != 0 && !(100..=599).contains(&self.status) {
+            return Err(EncodeError::InvalidValue {
+                field: "resume_info.status",
+                value: i64::from(self.status),
+            });
+        }
+        if self.status == 0 {
+            if !self.headers.is_empty() {
+                return Err(EncodeError::InvalidResumeInfo {
+                    reason: "status 0 requires empty headers",
+                });
+            }
+            if self.flags.contains(ResumeInfoFlags::COMPLETE) {
+                return Err(EncodeError::InvalidResumeInfo {
+                    reason: "status 0 must not be COMPLETE",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl EncodePayload for ResumeInfo {
     const FRAME_TYPE: FrameType = FrameType::ResumeInfo;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        self.validate()?;
         let mut writer = Writer::new();
         writer.u64(self.request_id);
         writer.u16(self.status);
@@ -95,7 +131,10 @@ impl EncodePayload for ResumeInfo {
 impl DecodePayload for ResumeInfo {
     const FRAME_TYPE: FrameType = FrameType::ResumeInfo;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let status = reader.u16()?;
@@ -104,9 +143,17 @@ impl DecodePayload for ResumeInfo {
         }
         let flags = ResumeInfoFlags::from_bits(reader.u32()?);
         let written = reader.u64()?;
-        let headers = reader.headers()?;
+        let headers = reader.headers_with_limit(limits)?;
         let upstream_error = reader.str16("resume_info.upstream_error")?.to_owned();
         reader.finish()?;
+        if status == 0 {
+            if !headers.is_empty() {
+                return Err(DecodeError::ResumeInfoHeadersWithoutStatus);
+            }
+            if flags.contains(ResumeInfoFlags::COMPLETE) {
+                return Err(DecodeError::ResumeInfoCompleteWithoutStatus);
+            }
+        }
         Ok(Self {
             request_id,
             status,

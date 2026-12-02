@@ -7,17 +7,21 @@ use crate::error::{DecodeError, EncodeError, ErrorCode};
 use crate::features::{ResponseEncoding, ResponseFlags};
 use crate::frame::FrameType;
 use crate::headers::Headers;
+use crate::limits::DecodeLimits;
 use crate::messages::{DecodePayload, EncodePayload};
 use crate::primitives::{Reader, Writer};
 
 /// Response head (`RESPONSE_HEAD`, frame type 4).
+///
+/// `encoding` is the single authority for response compression. `flags` is
+/// reserved and must be zero in v3; decoders reject non-zero reserved bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHead {
     /// Request this response belongs to.
     pub request_id: u64,
     /// HTTP status, 100–599.
     pub status: u16,
-    /// Response flags.
+    /// Reserved flags; all bits must be zero in v3.
     pub flags: ResponseFlags,
     /// Body encoding.
     pub encoding: ResponseEncoding,
@@ -27,10 +31,36 @@ pub struct ResponseHead {
     pub headers: Headers,
 }
 
+impl ResponseHead {
+    /// Checks the v3 value ranges for this payload.
+    fn validate(&self) -> Result<(), EncodeError> {
+        if !(100..=599).contains(&self.status) {
+            return Err(EncodeError::InvalidValue {
+                field: "response_head.status",
+                value: i64::from(self.status),
+            });
+        }
+        if self.flags.bits() != 0 {
+            return Err(EncodeError::InvalidValue {
+                field: "response_head.flags",
+                value: i64::from(self.flags.bits()),
+            });
+        }
+        if self.body_len < -1 {
+            return Err(EncodeError::InvalidValue {
+                field: "response_head.body_len",
+                value: self.body_len,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl EncodePayload for ResponseHead {
     const FRAME_TYPE: FrameType = FrameType::ResponseHead;
 
     fn encode_payload(&self) -> Result<Bytes, EncodeError> {
+        self.validate()?;
         let mut writer = Writer::new();
         writer.u64(self.request_id);
         writer.u16(self.status);
@@ -45,14 +75,20 @@ impl EncodePayload for ResponseHead {
 impl DecodePayload for ResponseHead {
     const FRAME_TYPE: FrameType = FrameType::ResponseHead;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let status = reader.u16()?;
         if !(100..=599).contains(&status) {
             return Err(DecodeError::InvalidStatus(status));
         }
-        let flags = ResponseFlags::from_bits(reader.u32()?);
+        let flags_bits = reader.u32()?;
+        if flags_bits != 0 {
+            return Err(DecodeError::ReservedFlagsNonZero { bits: flags_bits });
+        }
         let encoding_byte = reader.u8()?;
         let encoding = ResponseEncoding::from_u8(encoding_byte)
             .ok_or(DecodeError::UnknownEncoding(encoding_byte))?;
@@ -60,12 +96,12 @@ impl DecodePayload for ResponseHead {
         if body_len < -1 {
             return Err(DecodeError::InvalidBodyLen(body_len));
         }
-        let headers = reader.headers()?;
+        let headers = reader.headers_with_limit(limits)?;
         reader.finish()?;
         Ok(Self {
             request_id,
             status,
-            flags,
+            flags: ResponseFlags::NONE,
             encoding,
             body_len,
             headers,
@@ -80,7 +116,8 @@ impl DecodePayload for ResponseHead {
 pub struct ResponseChunk {
     /// Request this chunk belongs to.
     pub request_id: u64,
-    /// Plaintext bytes, or a slice of the zstd stream when `COMPRESSED` is set.
+    /// Plaintext bytes, or a slice of the zstd stream when the response head
+    /// selected `encoding=zstd`.
     pub data: Bytes,
 }
 
@@ -98,10 +135,20 @@ impl EncodePayload for ResponseChunk {
 impl DecodePayload for ResponseChunk {
     const FRAME_TYPE: FrameType = FrameType::ResponseChunk;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let data = Bytes::copy_from_slice(reader.rest());
+        Ok(Self { request_id, data })
+    }
+
+    fn decode_payload_bytes(payload: &Bytes, _limits: &DecodeLimits) -> Result<Self, DecodeError> {
+        let mut reader = Reader::new(payload);
+        let request_id = reader.u64()?;
+        let data = payload.slice(reader.position()..);
         Ok(Self { request_id, data })
     }
 }
@@ -129,7 +176,10 @@ impl EncodePayload for ResponseEnd {
 impl DecodePayload for ResponseEnd {
     const FRAME_TYPE: FrameType = FrameType::ResponseEnd;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let body_written = reader.u64()?;
@@ -150,9 +200,10 @@ pub struct ErrorFrame {
     pub code: ErrorCode,
     /// Retryable hint exactly as carried on the wire.
     ///
-    /// [`ErrorFrame::new`] derives it from [`ErrorCode::is_retryable`]. The
-    /// specification does not say whether a peer's byte must match the code
-    /// mapping, so decoding preserves the wire value instead of overriding it.
+    /// [`ErrorFrame::new`] initializes it from [`ErrorCode::is_retryable`].
+    /// Per `docs/wire-v3.md` §8 the wire byte is authoritative after decoding:
+    /// use [`ErrorFrame::is_retryable`] rather than re-deriving the policy
+    /// from [`ErrorCode`].
     pub retryable: bool,
     /// Human-readable diagnostic.
     pub message: String,
@@ -167,6 +218,16 @@ impl ErrorFrame {
             retryable: code.is_retryable(),
             message: message.into(),
         }
+    }
+
+    /// Returns the retryable byte decoded from the wire.
+    ///
+    /// This is the authoritative retry decision; the specification's
+    /// `ErrorCode` table only supplies the default used by
+    /// [`ErrorFrame::new`]. Unknown codes carry whatever the peer sent.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        self.retryable
     }
 }
 
@@ -186,7 +247,10 @@ impl EncodePayload for ErrorFrame {
 impl DecodePayload for ErrorFrame {
     const FRAME_TYPE: FrameType = FrameType::Error;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         let code = ErrorCode::from_u16(reader.u16()?);
@@ -232,7 +296,10 @@ impl EncodePayload for DeltaMiss {
 impl DecodePayload for DeltaMiss {
     const FRAME_TYPE: FrameType = FrameType::DeltaMiss;
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+    fn decode_payload_with_limits(
+        payload: &[u8],
+        _limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(payload);
         let request_id = reader.u64()?;
         reader.finish()?;
