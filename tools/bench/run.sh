@@ -20,6 +20,9 @@ UPSTREAM_RATE=3000
 REQ_BODY_MB=1
 DOWN_KB=64
 CONC=10
+BENCH_DELTA=auto
+BENCH_RESUME=auto
+BENCH_DOWNLINK=auto
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,6 +36,9 @@ while [[ $# -gt 0 ]]; do
     --body-mb) REQ_BODY_MB="$2"; shift 2;;
     --down-kb) DOWN_KB="$2"; shift 2;;
     --conc) CONC="$2"; shift 2;;
+    --delta) BENCH_DELTA="$2"; shift 2;;
+    --resume) BENCH_RESUME="$2"; shift 2;;
+    --downlink) BENCH_DOWNLINK="$2"; shift 2;;
     *) echo "unknown flag: $1" >&2; exit 2;;
   esac
 done
@@ -105,10 +111,25 @@ if [[ -z "$CLIENT_BIN" ]]; then
   CLIENT_BIN="$ROOT/../reply9842/reply9842"
 fi
 CLI_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
-"$CLIENT_BIN" serve -listen "127.0.0.1:$CLI_PORT" -server "127.0.0.1:$SRV_PORT" \
-  -server-name localhost -insecure -transport tcp \
-  -history-mb 64 -log "$OUT/client.jsonl" -stats "$OUT/client-stats.json" \
-  > "$OUT/client.log" 2>&1 &
+# Go 客户端的子命令是 `serve`；Rust CLI 是单二进制，没有子命令。
+if [[ "$IMPL" == "go" ]]; then
+  CLIENT_CMD=("$CLIENT_BIN" serve)
+else
+  CLIENT_CMD=("$CLIENT_BIN")
+fi
+if [[ "$IMPL" == "go" ]]; then
+  "${CLIENT_CMD[@]}" -listen "127.0.0.1:$CLI_PORT" -server "127.0.0.1:$SRV_PORT" \
+    -server-name localhost -insecure -transport tcp \
+    -history-mb 64 -log "$OUT/client.jsonl" -stats "$OUT/client-stats.json" \
+    > "$OUT/client.log" 2>&1 &
+else
+  "${CLIENT_CMD[@]}" -listen "127.0.0.1:$CLI_PORT" -server "127.0.0.1:$SRV_PORT" \
+    -server-name localhost -insecure -transport tcp \
+    -history-dir "$OUT/history" -history-mb 64 \
+    -delta "$BENCH_DELTA" -resume "$BENCH_RESUME" -downlink "$BENCH_DOWNLINK" \
+    -log "$OUT/client.jsonl" \
+    > "$OUT/client.log" 2>&1 &
+fi
 PIDS+=($!)
 CLI_PID=$!
 for _ in $(seq 1 200); do
