@@ -2,9 +2,11 @@
 
 //! dcz2 wire-format tests.
 
+use std::io::Write as _;
+
 use r9842_codec::{
-    DCZ2_HEADER_LEN, DCZ2_MAGIC, DictSha, Error, Level, decode_dcz2, encode_dcz2, peek_dcz2_sha256,
-    pick_delta_level,
+    DCZ2_HEADER_LEN, DCZ2_MAGIC, DecodeLimits, DictSha, Error, Level, compress, decode_dcz2,
+    decode_dcz2_with_limits, encode_dcz2, peek_dcz2_sha256, pick_delta_level,
 };
 
 /// Dictionary used by the fixed Go reference vector.
@@ -20,6 +22,28 @@ const GO_DICT_SHA256: &str = "4b589a9a14e5e57c6dcbabf50dd105b3e5ad3c70ddfd9dad60
 /// (`github.com/jixoai/reply9842`, `internal/codec`, commit 8a87d91), run from
 /// an unmodified temp copy of the package. The Go repository was not modified.
 const GO_VECTOR_HEX: &str = "5e2a4d18200000004b589a9a14e5e57c6dcbabf50dd105b3e5ad3c70ddfd9dad60043528fdd1ea3028b52ffd4400230095020012c51017a03506003fc97d29910cad7d7a1ec5d559cfaa20803501831e99af9d95bc36b8736d5e59f019f00b7ef16a01da1999f50fc1f0f898d62a72a11260da7be104218c23031007801ba0814a2950d1204ccec710";
+
+/// Dictionary of the fixed Rust encoding vector.
+const RUST_VECTOR_BASE: &str = "reply9842 rust dcz2 cross-implementation vector v1. The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. 0123456789 abcdefghijklmnopqrstuvwxyz.";
+
+/// Plaintext body of the fixed Rust encoding vector.
+const RUST_VECTOR_BODY: &str = "reply9842 rust dcz2 cross-implementation vector v1. The quick brown fox LEAPS over the lazy dog. Pack my box with five dozen liquor jugs. 0123456789 abcdefghijklmnopqrstuvwxyz. Rust delta body adds one unique trailing sentence for the encoder to emit as literals.";
+
+/// Payload produced by this crate's
+/// `encode_dcz2(RUST_VECTOR_BODY, RUST_VECTOR_BASE, Level::Better)` (encoder
+/// unchanged since commit `b3a2dd3`).
+///
+/// Independently verified (2026-12-02) by:
+/// - the Go reference implementation (`github.com/jixoai/reply9842`,
+///   `internal/codec.DecodeDcz2`, read-only `go test -overlay`; the Go
+///   repository was not modified);
+/// - `zstd -d -D <base file>` on the bytes after the 40-byte dcz2 header
+///   (zstd CLI 1.5.7).
+///
+/// Both returned exactly RUST_VECTOR_BODY. Compressed bytes are nevertheless
+/// **not normative**: this fixture pins one Rust output for cross-checking and
+/// is decoded (not byte-compared) by the tests below.
+const RUST_VECTOR_HEX: &str = "5e2a4d1820000000ad77141df54fa71a79ff42cd5a386341be163e0877ea1a0dadd1edcb7ba71ccc28b52ffd0420ad0200d2441017a0356d0049caf72d9f7cffd3a634a7b34bae1586aa5103831e99af9d95bc36b8b3b2e033e017fce2d502b43332eb1f82e1f131ad55e44225c0b477c4c94114460500230bda179ba2325703907ecd506305bf484cdd";
 
 fn decode_hex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "odd hex length");
@@ -41,6 +65,15 @@ fn sample(len: usize, salt: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i as u64 * 31 + u64::from(salt)) % 251) as u8)
         .collect()
+}
+
+/// Builds a dcz2 payload around an arbitrary zstd frame.
+fn wrap(base: &[u8], frame: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(DCZ2_HEADER_LEN + frame.len());
+    payload.extend_from_slice(&DCZ2_MAGIC);
+    payload.extend_from_slice(DictSha::hash(base).as_array());
+    payload.extend_from_slice(frame);
+    payload
 }
 
 #[test]
@@ -167,6 +200,55 @@ fn truncated_header_is_rejected() {
 }
 
 #[test]
+fn header_only_payload_is_rejected() {
+    let base = b"header-only payloads have no zstd frame in v3";
+    let payload = wrap(base, &[]);
+    assert_eq!(payload.len(), DCZ2_HEADER_LEN);
+
+    match decode_dcz2(&payload, base) {
+        Err(Error::BadZstdFrame { .. }) => {}
+        other => panic!("expected BadZstdFrame, got {other:?}"),
+    }
+}
+
+#[test]
+fn truncated_frame_header_is_rejected() {
+    let base = b"base for a truncated zstd frame header";
+    let payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+
+    // Four zstd magic bytes but no descriptor byte.
+    let cut = &payload[..DCZ2_HEADER_LEN + 4];
+    assert!(matches!(
+        decode_dcz2(cut, base),
+        Err(Error::BadZstdFrame { .. })
+    ));
+
+    // Descriptor present, but the Window_Descriptor byte is missing.
+    let cut = &payload[..DCZ2_HEADER_LEN + 5];
+    assert!(matches!(
+        decode_dcz2(cut, base),
+        Err(Error::BadZstdFrame { .. })
+    ));
+}
+
+#[test]
+fn truncated_frame_body_is_rejected() {
+    let base = b"base for a truncated zstd frame body";
+    let payload = encode_dcz2(
+        b"a body long enough that cutting the end removes real block data or the checksum",
+        base,
+        Level::Better,
+    )
+    .expect("encode");
+
+    let truncated = &payload[..payload.len() - 1];
+    assert!(decode_dcz2(truncated, base).is_err());
+
+    let truncated = &payload[..DCZ2_HEADER_LEN + 12];
+    assert!(decode_dcz2(truncated, base).is_err());
+}
+
+#[test]
 fn crc_corruption_is_rejected_without_output() {
     let base = b"base dictionary for the CRC corruption test";
     let mut payload = encode_dcz2(
@@ -209,6 +291,138 @@ fn corrupt_stream_is_rejected_without_output() {
 }
 
 #[test]
+fn trailing_zero_bytes_are_rejected() {
+    let base = b"base for trailing zero bytes";
+    let mut payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+    payload.extend_from_slice(&[0u8; 8]);
+
+    match decode_dcz2(&payload, base) {
+        Err(Error::TrailingData { trailing }) => assert_eq!(trailing, 8),
+        other => panic!("expected TrailingData, got {other:?}"),
+    }
+}
+
+#[test]
+fn trailing_second_frame_is_rejected() {
+    let base = b"base for a concatenated second frame";
+    let mut payload = encode_dcz2(b"first frame", base, Level::Better).expect("encode");
+    let second = compress(b"second frame", Level::Default).expect("compress");
+    payload.extend_from_slice(&second);
+
+    match decode_dcz2(&payload, base) {
+        Err(Error::TrailingData { trailing }) => assert_eq!(trailing, second.len()),
+        other => panic!("expected TrailingData, got {other:?}"),
+    }
+}
+
+#[test]
+fn frame_without_content_checksum_is_rejected() {
+    let base = b"base for a frame without a checksum";
+    let body = b"a zstd frame written with checksum disabled";
+
+    let mut encoder =
+        zstd::stream::write::Encoder::new(Vec::new(), Level::Better.zstd()).expect("encoder");
+    encoder.include_checksum(false).expect("disable checksum");
+    encoder.write_all(body).expect("write");
+    let frame = encoder.finish().expect("finish");
+    assert_eq!(
+        (frame[4] >> 2) & 1,
+        0,
+        "fixture frame must not carry a checksum"
+    );
+
+    let payload = wrap(base, &frame);
+    assert!(matches!(
+        decode_dcz2(&payload, base),
+        Err(Error::BadZstdFrame { .. })
+    ));
+}
+
+#[test]
+fn frame_with_dictionary_id_is_rejected() {
+    let base = b"base for a frame that declares a dictionary ID";
+    let mut payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+    // Dict_ID_flag = 1 (a one-byte dictionary ID follows the descriptor).
+    payload[DCZ2_HEADER_LEN + 4] |= 0b0000_0001;
+
+    assert!(matches!(
+        decode_dcz2(&payload, base),
+        Err(Error::BadZstdFrame { .. })
+    ));
+}
+
+#[test]
+fn frame_with_reserved_bit_is_rejected() {
+    let base = b"base for a frame with a reserved bit set";
+    let mut payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+    // Reserved_bit is bit 3 of the frame header descriptor.
+    payload[DCZ2_HEADER_LEN + 4] |= 0b0000_1000;
+
+    assert!(matches!(
+        decode_dcz2(&payload, base),
+        Err(Error::BadZstdFrame { .. })
+    ));
+}
+
+#[test]
+fn frame_with_oversized_window_is_rejected() {
+    let base = b"base for an oversized window declaration";
+    let mut payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+
+    let frame = &mut payload[DCZ2_HEADER_LEN..];
+    assert_eq!(
+        frame[4] & 0b0010_0000,
+        0,
+        "the Rust encoder must emit a Window_Descriptor"
+    );
+    // 0x98 => exponent 19 => 2^29 = 512 MiB declared window.
+    frame[5] = 0x98;
+
+    match decode_dcz2(&payload, base) {
+        Err(Error::WindowTooLarge {
+            window_size,
+            max_window_log,
+        }) => {
+            assert_eq!(window_size, 1 << 29);
+            assert_eq!(max_window_log, 27);
+        }
+        other => panic!("expected WindowTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn output_limit_rejects_decompression_bomb() {
+    let base = b"dictionary for the decompression bomb";
+    let bomb = vec![0u8; 64 * 1024 * 1024];
+    let payload = encode_dcz2(&bomb, base, Level::Fast).expect("encode");
+
+    let limits = DecodeLimits::new(1024 * 1024, 27);
+    match decode_dcz2_with_limits(&payload, base, &limits) {
+        Err(Error::OutputTooLarge { limit }) => assert_eq!(limit, 1024 * 1024),
+        other => panic!("expected OutputTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn output_limit_boundary_is_exact() {
+    let base = b"dictionary for the output limit boundary";
+    let body = sample(64 * 1024, 11);
+    let payload = encode_dcz2(&body, base, Level::Fast).expect("encode");
+
+    let exact = DecodeLimits::new(body.len(), 27);
+    assert_eq!(
+        decode_dcz2_with_limits(&payload, base, &exact).expect("exactly at limit"),
+        body
+    );
+
+    let one_short = DecodeLimits::new(body.len() - 1, 27);
+    assert!(matches!(
+        decode_dcz2_with_limits(&payload, base, &one_short),
+        Err(Error::OutputTooLarge { limit }) if limit == body.len() - 1
+    ));
+}
+
+#[test]
 fn go_reference_vector_decodes() {
     // Lengths catch accidental whitespace changes in the copied literals.
     assert_eq!(GO_DICT.len(), 209);
@@ -235,4 +449,27 @@ fn go_reference_vector_decodes() {
 
     let got = decode_dcz2(&payload, GO_DICT.as_bytes()).expect("decode Go vector");
     assert_eq!(got, GO_BODY.as_bytes());
+}
+
+#[test]
+fn rust_encoding_vector_decodes() {
+    assert_eq!(RUST_VECTOR_BASE.len(), 176);
+    assert_eq!(RUST_VECTOR_BODY.len(), 263);
+
+    let payload = decode_hex(RUST_VECTOR_HEX);
+    assert!(!payload.is_empty(), "regenerate the Rust vector");
+    assert_eq!(&payload[..8], &DCZ2_MAGIC);
+    assert_eq!(
+        peek_dcz2_sha256(&payload).expect("peek"),
+        DictSha::hash(RUST_VECTOR_BASE.as_bytes())
+    );
+
+    let frame = &payload[DCZ2_HEADER_LEN..];
+    assert_eq!(&frame[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+    let descriptor = frame[4];
+    assert_eq!(descriptor & 0b11, 0, "no dictionary ID");
+    assert_eq!((descriptor >> 2) & 1, 1, "content checksum enabled");
+
+    let got = decode_dcz2(&payload, RUST_VECTOR_BASE.as_bytes()).expect("decode Rust vector");
+    assert_eq!(got, RUST_VECTOR_BODY.as_bytes());
 }

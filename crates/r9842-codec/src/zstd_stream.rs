@@ -8,7 +8,8 @@
 
 use std::io::{self, BufRead, Cursor, Read, Write};
 
-use crate::{Level, Result};
+use crate::limits::read_to_end_limited;
+use crate::{DecodeLimits, Error, Level, Result};
 
 /// Compresses `body` into one zstd frame with no dictionary and CRC enabled.
 ///
@@ -21,20 +22,47 @@ pub fn compress(body: &[u8], level: Level) -> Result<Vec<u8>> {
     Ok(compressor.compress(body)?)
 }
 
-/// Decompresses one or more plain zstd frames (no dictionary).
+/// Decompresses plain zstd frames (no dictionary) using [`DecodeLimits::default`].
 ///
-/// The zstd decoder verifies the frame checksum. On any error the partially
-/// decoded output is dropped and `Err` is returned instead.
+/// This is equivalent to [`decompress_with_limits`] with the default limits:
+/// at most 32 MiB of plaintext and a window log of at most 27.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] for malformed or truncated input and checksum
-/// mismatches.
+/// See [`decompress_with_limits`].
 pub fn decompress(payload: &[u8]) -> Result<Vec<u8>> {
+    decompress_with_limits(payload, &DecodeLimits::default())
+}
+
+/// Decompresses plain zstd frames (no dictionary) with explicit limits.
+///
+/// Concatenated frames are decoded as one stream (this mirrors the downlink
+/// rule that response chunks form one zstd stream). The zstd decoder verifies
+/// each frame checksum. On any error the partially decoded output is dropped
+/// and `Err` is returned instead.
+///
+/// `limits.max_window_log` is applied to the decoder before any input is
+/// consumed, so a frame declaring a larger window is rejected without
+/// allocating it.
+///
+/// # Errors
+///
+/// - [`Error::OutputTooLarge`] when the stream would produce more than
+///   `limits.max_output_bytes` plaintext bytes.
+/// - [`Error::WindowTooLarge`] is *not* produced here when zstd itself rejects
+///   the window; that surfaces as [`Error::Io`]. The limit is still enforced.
+/// - [`Error::BadZstdFrame`] for empty input (no frame at all).
+/// - [`Error::Io`] for malformed or truncated input and checksum mismatches.
+pub fn decompress_with_limits(payload: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>> {
+    if payload.is_empty() {
+        return Err(Error::BadZstdFrame {
+            reason: "empty zstd input",
+        });
+    }
+
     let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(payload))?;
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
+    decoder.window_log_max(limits.max_window_log)?;
+    read_to_end_limited(&mut decoder, limits.max_output_bytes)
 }
 
 /// Streaming zstd encoder with CRC enabled and no dictionary.
@@ -106,20 +134,41 @@ impl<W: Write> Write for StreamEncoder<W> {
 }
 
 /// Streaming zstd decoder (no dictionary).
+///
+/// The decoder enforces a zstd window log limit of 27 by default, matching
+/// `docs/wire-v3.md` §9. Use [`StreamDecoder::new_with_window_log_max`] to
+/// tighten it (or to relax it for a trusted peer).
+///
+/// This type imposes no output limit: the session layer must count plaintext
+/// bytes against `body_len`/`max_frame` and abort when they exceed it.
 pub struct StreamDecoder<R: BufRead> {
     inner: zstd::stream::read::Decoder<'static, R>,
 }
 
 impl<R: BufRead> StreamDecoder<R> {
-    /// Creates a decoder reading from `reader`.
+    /// Creates a decoder reading from `reader` with the default window log
+    /// limit of 27.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] if the zstd context cannot be configured.
     pub fn new(reader: R) -> Result<Self> {
-        Ok(Self {
-            inner: zstd::stream::read::Decoder::with_buffer(reader)?,
-        })
+        Self::new_with_window_log_max(reader, DecodeLimits::DEFAULT_MAX_WINDOW_LOG)
+    }
+
+    /// Creates a decoder that rejects zstd windows larger than `2^max_window_log`.
+    ///
+    /// The limit is applied before any input is consumed, so an oversized
+    /// window is rejected without allocating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the zstd context cannot be configured or the
+    /// window log value is invalid for zstd.
+    pub fn new_with_window_log_max(reader: R, max_window_log: u32) -> Result<Self> {
+        let mut inner = zstd::stream::read::Decoder::with_buffer(reader)?;
+        inner.window_log_max(max_window_log)?;
+        Ok(Self { inner })
     }
 
     /// Stops after the first frame instead of concatenating frames.
@@ -130,10 +179,42 @@ impl<R: BufRead> StreamDecoder<R> {
         }
     }
 
-    /// Returns the underlying reader.
+    /// Returns the underlying reader without checking frame completeness.
+    ///
+    /// A truncated zstd frame is *not* detected here; use
+    /// [`StreamDecoder::finish_checked`] when that matters. In the protocol,
+    /// response completeness is authoritative from `RESPONSE_END`, not from
+    /// this call.
     #[must_use]
     pub fn finish(self) -> R {
         self.inner.finish()
+    }
+
+    /// Drains the remaining plaintext, requires the zstd stream to end
+    /// cleanly, and then returns the underlying reader.
+    ///
+    /// Remaining plaintext is discarded. A truncated frame yields
+    /// [`Error::Io`] instead of silently succeeding; the decoder consumes input
+    /// to EOF, so this can block on a live stream.
+    ///
+    /// This checks zstd framing only. Trailing bytes (a second frame, padding)
+    /// are not rejected here, and protocol-level completeness is defined by
+    /// `RESPONSE_END`. Use this on a stream that is known to be complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the stream ends before the zstd frame footer,
+    /// or when the decoder or underlying reader fails.
+    pub fn finish_checked(mut self) -> Result<R> {
+        let mut sink = [0u8; 16 * 1024];
+        loop {
+            match self.inner.read(&mut sink) {
+                Ok(0) => return Ok(self.inner.finish()),
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
     }
 
     /// Returns a reference to the underlying reader.

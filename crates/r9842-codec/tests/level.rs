@@ -17,8 +17,10 @@ fn numeric_levels() {
 #[test]
 fn body_level_thresholds() {
     assert_eq!(pick_body_level(0), Level::Best);
+    assert_eq!(pick_body_level(2 * MIB - 1), Level::Best);
     assert_eq!(pick_body_level(2 * MIB), Level::Best);
     assert_eq!(pick_body_level(2 * MIB + 1), Level::Balanced);
+    assert_eq!(pick_body_level(8 * MIB - 1), Level::Balanced);
     assert_eq!(pick_body_level(8 * MIB), Level::Balanced);
     assert_eq!(pick_body_level(8 * MIB + 1), Level::Better);
     assert_eq!(pick_body_level(64 * MIB), Level::Better);
@@ -27,6 +29,7 @@ fn body_level_thresholds() {
 #[test]
 fn delta_level_thresholds() {
     assert_eq!(pick_delta_level(0), Level::Better);
+    assert_eq!(pick_delta_level(8 * MIB - 1), Level::Better);
     assert_eq!(pick_delta_level(8 * MIB), Level::Better);
     assert_eq!(pick_delta_level(8 * MIB + 1), Level::Delta);
     assert_eq!(pick_delta_level(8 * MIB + 1).zstd(), 6);
