@@ -1,0 +1,15 @@
+[package]
+name = "r9842-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+r9842-codec = { path = "../r9842-codec", default-features = false, features = ["identity"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+tempfile = "3"
