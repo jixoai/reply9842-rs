@@ -170,6 +170,10 @@ stream. When `encoding=0`, chunks are plaintext. Any other value is invalid.
 When `encoding=1`, the zstd stream starts with the first chunk after the head
 and ends at `RESPONSE_END`. No dictionary is used; CRC is enabled.
 
+`RESPONSE_HEAD.flags` is a reserved field, not the feature bitmask of §3.
+Feature negotiation happens once in `HELLO`/`HELLO_ACK`; a response head carries
+no per-request capability bits in v3. Decoders MUST reject non-zero values.
+
 ### 4.5 RESPONSE_CHUNK (type 5, server → client)
 
 | field | type |
