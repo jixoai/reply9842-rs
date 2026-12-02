@@ -22,3 +22,6 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 quinn = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = "0.13"
