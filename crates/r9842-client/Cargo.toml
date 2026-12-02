@@ -1,0 +1,28 @@
+[package]
+name = "r9842-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["quic", "bind-source"]
+quic = ["r9842-transport/quic"]
+bind-source = ["r9842-transport/bind-source"]
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+r9842-codec = { path = "../r9842-codec" }
+r9842-transport = { path = "../r9842-transport" }
+r9842-wire = { path = "../r9842-wire" }
+
+[dev-dependencies]
+rcgen = "0.13"
