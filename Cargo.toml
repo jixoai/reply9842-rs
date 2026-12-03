@@ -37,6 +37,7 @@ hex = "0.4"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 
 [profile.release]
 lto = "thin"

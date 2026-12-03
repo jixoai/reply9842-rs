@@ -25,6 +25,7 @@ r9842-history = { path = "../r9842-history" }
 r9842-session = { path = "../r9842-session" }
 r9842-transport = { path = "../r9842-transport" }
 r9842-wire = { path = "../r9842-wire" }
+deadpool.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"
