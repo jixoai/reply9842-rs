@@ -36,6 +36,18 @@ pub struct SessionConfig {
     pub idle_timeout: Duration,
     /// Interval between heartbeat `PING`s during a quiet response.
     pub heartbeat_interval: Duration,
+    /// Longest time one outbound frame may take (`write_all` + `flush`).
+    ///
+    /// A peer that stops reading (TCP zero window, QUIC flow control, a wedged
+    /// proxy) would otherwise park a write forever. That matters most for the
+    /// heartbeat `PING`/`PONG` writes, which run inside the response read loop:
+    /// an unbounded write there prevents `idle_timeout` from ever firing.
+    ///
+    /// 30 s matches the heartbeat interval: a frame that cannot be flushed
+    /// within one heartbeat period means the connection is already unusable
+    /// under the v3 timer model (§9), and a maximal 32 MiB frame still has a
+    /// realistic chance to drain on a slow but live link.
+    pub write_timeout: Duration,
 }
 
 impl Default for SessionConfig {
@@ -48,6 +60,7 @@ impl Default for SessionConfig {
             head_timeout: Duration::from_secs(120),
             idle_timeout: Duration::from_secs(120),
             heartbeat_interval: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
         }
     }
 }

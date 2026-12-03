@@ -614,3 +614,83 @@ async fn a_pooled_session_survives_a_reset_plus_resume() {
     assert_port_closed(addr).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn cancel_after_a_resume_names_the_resumed_stream() {
+    // `RESUME` names a new stream (§4.8). When the downstream disappears
+    // mid-resume, the CANCEL must carry the RESUME id; repeating the original
+    // REQUEST id is ignored by the server, which then keeps pumping into the
+    // retention until its TTL expires.
+    let server = FakeServer::start(|connection| match connection {
+        0 => vec![Step::DropMidBody(
+            head(12),
+            vec![Bytes::from_static(b"first-")],
+        )],
+        1 => vec![Step::ResumeThenHold {
+            status: 200,
+            complete_head: Some(head(12)),
+            chunks: vec![Bytes::from_static(b"second")],
+        }],
+        _ => vec![],
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    // Read a prefix of the response, then hang up so the resumed stream is
+    // abandoned while the tunnel still holds it.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .expect("write request");
+    let mut prefix = vec![0u8; 4096];
+    let _ = stream.read(&mut prefix).await;
+    drop(stream);
+
+    // The fake server records the CANCEL it observed on the resumed
+    // connection; give the client time to emit it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !server.snapshot().cancels.is_empty() {
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let snapshot = server.snapshot();
+    let resume = snapshot.resumes.first().expect("a RESUME was sent");
+    let cancel = snapshot.cancels.first().expect("a CANCEL was sent");
+    assert_ne!(
+        cancel.request_id, snapshot.requests[0].request_id,
+        "CANCEL must not repeat the original REQUEST id: {snapshot:?}"
+    );
+    assert_eq!(
+        cancel.request_id, resume.request_id,
+        "CANCEL must name the resumed stream: {snapshot:?}"
+    );
+    assert!(cancel.keep_upstream, "{snapshot:?}");
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}

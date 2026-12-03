@@ -561,11 +561,20 @@ where
         }
     }
 
+    /// Reports an `ERROR` frame.
+    ///
+    /// Only an `ERROR` naming this stream (or `request_id == 0`, which is
+    /// connection-level) belongs to this exchange. Any other id means a frame
+    /// from a different exchange was consumed, so the session is closed
+    /// instead of being returned to idle with an unknown stream position.
     fn remote(&mut self, error: ErrorFrame) -> SessionError {
         if error.request_id == 0 {
             self.session.mark_unusable("connection-level error");
-        } else {
+        } else if error.request_id == self.request_id {
             self.session.mark_idle();
+        } else {
+            self.session
+                .mark_unusable("ERROR frame carries a foreign request id");
         }
         self.terminal = true;
         SessionError::Remote(error)

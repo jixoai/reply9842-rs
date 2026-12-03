@@ -73,6 +73,20 @@ pub enum Step {
     },
     /// Answer the next `RESUME` with `DELTA_MISS`.
     ResumeMiss,
+    /// Answer the next `RESUME` with `RESUME_INFO` plus chunks, then hold the
+    /// stream open until a `CANCEL` arrives.
+    ///
+    /// Used to assert which request id the client cancels: `RESUME` names a
+    /// new stream (§4.8), so a CANCEL repeating the original `REQUEST` id must
+    /// not be what this server considers in-flight.
+    ResumeThenHold {
+        /// Status reported in `RESUME_INFO`.
+        status: u16,
+        /// Head to send when `status == 0`.
+        complete_head: Option<ResponseHead>,
+        /// Plaintext replayed before waiting for the CANCEL.
+        chunks: Vec<Bytes>,
+    },
     /// Send this head and chunks, then abort the connection (RST) so the
     /// client observes an `Io` error rather than a clean EOF. This is the
     /// production resume trigger: a middlebox or reset peer.
@@ -413,6 +427,59 @@ async fn serve_connection(
                     .map_err(|error| std::io::Error::other(error.to_string()))?,
                 )
                 .await?;
+            }
+            Step::ResumeThenHold {
+                status,
+                complete_head,
+                chunks,
+            } => {
+                let resume = read_resume(&mut stream, &mut buffer, &log).await?;
+                let info = ResumeInfo {
+                    request_id: resume.request_id,
+                    status,
+                    flags: r9842_wire::ResumeInfoFlags::NONE,
+                    written: resume.from,
+                    headers: complete_head
+                        .as_ref()
+                        .map(|head| head.headers.clone())
+                        .unwrap_or_default(),
+                    upstream_error: String::new(),
+                };
+                write_frame(
+                    &mut stream,
+                    &info
+                        .to_frame()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                )
+                .await?;
+                if status == 0
+                    && let Some(mut head) = complete_head
+                {
+                    head.request_id = resume.request_id;
+                    write_frame(
+                        &mut stream,
+                        &head
+                            .to_frame()
+                            .map_err(|error| std::io::Error::other(error.to_string()))?,
+                    )
+                    .await?;
+                }
+                for chunk in chunks {
+                    write_frame(
+                        &mut stream,
+                        &ResponseChunk {
+                            request_id: resume.request_id,
+                            data: chunk,
+                        }
+                        .to_frame()
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                    )
+                    .await?;
+                }
+                // Deliberately no `RESPONSE_END`: the client is expected to
+                // abandon this stream through a downstream disconnect.
+                wait_for_cancel(&mut stream, &mut buffer, &log).await?;
+                return Ok(());
             }
             Step::ResetAfterHead(mut head) => {
                 let request = read_request(&mut stream, &mut buffer, &log).await?;

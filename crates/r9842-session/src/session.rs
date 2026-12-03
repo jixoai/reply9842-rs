@@ -48,6 +48,8 @@ pub struct Session<S> {
     head_timeout: Duration,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
+    /// Upper bound for one outbound frame (`write_all` + `flush`).
+    write_timeout: Duration,
     max_frame: u32,
     /// Last heartbeat nonce issued; wraps, only used to correlate PONGs.
     nonce: u64,
@@ -95,6 +97,7 @@ where
             head_timeout: cfg.head_timeout,
             idle_timeout: cfg.idle_timeout,
             heartbeat_interval: cfg.heartbeat_interval,
+            write_timeout: cfg.write_timeout,
             max_frame,
             nonce: 0,
             negotiated: Negotiated {
@@ -287,6 +290,7 @@ where
                 };
                 self.state = State::Idle;
                 if miss.request_id != spec.request_id {
+                    self.state = State::Unusable("DELTA_MISS carries a foreign request id");
                     return Err(SessionError::protocol(format!(
                         "DELTA_MISS request_id {} does not match REQUEST {}",
                         miss.request_id, spec.request_id
@@ -419,6 +423,7 @@ where
                 };
                 self.state = State::Idle;
                 if miss.request_id != spec.request_id {
+                    self.state = State::Unusable("DELTA_MISS carries a foreign request id");
                     return Err(SessionError::protocol(format!(
                         "DELTA_MISS request_id {} does not match RESUME {}",
                         miss.request_id, spec.request_id
@@ -635,11 +640,23 @@ where
 
     /// Records a request-level `ERROR` as recoverable (the connection returns
     /// to idle) and every other error as fatal for this session.
+    ///
+    /// Only an `ERROR` naming the exchange actually in flight may return the
+    /// session to idle (§4.7: "a request-level error ends that request; the
+    /// connection remains usable"). An `ERROR` with any other non-zero
+    /// `request_id` proves that a frame belonging to a different exchange was
+    /// consumed, so the stream is desynchronized and the session must be
+    /// closed.
     pub(crate) fn fail_exchange(&mut self, err: SessionError) -> SessionError {
         match &err {
-            SessionError::Remote(frame) if frame.request_id != 0 => {
-                self.state = State::Idle;
-            }
+            SessionError::Remote(frame) if frame.request_id != 0 => match self.state {
+                State::InFlight { request_id } if request_id == frame.request_id => {
+                    self.state = State::Idle;
+                }
+                _ => {
+                    self.state = State::Unusable("ERROR frame carries a foreign request id");
+                }
+            },
             SessionError::DeltaMiss { .. } | SessionError::ResumeMiss { .. } => {
                 self.state = State::Idle;
             }
@@ -762,6 +779,14 @@ where
     }
 
     /// Writes one frame through the reused outbound buffer.
+    ///
+    /// The session is marked `Unusable` for the whole write and restored
+    /// afterwards. `write_all` may have emitted a prefix of the frame when it
+    /// fails, and the future may also be cancelled mid-write by an outer
+    /// `select!`; either way the frame stream is desynchronized from that
+    /// point on. Because the state is *already* `Unusable` when the await
+    /// starts, a dropped future cannot leave a half-written frame behind a
+    /// session that still claims to be `Idle`.
     async fn write_frame(&mut self, frame: &Frame) -> Result<(), SessionError> {
         if frame.payload_len() > self.max_frame as usize {
             return Err(SessionError::protocol(format!(
@@ -774,9 +799,29 @@ where
         frame
             .encode_into(&mut self.write_buf)
             .map_err(SessionError::encode)?;
-        self.stream.write_all(&self.write_buf).await?;
-        self.stream.flush().await?;
-        Ok(())
+        let state_before = self.state;
+        self.state = State::Unusable("a frame write is in progress or failed");
+        // A peer that stops reading (TCP zero window, QUIC flow control, a
+        // wedged proxy) would otherwise park `write_all` forever, and the
+        // heartbeat path would never return to the read loop, so
+        // `idle_timeout` could not fire. `WIRE_WRITE_TIMEOUT` bounds one frame.
+        let write_timeout = self.write_timeout;
+        let write = async {
+            self.stream.write_all(&self.write_buf).await?;
+            self.stream.flush().await
+        };
+        match timeout(write_timeout, write).await {
+            Ok(Ok(())) => {
+                self.state = state_before;
+                Ok(())
+            }
+            // A prefix of the frame may already be on the wire; the session
+            // must stay unusable for every later operation.
+            Ok(Err(err)) => Err(SessionError::Io(err)),
+            Err(_) => Err(SessionError::Timeouts {
+                phase: "frame write",
+            }),
+        }
     }
 
     fn decode_limits(&self) -> DecodeLimits {
@@ -804,5 +849,391 @@ impl<S> Session<S> {
     /// Marks the session unusable after a reader was dropped early.
     pub(crate) fn mark_unusable_dropped(&mut self) {
         self.state = State::Unusable("response reader dropped before the response ended");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Deterministic state-machine tests over a scripted in-memory stream.
+    //!
+    //! They assert the rule from the crate-level cancellation-safety notes:
+    //! a failed write, a foreign `ERROR`/`DELTA_MISS`, or an interrupted
+    //! exchange must leave the session `Unusable`, never `Idle` with an
+    //! unknown frame position.
+
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use r9842_wire::{
+        AuthMode, DEFAULT_MAX_REQUEST_BYTES, DeltaMiss, EncodePayload, ErrorCode, ErrorFrame,
+        Frame, Headers, RequestEncoding, RequestFlags, ResponseEncoding, ResumeFlags,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+    use crate::types::{Negotiated, ResumeSpec};
+
+    /// Scripted duplex stream: inbound frames, recorded outbound bytes, and
+    /// injectable write failures.
+    #[derive(Debug)]
+    struct MockStream {
+        inbound: Vec<u8>,
+        written: Vec<u8>,
+        /// Remaining byte budget for writes; `None` = unlimited.
+        write_budget: Option<usize>,
+        /// Whether `flush` fails (a write that never completes on the wire).
+        fail_flush: bool,
+        /// Allow this many successful writes, then keep `poll_write`
+        /// `Pending` forever (a peer that stopped reading: TCP zero window).
+        /// `Some(0)` stalls the very first write.
+        stall_writes_after: Option<usize>,
+        /// Whether `poll_read` stays `Pending` forever (a silent peer).
+        stall_reads: bool,
+    }
+
+    impl MockStream {
+        fn with_inbound(frames: &[Frame]) -> Self {
+            let mut inbound = Vec::new();
+            for frame in frames {
+                inbound.extend_from_slice(&frame.encode().expect("encode test frame"));
+            }
+            Self {
+                inbound,
+                written: Vec::new(),
+                write_budget: None,
+                fail_flush: false,
+                stall_writes_after: None,
+                stall_reads: false,
+            }
+        }
+
+        fn failing_writes() -> Self {
+            Self {
+                inbound: Vec::new(),
+                written: Vec::new(),
+                write_budget: Some(0),
+                fail_flush: false,
+                stall_writes_after: None,
+                stall_reads: false,
+            }
+        }
+
+        /// A peer that reads nothing (writes stay pending) and says nothing.
+        fn wedged() -> Self {
+            Self {
+                inbound: Vec::new(),
+                written: Vec::new(),
+                write_budget: None,
+                fail_flush: false,
+                stall_writes_after: Some(0),
+                stall_reads: true,
+            }
+        }
+    }
+
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.stall_reads {
+                return Poll::Pending;
+            }
+            if self.inbound.is_empty() {
+                // EOF: the session reports ConnectionClosed.
+                return Poll::Ready(Ok(()));
+            }
+            let take = buf.remaining().min(self.inbound.len());
+            let rest = self.inbound.split_off(take);
+            let head = std::mem::replace(&mut self.inbound, rest);
+            buf.put_slice(&head);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(remaining_writes) = self.stall_writes_after {
+                if remaining_writes == 0 {
+                    return Poll::Pending;
+                }
+                self.stall_writes_after = Some(remaining_writes - 1);
+            }
+            match self.write_budget {
+                Some(0) => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock stream refuses writes",
+                ))),
+                Some(remaining) => {
+                    let take = remaining.min(bytes.len());
+                    self.written.extend_from_slice(&bytes[..take]);
+                    self.write_budget = Some(remaining - take);
+                    Poll::Ready(Ok(take))
+                }
+                None => {
+                    self.written.extend_from_slice(bytes);
+                    Poll::Ready(Ok(bytes.len()))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.fail_flush {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mock flush never completes",
+                )));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn session_over(stream: MockStream, features: Feature) -> Session<MockStream> {
+        Session {
+            stream,
+            read_buf: BytesMut::with_capacity(64 * 1024),
+            write_buf: Vec::with_capacity(4 * 1024),
+            state: State::Idle,
+            head_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(120),
+            heartbeat_interval: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
+            max_frame: DEFAULT_MAX_FRAME,
+            nonce: 0,
+            negotiated: Negotiated {
+                features,
+                max_frame: DEFAULT_MAX_FRAME,
+                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+                resume_ttl_secs: 600,
+                auth_mode: AuthMode::Anonymous,
+            },
+            server_name: "mock".to_owned(),
+        }
+    }
+
+    fn request_spec(id: u64) -> RequestSpec {
+        RequestSpec {
+            request_id: id,
+            idem_key: [0x11; 32],
+            result_id: [0x22; 32],
+            base_id: None,
+            encoding: RequestEncoding::Identity,
+            method: "GET".to_owned(),
+            path: "/sse".to_owned(),
+            headers: Headers::new(),
+            body: bytes::Bytes::new(),
+            flags: RequestFlags::NONE,
+        }
+    }
+
+    fn resume_spec(id: u64) -> ResumeSpec {
+        ResumeSpec {
+            request_id: id,
+            idem_key: [0x11; 32],
+            from: 0,
+            event_id: String::new(),
+            flags: ResumeFlags::NONE,
+        }
+    }
+
+    /// Asserts the session is closed for every later operation.
+    async fn assert_unusable(session: &mut Session<MockStream>, expected: &str) {
+        match session.request(request_spec(90)).await {
+            Err(SessionError::Unusable(_)) => {}
+            other => panic!("expected Unusable({expected}), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_write_leaves_the_session_unusable() {
+        let mut session = session_over(MockStream::failing_writes(), Feature::NONE);
+        let error = session.cancel(7, true).await.expect_err("write must fail");
+        assert!(matches!(error, SessionError::Io(_)), "{error:?}");
+        // A later request must be refused, not queued behind a partial frame.
+        assert_unusable(&mut session, "cancel write failure").await;
+        // `ping` must refuse too (it checks the same state).
+        assert!(matches!(
+            session.ping(1).await,
+            Err(SessionError::Unusable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_after_a_prefix_keeps_the_session_unusable() {
+        let mut stream = MockStream::with_inbound(&[]);
+        // Allow one byte of the CANCEL frame, then fail: a half frame is on
+        // the wire, so the session can never be reused.
+        stream.write_budget = Some(1);
+        let mut session = session_over(stream, Feature::NONE);
+        let error = session.cancel(7, true).await.expect_err("write must fail");
+        assert!(matches!(error, SessionError::Io(_)), "{error:?}");
+        assert_unusable(&mut session, "partial write").await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_keeps_the_session_unusable() {
+        let mut stream = MockStream::with_inbound(&[]);
+        stream.fail_flush = true;
+        let mut session = session_over(stream, Feature::NONE);
+        let error = session.ping(5).await.expect_err("flush must fail");
+        assert!(matches!(error, SessionError::Io(_)), "{error:?}");
+        assert_unusable(&mut session, "flush failure").await;
+    }
+
+    #[tokio::test]
+    async fn an_error_for_a_foreign_request_id_closes_the_session() {
+        // The server answers REQUEST 7 with an ERROR naming request 9: a frame
+        // from another exchange was consumed, so idle is not safe.
+        let error_frame = ErrorFrame::new(9, ErrorCode::BadFrame, "foreign".to_owned())
+            .to_frame()
+            .expect("error frame");
+        let mut session = session_over(MockStream::with_inbound(&[error_frame]), Feature::NONE);
+        let error = session
+            .request(request_spec(7))
+            .await
+            .expect_err("foreign ERROR");
+        assert!(matches!(error, SessionError::Remote(_)), "{error:?}");
+        assert_unusable(&mut session, "foreign ERROR").await;
+    }
+
+    #[tokio::test]
+    async fn an_error_for_the_in_flight_request_returns_the_session_to_idle() {
+        // Control case: the ERROR names the exchange in flight, so §4.7 lets
+        // the connection carry another request.
+        let error_frame = ErrorFrame::new(7, ErrorCode::InvalidRequest, "bad".to_owned())
+            .to_frame()
+            .expect("error frame");
+        let head = ResponseHead {
+            request_id: 8,
+            status: 200,
+            flags: r9842_wire::ResponseFlags::NONE,
+            encoding: ResponseEncoding::Identity,
+            body_len: 0,
+            headers: Headers::new(),
+        }
+        .to_frame()
+        .expect("head frame");
+        let end = r9842_wire::ResponseEnd {
+            request_id: 8,
+            body_written: 0,
+        }
+        .to_frame()
+        .expect("end frame");
+        let mut session = session_over(
+            MockStream::with_inbound(&[error_frame, head, end]),
+            Feature::NONE,
+        );
+        let error = session
+            .request(request_spec(7))
+            .await
+            .expect_err("request-level ERROR");
+        assert!(matches!(error, SessionError::Remote(_)), "{error:?}");
+        // The next request must go through (no Unusable).
+        let _reader = session
+            .request(request_spec(8))
+            .await
+            .expect("second request");
+    }
+
+    #[tokio::test]
+    async fn a_delta_miss_for_a_foreign_request_id_closes_the_session() {
+        let miss = DeltaMiss { request_id: 999 }
+            .to_frame()
+            .expect("miss frame");
+        let mut session = session_over(MockStream::with_inbound(&[miss]), Feature::NONE);
+        let error = session
+            .request(request_spec(7))
+            .await
+            .expect_err("foreign DELTA_MISS");
+        assert!(matches!(error, SessionError::Protocol(_)), "{error:?}");
+        assert_unusable(&mut session, "foreign DELTA_MISS").await;
+    }
+
+    #[tokio::test]
+    async fn a_delta_miss_for_a_foreign_resume_id_closes_the_session() {
+        let miss = DeltaMiss { request_id: 999 }
+            .to_frame()
+            .expect("miss frame");
+        let mut session = session_over(MockStream::with_inbound(&[miss]), Feature::RESUME);
+        let error = match session.resume(resume_spec(7)).await {
+            Err(error) => error,
+            Ok(_) => panic!("a foreign DELTA_MISS must fail the resume"),
+        };
+        assert!(matches!(error, SessionError::Protocol(_)), "{error:?}");
+        assert_unusable(&mut session, "foreign resume DELTA_MISS").await;
+    }
+
+    /// A session whose write timeout is short enough for tests.
+    fn with_write_timeout(
+        mut session: Session<MockStream>,
+        write_timeout: Duration,
+    ) -> Session<MockStream> {
+        session.write_timeout = write_timeout;
+        session
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_times_out_instead_of_parking_forever() {
+        // The peer stops reading: `poll_write` stays Pending, so without the
+        // deadline `cancel` would hang forever.
+        let mut session = with_write_timeout(
+            session_over(MockStream::wedged(), Feature::NONE),
+            Duration::from_millis(50),
+        );
+        let error = session
+            .cancel(7, true)
+            .await
+            .expect_err("a stalled write must time out");
+        match error {
+            SessionError::Timeouts { phase } => assert_eq!(phase, "frame write"),
+            other => panic!("expected Timeouts(frame write), got {other:?}"),
+        }
+        assert_unusable(&mut session, "stalled write").await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_heartbeat_write_cannot_park_the_read_loop() {
+        // The regression this batch exists for: a server PING arrives while
+        // the peer also stopped reading, so answering it must not block the
+        // read loop past the write deadline. The first write (the client's
+        // own PING) succeeds; the PONG answer then stalls. Before the fix this
+        // hung forever because nothing bounded the PONG write.
+        let ping = r9842_wire::Ping { nonce: 0x1234 }
+            .to_frame()
+            .expect("ping frame");
+        let mut stream = MockStream::with_inbound(&[ping]);
+        stream.stall_writes_after = Some(1);
+        let mut session = with_write_timeout(
+            session_over(stream, Feature::NONE),
+            Duration::from_millis(50),
+        );
+        let error = session
+            .ping(7)
+            .await
+            .expect_err("the PONG write must be bounded");
+        assert!(
+            matches!(error, SessionError::Timeouts { phase } if phase == "frame write"),
+            "{error:?}"
+        );
+        assert_unusable(&mut session, "stalled pong").await;
+    }
+
+    #[tokio::test]
+    async fn the_write_deadline_does_not_affect_a_live_peer() {
+        // Sanity: a live peer that answers the PING normally must not be
+        // affected by the new bound.
+        let pong = r9842_wire::Pong { nonce: 7 }.to_frame().expect("pong");
+        let mut session = session_over(MockStream::with_inbound(&[pong]), Feature::NONE);
+        assert_eq!(session.ping(7).await.expect("ping succeeds"), 7);
     }
 }
