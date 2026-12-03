@@ -175,10 +175,14 @@ async fn identity_response_streams_chunks_until_end() {
     assert_eq!(reader.plaintext_written(), body.len() as u64);
     drop(reader);
 
-    // The session returns to idle and can carry another request.
+    // The session returns to idle and can carry another request. The fake
+    // server has closed by now, so this request fails before reaching the
+    // wire; which error surfaces depends on how the local close raced the
+    // write — a clean FIN reads as EOF, a reset as `Io` (same flake class as
+    // tests/resume.rs, seen on the macOS self-hosted runner 2026-12-03).
     assert!(matches!(
         session.request(spec(REQ_ID + 1)).await,
-        Err(SessionError::ConnectionClosed | SessionError::Unusable(_))
+        Err(SessionError::ConnectionClosed | SessionError::Io(_))
     ));
     server.finish().await;
 }
@@ -499,10 +503,11 @@ async fn request_error_is_remote_and_session_stays_idle() {
         other => panic!("expected Remote, got {other:?}"),
     }
     // A request-level ERROR returns the session to idle: a second request
-    // is accepted (and then fails on a closed connection).
+    // is accepted (and then fails on a closed connection — EOF or `Io`,
+    // whichever way the peer's close races the write).
     assert!(matches!(
         session.request(spec(REQ_ID + 1)).await,
-        Err(SessionError::ConnectionClosed)
+        Err(SessionError::ConnectionClosed | SessionError::Io(_))
     ));
     server.finish().await;
 }
