@@ -270,7 +270,7 @@ async fn resume_delta_miss_is_reported_as_resume_miss() {
         other => panic!("expected ResumeMiss, got {other:?}"),
     }
     // The session is idle again: a full request may follow.
-    let mut request = RequestSpec {
+    let request = RequestSpec {
         request_id: REQ_ID + 1,
         idem_key: [0x11; 32],
         result_id: [0x22; 32],
