@@ -818,13 +818,17 @@ impl Engine {
                     return Exchange::Completed { clean: false };
                 }
                 ResumeStep::Gone => {
-                    let _ = lease.session.cancel(request_id, true).await;
+                    // `RESUME` opened a *new* stream (§4.8) and the server's
+                    // in-flight entry is now named by `resume_id`; cancelling
+                    // the original id would be ignored and the server would
+                    // keep pumping into the retention.
+                    let _ = lease.session.cancel(resume_id, true).await;
                     lease.release(false);
                     record.down_raw = down_raw.load(Ordering::SeqCst);
                     return Exchange::DownstreamGone;
                 }
                 ResumeStep::Failed { error, event_id } => {
-                    let _ = lease.session.cancel(request_id, true).await;
+                    let _ = lease.session.cancel(resume_id, true).await;
                     lease.release(false);
                     cursor = event_id;
                     if !error.is_resumable() {
@@ -834,7 +838,7 @@ impl Engine {
                     continue;
                 }
                 ResumeStep::Miss => {
-                    let _ = lease.session.cancel(request_id, false).await;
+                    let _ = lease.session.cancel(resume_id, false).await;
                     lease.release(false);
                     self.sink.emit(Event::DeltaMiss {
                         request_id,
@@ -844,7 +848,7 @@ impl Engine {
                     return Exchange::Failed(SessionError::ResumeMiss { request_id }, offset);
                 }
                 ResumeStep::HeadFailed(error) => {
-                    let _ = lease.session.cancel(request_id, false).await;
+                    let _ = lease.session.cancel(resume_id, false).await;
                     lease.release(false);
                     last_error = error;
                     continue;
