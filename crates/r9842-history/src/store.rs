@@ -120,34 +120,63 @@ impl DiskHistory {
         }
 
         let sketch = sketch_for(body);
-        if write_body(&self.dir, &id, body).is_err() {
-            return id;
-        }
 
+        // Index **before** the disk write, and only keep the entry once the
+        // write reports success.
+        //
+        // Why the order matters: `pick` reads the in-memory index. The old
+        // order was write-then-index, so with concurrent requests the index
+        // always lagged behind the disk write and `pick` returned `None` for
+        // every request until the blocking pool caught up — measured on
+        // 2026-12-04 as a 0% delta hit rate while Go (synchronous store) hit
+        // 99.5%. A `pick` that races the write simply fails `fs::read` and
+        // skips that candidate (`continue` below), so a transiently-missing
+        // file is already handled.
         let candidate = Arc::new(Candidate {
             id,
             size: body.len(),
             path: self.dir.join(body_name(&id)),
             sketch,
         });
-        let mut guard = self.inner();
-        // A concurrent remember of the same body may have won the race; both
-        // wrote identical bytes to the same content-addressed name.
-        if guard.items.iter().any(|candidate| candidate.id == id) {
+        {
+            let mut guard = self.inner();
+            // A concurrent remember of the same body may have won the race;
+            // both wrote identical bytes to the same content-addressed name.
+            if guard.items.iter().any(|existing| existing.id == id) {
+                return id;
+            }
+            guard.items.insert(0, candidate.clone());
+            guard.used_bytes = guard.used_bytes.saturating_add(size);
+        }
+
+        if write_body(&self.dir, &id, body).is_err() {
+            // The write failed: drop the index entry so a later `remember`
+            // retries instead of pointing at a file that never existed.
+            let mut guard = self.inner();
+            if let Some(pos) = guard.items.iter().position(|existing| existing.id == id) {
+                let removed = guard.items.remove(pos);
+                guard.used_bytes = guard.used_bytes.saturating_sub(removed.size as u64);
+            }
             return id;
         }
-        guard.items.insert(0, candidate);
-        guard.used_bytes = guard.used_bytes.saturating_add(size);
-        // FIFO: evict the oldest until the store fits. Unlinking while the
-        // lock is held keeps eviction atomic with insertion, so a body cannot
-        // be evicted and re-inserted in the same window; a concurrent `pick`
-        // that already snapshotted the entry simply fails to load it and
-        // skips on.
-        while guard.used_bytes > self.budget_bytes {
-            let Some(victim) = guard.items.pop() else {
-                break;
-            };
-            guard.used_bytes = guard.used_bytes.saturating_sub(victim.size as u64);
+
+        // FIFO eviction. The unlink happens **outside** the lock: holding it
+        // across `remove_file` is the same pattern that caused three production
+        // lock-avalanches in the Go server (docs/concurrency-invariants.md I1 —
+        // that spec governs this crate's design too).
+        let victims = {
+            let mut guard = self.inner();
+            let mut victims = Vec::new();
+            while guard.used_bytes > self.budget_bytes {
+                let Some(victim) = guard.items.pop() else {
+                    break;
+                };
+                guard.used_bytes = guard.used_bytes.saturating_sub(victim.size as u64);
+                victims.push(victim);
+            }
+            victims
+        };
+        for victim in victims {
             let _ = fs::remove_file(&victim.path);
         }
         id

@@ -89,7 +89,6 @@ impl Client {
             sink: Arc::clone(&sink),
             history,
             request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            remembered: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let join = tokio::spawn(async move {
@@ -226,7 +225,6 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
                     sink,
                     history,
                     request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-                    remembered: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 });
                 // The listener owns its own shutdown channel; `spawn` keeps
                 // driving `serve` until it returns, so the bounded drain in

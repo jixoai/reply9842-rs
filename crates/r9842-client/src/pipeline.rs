@@ -109,16 +109,6 @@ pub struct Engine {
     /// on one connection, but the event/record contract promises a
     /// process-wide unique id, so both shares come from one counter.
     pub(crate) request_ids: Arc<AtomicU64>,
-    /// Bodies already queued (or stored) as delta bases.
-    ///
-    /// `remember` used to spawn one blocking task per request. With 10-way
-    /// concurrency that is thousands of tasks against tokio's 512-thread
-    /// blocking pool, so the write queue fell behind the request rate and
-    /// `pick` never found a base (measured 2026-12-04: 7921 requests wrote
-    /// exactly 1 body file, delta hit rate 0%, while Go — which stores
-    /// synchronously — hit 99.5%). Dedup by body hash keeps one queue entry
-    /// per distinct body.
-    pub(crate) remembered: Arc<std::sync::Mutex<std::collections::HashSet<BaseId>>>,
 }
 
 impl Engine {
@@ -994,26 +984,15 @@ impl Engine {
         let Some(history) = self.history.as_ref().cloned() else {
             return;
         };
-        // Dedup by content hash before touching the blocking pool: without
-        // this, every completed request queued its own `spawn_blocking`, so a
-        // 10-way run put thousands of identical writes behind each other and
-        // the store never caught up (delta hit rate stayed at 0%).
-        let id = BaseId::hash(&plan.request.body);
-        {
-            let mut seen = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.insert(id) {
-                return; // already queued or stored
-            }
-        }
+        // `DiskHistory::remember` is already idempotent: it hashes the body and
+        // returns early when that id is in its index. Deduping here on top of
+        // that was a mistake — the earlier version inserted the id into a
+        // `HashSet` *before* the write was attempted and never removed it, so a
+        // missed write was never retried by later requests for the same body.
+        // Content-addressed storage plus the store's own idempotency is enough;
+        // the extra queue traffic is what the store was built to absorb.
         let body = plan.request.body.clone();
-        let remembered = Arc::clone(&self.remembered);
-        drop(tokio::task::spawn_blocking(move || {
-            history.remember(&body);
-            // On a successful store the id stays in `remembered` (the history
-            // index now owns it). On failure, drop it so a later request can
-            // retry instead of being skipped forever.
-            let _ = remembered; // keep the handle alive; no removal needed
-        }));
+        drop(tokio::task::spawn_blocking(move || history.remember(&body)));
     }
 
     async fn fail(

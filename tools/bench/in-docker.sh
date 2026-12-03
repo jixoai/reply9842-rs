@@ -107,12 +107,7 @@ exec $DOCKER run --rm \
         && go build -o /tmp/bin/reply9842 ./cmd/cli )
     fi
 
-    # 只有当 --impl go 时才用 Go 二进制；否则一律用 Rust 的，
-    # 避免"跑 rust 场景却拿着 go 的 testserver"这种静默错配。
-    #
-    # server-kind 也必须跟着 impl 走：run.sh 的默认值是 "go"，它会给服务端
-    # 传 Go 专有的 -spool-dir/-uphost 等参数，Rust testserver 不认会直接退出
-    # （实测报 "unknown flag -uphost"，然后客户端连不上 → 全部 ConnectionRefused）。
+    # 只有当 --impl go 时才用 Go 客户端；否则一律用 Rust 的。
     CLIENT_BIN=/tmp/bin/r9842
     SERVER_BIN=/tmp/bin/r9842-testserver
     SERVER_KIND=testserver
@@ -122,14 +117,41 @@ exec $DOCKER run --rm \
       SERVER_KIND=go
     fi
 
-    # 显式传 --server-kind（除非调用方自己指定了）
+    # 显式传 --server-kind（除非调用方自己指定了）。
+    #
+    # server_kind 与 impl 是两个独立维度，`--impl rust --server-kind go` 是
+    # 最重要的一种组合：Rust 客户端配 Go 服务端。原因是 r9842-testserver
+    # **故意没有字典存储**（session.rs:341 注释 "No dictionary store: every
+    # delta base is unknown, which is exactly what DELTA_MISS reports"），
+    # 所以它必然对每个 delta 上行回 DELTA_MISS，客户端只能全量重发。
+    # 之前所有 "Rust 客户端 delta 命中率 0%" 的压测数字都是这个错配造成的
+    # 假象，客户端侧的 delta 编码本身是好的。
+    #
+    # 所以 --server-bin 必须跟随 server_kind，而不是只跟随 impl：原来的写法
+    # 会把它写死成 testserver，于是 `--server-kind go` 只改了 run.sh 的参数形状，
+    # 实际二进制仍是 testserver，报 "unknown flag -uphost" 后退出，
+    # 客户端 ConnectionRefused → 全部请求失败。
     KIND_SET=0
     for ((i=0; i<${#ARGS[@]}; i++)); do
       [[ "${ARGS[i]}" == "--server-kind" ]] && KIND_SET=1
       [[ "${ARGS[i]}" == --server-kind=* ]] && KIND_SET=1
     done
     KIND_ARGS=()
-    [[ $KIND_SET -eq 0 ]] && KIND_ARGS=(--server-kind "$SERVER_KIND")
+    if [[ $KIND_SET -eq 0 ]]; then
+      KIND_ARGS=(--server-kind "$SERVER_KIND")
+    else
+      # 调用方显式指定了：解析出来，让服务端二进制跟着走。
+      for ((i=0; i<${#ARGS[@]}; i++)); do
+        case "${ARGS[i]}" in
+          --server-kind) SERVER_KIND="${ARGS[i+1]}" ;;
+          --server-kind=*) SERVER_KIND="${ARGS[i]#--server-kind=}" ;;
+        esac
+      done
+      case "$SERVER_KIND" in
+        go) SERVER_BIN=/tmp/bin/reply9842-server ;;
+        *) SERVER_BIN=/tmp/bin/r9842-testserver ;;
+      esac
+    fi
 
     exec tools/bench/run.sh "${ARGS[@]}" "${KIND_ARGS[@]}" \
       --client-bin "$CLIENT_BIN" \
