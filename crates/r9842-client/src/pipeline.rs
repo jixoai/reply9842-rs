@@ -61,7 +61,9 @@ use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, FeatureSwitch};
-use crate::error::{ClientError, SessionError, SessionErrorExt, StreamError};
+use crate::error::{
+    ClientError, SessionError, SessionErrorExt, StreamError, retryable_before_head,
+};
 use crate::events::{Event, EventSink, Record, unix_millis};
 use crate::idem::{IdemMaterial, derive};
 use crate::normalize::NormalizedRequest;
@@ -469,13 +471,13 @@ impl Engine {
         }
     }
 
+    /// Whether a failure observed before the response head may be retried on
+    /// another route.
+    ///
+    /// Delegates to [`retryable_before_head`] so the retry and resume
+    /// decisions cannot drift apart.
     fn fail_before_head_is_retryable(&self, error: &SessionError) -> bool {
-        !matches!(
-            error,
-            SessionError::AuthFailed
-                | SessionError::UnsupportedFeature(_)
-                | SessionError::SessionBusy
-        )
+        retryable_before_head(error)
     }
 
     #[allow(clippy::too_many_arguments)]

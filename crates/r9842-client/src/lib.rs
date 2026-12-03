@@ -53,7 +53,7 @@ pub mod target;
 pub mod tunnel;
 
 pub use config::{Config, FeaturePolicy, FeatureSwitch, RouteConfig, RouteTarget, TransportKind};
-pub use error::{ClientError, SessionError, StreamError};
+pub use error::{ClientError, SessionError, StreamError, retryable_before_head};
 pub use events::{Event, EventSink, NoopSink, Record};
 pub use idem::SELECTED_HEADERS;
 pub use normalize::{MAX_REQUEST_BODY, NormalizedRequest, Normalizer, Rejection};
