@@ -48,6 +48,8 @@ pub struct Session<S> {
     head_timeout: Duration,
     idle_timeout: Duration,
     heartbeat_interval: Duration,
+    /// Upper bound for one outbound frame (`write_all` + `flush`).
+    write_timeout: Duration,
     max_frame: u32,
     /// Last heartbeat nonce issued; wraps, only used to correlate PONGs.
     nonce: u64,
@@ -95,6 +97,7 @@ where
             head_timeout: cfg.head_timeout,
             idle_timeout: cfg.idle_timeout,
             heartbeat_interval: cfg.heartbeat_interval,
+            write_timeout: cfg.write_timeout,
             max_frame,
             nonce: 0,
             negotiated: Negotiated {
@@ -798,16 +801,27 @@ where
             .map_err(SessionError::encode)?;
         let state_before = self.state;
         self.state = State::Unusable("a frame write is in progress or failed");
-        if let Err(err) = self.stream.write_all(&self.write_buf).await {
+        // A peer that stops reading (TCP zero window, QUIC flow control, a
+        // wedged proxy) would otherwise park `write_all` forever, and the
+        // heartbeat path would never return to the read loop, so
+        // `idle_timeout` could not fire. `WIRE_WRITE_TIMEOUT` bounds one frame.
+        let write_timeout = self.write_timeout;
+        let write = async {
+            self.stream.write_all(&self.write_buf).await?;
+            self.stream.flush().await
+        };
+        match timeout(write_timeout, write).await {
+            Ok(Ok(())) => {
+                self.state = state_before;
+                Ok(())
+            }
             // A prefix of the frame may already be on the wire; the session
             // must stay unusable for every later operation.
-            return Err(SessionError::Io(err));
+            Ok(Err(err)) => Err(SessionError::Io(err)),
+            Err(_) => Err(SessionError::Timeouts {
+                phase: "frame write",
+            }),
         }
-        if let Err(err) = self.stream.flush().await {
-            return Err(SessionError::Io(err));
-        }
-        self.state = state_before;
-        Ok(())
     }
 
     fn decode_limits(&self) -> DecodeLimits {
@@ -870,6 +884,12 @@ mod tests {
         write_budget: Option<usize>,
         /// Whether `flush` fails (a write that never completes on the wire).
         fail_flush: bool,
+        /// Allow this many successful writes, then keep `poll_write`
+        /// `Pending` forever (a peer that stopped reading: TCP zero window).
+        /// `Some(0)` stalls the very first write.
+        stall_writes_after: Option<usize>,
+        /// Whether `poll_read` stays `Pending` forever (a silent peer).
+        stall_reads: bool,
     }
 
     impl MockStream {
@@ -883,6 +903,8 @@ mod tests {
                 written: Vec::new(),
                 write_budget: None,
                 fail_flush: false,
+                stall_writes_after: None,
+                stall_reads: false,
             }
         }
 
@@ -892,6 +914,20 @@ mod tests {
                 written: Vec::new(),
                 write_budget: Some(0),
                 fail_flush: false,
+                stall_writes_after: None,
+                stall_reads: false,
+            }
+        }
+
+        /// A peer that reads nothing (writes stay pending) and says nothing.
+        fn wedged() -> Self {
+            Self {
+                inbound: Vec::new(),
+                written: Vec::new(),
+                write_budget: None,
+                fail_flush: false,
+                stall_writes_after: Some(0),
+                stall_reads: true,
             }
         }
     }
@@ -902,6 +938,9 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            if self.stall_reads {
+                return Poll::Pending;
+            }
             if self.inbound.is_empty() {
                 // EOF: the session reports ConnectionClosed.
                 return Poll::Ready(Ok(()));
@@ -920,6 +959,12 @@ mod tests {
             _cx: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if let Some(remaining_writes) = self.stall_writes_after {
+                if remaining_writes == 0 {
+                    return Poll::Pending;
+                }
+                self.stall_writes_after = Some(remaining_writes - 1);
+            }
             match self.write_budget {
                 Some(0) => Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -962,6 +1007,7 @@ mod tests {
             head_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(120),
             heartbeat_interval: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
             max_frame: DEFAULT_MAX_FRAME,
             nonce: 0,
             negotiated: Negotiated {
@@ -1125,5 +1171,69 @@ mod tests {
         };
         assert!(matches!(error, SessionError::Protocol(_)), "{error:?}");
         assert_unusable(&mut session, "foreign resume DELTA_MISS").await;
+    }
+
+    /// A session whose write timeout is short enough for tests.
+    fn with_write_timeout(
+        mut session: Session<MockStream>,
+        write_timeout: Duration,
+    ) -> Session<MockStream> {
+        session.write_timeout = write_timeout;
+        session
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_times_out_instead_of_parking_forever() {
+        // The peer stops reading: `poll_write` stays Pending, so without the
+        // deadline `cancel` would hang forever.
+        let mut session = with_write_timeout(
+            session_over(MockStream::wedged(), Feature::NONE),
+            Duration::from_millis(50),
+        );
+        let error = session
+            .cancel(7, true)
+            .await
+            .expect_err("a stalled write must time out");
+        match error {
+            SessionError::Timeouts { phase } => assert_eq!(phase, "frame write"),
+            other => panic!("expected Timeouts(frame write), got {other:?}"),
+        }
+        assert_unusable(&mut session, "stalled write").await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_heartbeat_write_cannot_park_the_read_loop() {
+        // The regression this batch exists for: a server PING arrives while
+        // the peer also stopped reading, so answering it must not block the
+        // read loop past the write deadline. The first write (the client's
+        // own PING) succeeds; the PONG answer then stalls. Before the fix this
+        // hung forever because nothing bounded the PONG write.
+        let ping = r9842_wire::Ping { nonce: 0x1234 }
+            .to_frame()
+            .expect("ping frame");
+        let mut stream = MockStream::with_inbound(&[ping]);
+        stream.stall_writes_after = Some(1);
+        let mut session = with_write_timeout(
+            session_over(stream, Feature::NONE),
+            Duration::from_millis(50),
+        );
+        let error = session
+            .ping(7)
+            .await
+            .expect_err("the PONG write must be bounded");
+        assert!(
+            matches!(error, SessionError::Timeouts { phase } if phase == "frame write"),
+            "{error:?}"
+        );
+        assert_unusable(&mut session, "stalled pong").await;
+    }
+
+    #[tokio::test]
+    async fn the_write_deadline_does_not_affect_a_live_peer() {
+        // Sanity: a live peer that answers the PING normally must not be
+        // affected by the new bound.
+        let pong = r9842_wire::Pong { nonce: 7 }.to_frame().expect("pong");
+        let mut session = session_over(MockStream::with_inbound(&[pong]), Feature::NONE);
+        assert_eq!(session.ping(7).await.expect("ping succeeds"), 7);
     }
 }
