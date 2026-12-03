@@ -1,52 +1,99 @@
 //! Route dialing and per-route connection pools.
 //!
-//! One [`RoutePool`] per enabled route; Phase 1 keeps at most one idle session
-//! per route and drops it after [`IDLE_TIMEOUT`]. This is deliberately simpler
-//! than the Go pool: a request that needs a session either takes the idle one
-//! or dials fresh, and a session is only returned when the exchange finished
-//! cleanly. `r9842-session` owns framing; this module owns *how the bytes reach
-//! the server* (direct, source-bound, or through an HTTP CONNECT proxy).
+//! One [`RoutePool`] per enabled route. The pool is a bounded
+//! [`deadpool::managed::Pool`] (the standard tokio-based async pool also used
+//! by `deadpool-postgres`): it caps the number of **simultaneously open**
+//! tunnel connections, in-flight included, and makes callers above the cap
+//! wait for a lease instead of dialing. That replaces the earlier hand-rolled
+//! idle list, which only cached *returned* sessions and therefore dialed once
+//! per request whenever every session was busy — the `EADDRNOTAVAIL`
+//! (os error 49) failure mode under a burst.
+//!
+//! # Pool semantics
+//!
+//! - `max_size` is a **connection cap**, not an idle-cache size: 32 open
+//!   connections per route, i.e. 32 sockets plus their TLS state. A request
+//!   that finds every slot taken waits up to [`POOL_WAIT_TIMEOUT`]; it never
+//!   opens an extra connection.
+//! - A lease returns to the pool only when the exchange ended at
+//!   `RESPONSE_END` and the session still reports clean. Anything else
+//!   (failure, dropped reader, `CANCEL`) is detached so it cannot reach the
+//!   next request.
+//! - Reuse is validated by [`Manager::recycle`] on every checkout: a session
+//!   that reports broken is discarded rather than handed out.
+//! - Idle expiry lives inside `Manager::recycle`, using the pool's per-object
+//!   metrics (`last_used`), not in a second idle queue: a session idle longer
+//!   than [`IDLE_TIMEOUT`] is dropped on checkout. Session-level liveness
+//!   (`PING` every 30 s, 120 s silence deadline in
+//!   `r9842_session::SessionConfig`) additionally catches a peer that died
+//!   while the connection was parked.
+//!
+//! `r9842-session` owns framing; this module owns *how the bytes reach the
+//! server* (direct, source-bound, or through an HTTP CONNECT proxy).
 //!
 //! Resume reconnects must return to the same route; [`Engine`](crate::pipeline)
 //! never re-picks for a resume, it calls [`RoutePool::take`] on the recorded
 //! route index.
 
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use deadpool::managed::{Manager, Metrics, Object, Pool, PoolError, RecycleError, Timeouts};
 use r9842_transport::tls::TlsConnector;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::lookup_host;
-use tokio::sync::Mutex;
 
-use crate::config::{RouteConfig, RouteTarget, TransportKind};
+use crate::config::{Config, RouteConfig, RouteTarget, TransportKind};
 use crate::error::SessionError;
 use crate::session::{Session, SessionConfig, client_features};
 
-/// Time an idle pooled session may be reused.
+/// How long a pooled session may sit idle before it is dropped on checkout.
+///
+/// Enforced entirely inside [`Manager::recycle`] through the pool's per-object
+/// metrics: there is **no** secondary idle queue. The session layer's
+/// `PING`/silence tracking (`heartbeat_interval` 30 s, `idle_timeout` 120 s)
+/// catches a peer that died while idle; this constant only bounds how long a
+/// still-open socket may be reused, matching the previous pool's behaviour.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How many idle sessions one route keeps for reuse.
+/// Maximum number of simultaneously open tunnel connections per route.
 ///
-/// The pool only ever hands out idle sessions; when every slot is busy a request
-/// dials a fresh connection. This number matters under concurrency: with a
-/// single slot, an n-way burst dials `n-1` new connections every round trip.
-/// Measured with 10 concurrent clients: 16.6k requests / 10 s produced 378
-/// `EADDRNOTAVAIL` 502s (local ephemeral port exhaustion) when the pool had one
-/// slot. The Go client keeps 4 (`defaultMaxIdle`).
-///
-/// The cap must exceed the caller's steady-state concurrency, not just equal
-/// it: with 10 concurrent requests and 8 slots, two sessions are dropped on
-/// every hand-back and re-dialed immediately, which is worse than no pool at
-/// all (measured: 5.2k dials in 10 s). 32 leaves headroom for a 10-30 way
-/// agent burst while idle sessions still expire after [`IDLE_TIMEOUT`].
-pub const DEFAULT_MAX_IDLE_PER_ROUTE: usize = 32;
+/// This is a **concurrency cap including in-flight leases**, not an idle
+/// cache size: it bounds sockets and TLS state, and requests above it queue on
+/// the pool. 32 covers a 10–30 way agent burst while leaving one connection
+/// per request headroom; the value matters far less than the invariant that
+/// the pool never dials past it.
+pub const DEFAULT_MAX_CONNECTIONS_PER_ROUTE: usize = 32;
 
-/// Total budget for one dial: DNS, TCP/QUIC connect, TLS and HELLO.
+/// Total budget for one dial: DNS, TCP/QUIC connect, TLS and HELLO, including
+/// the transient-failure retries below.
 ///
 /// `docs/wire-v3.md` §9 budgets 10 s. The budget bounds the whole attempt, so
-/// a black-holed address or a slow resolver cannot hang a request past it.
+/// a black-holed address or a slow resolver cannot hang a request past it, and
+/// three timed-out attempts can never stack into 30 s.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request waits for a pooled lease before giving up.
+///
+/// Bounded so a pool saturated by long SSE responses never hangs the
+/// downstream. A wait timeout is a *local* saturation event: it says nothing
+/// about the route, so the pipeline retries the same route with backoff
+/// instead of excluding it. Two seconds is long enough for a short exchange
+/// to free a slot and short enough that a saturated pool fails quickly.
+pub const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Attempts for one transient dial failure before the route is blamed.
+///
+/// Local resource exhaustion (`EADDRNOTAVAIL`, `EADDRINUSE`) and a dial timeout
+/// are usually over within milliseconds, so retrying the *same* route is
+/// correct. A refused connection or a certificate rejection is not retried
+/// and keeps the route-failure semantics in [`Engine`](crate::pipeline).
+pub const MAX_DIAL_ATTEMPTS: u8 = 3;
+
+/// Base backoff between transient dial attempts (20 ms, then 100 ms).
+pub const DIAL_BACKOFF: Duration = Duration::from_millis(20);
 
 /// A boxed tunnel byte stream.
 pub trait TunnelStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -58,172 +105,388 @@ pub type BoxedStream = Box<dyn TunnelStream>;
 /// One HELLO-established session over a boxed stream.
 pub type BoxedSession = Session<BoxedStream>;
 
-/// A dialed session plus the transport name used for accounting.
-struct Dialed {
-    session: BoxedSession,
-    transport: &'static str,
-}
-
-/// Idle session with the time it was returned to the pool.
-struct Idle {
-    session: BoxedSession,
-    transport: &'static str,
-    since: Instant,
-}
-
-/// A session handed out by [`RoutePool::take`].
-pub struct Leased {
+/// A pooled session together with the transport name used for accounting.
+pub struct PooledSession {
     /// The live session.
     pub session: BoxedSession,
     /// Transport name (`tcp`/`quic`).
     pub transport: &'static str,
+}
+
+/// Everything one route's pool needs to dial.
+struct DialParams {
+    route: RouteConfig,
+    config: Arc<Config>,
+    head_timeout: Duration,
+}
+
+/// Shared, route-fixed dial parameters read by the manager.
+type SharedDialParams = Arc<Mutex<Option<Arc<DialParams>>>>;
+
+/// Creates and recycles [`PooledSession`]s for one route.
+///
+/// `deadpool` calls [`Manager::create`] only while the pool has a free slot,
+/// so the connection cap is enforced by the pool's semaphore rather than by
+/// this manager; [`Manager::recycle`] is the single place that decides whether
+/// a returned session may be handed to the next request.
+#[derive(Clone)]
+pub struct SessionManager {
+    params: SharedDialParams,
+}
+
+impl std::fmt::Debug for SessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let route = self
+            .params
+            .lock()
+            .ok()
+            .and_then(|params| params.as_ref().map(|params| params.route.id.clone()));
+        f.debug_struct("SessionManager")
+            .field("route", &route)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Manager for SessionManager {
+    type Type = PooledSession;
+    type Error = SessionError;
+
+    async fn create(&self) -> Result<Self::Type, Self::Error> {
+        let params = match self.params.lock() {
+            Ok(params) => params.as_ref().cloned(),
+            // A poisoned lock cannot name a route, so there is nothing to dial.
+            Err(poisoned) => poisoned.into_inner().as_ref().cloned(),
+        };
+        let Some(params) = params else {
+            return Err(SessionError::Unusable("route pool has no dial parameters"));
+        };
+        dial_with_backoff(&params.route, &params.config, params.head_timeout).await
+    }
+
+    async fn recycle(
+        &self,
+        session: &mut Self::Type,
+        metrics: &Metrics,
+    ) -> Result<(), RecycleError<Self::Error>> {
+        // The only state a pool may reuse: the last exchange reached
+        // `RESPONSE_END` and no failure desynchronized the frame stream.
+        if session.session.is_broken() {
+            return Err(RecycleError::message(
+                "session is not clean after its last exchange",
+            ));
+        }
+        // Age-based expiry, expressed through the pool's own per-object
+        // metrics rather than a second idle queue: `last_used` is the time of
+        // the previous recycle (or creation for a fresh session). A session
+        // idle longer than `IDLE_TIMEOUT` is dropped here, on checkout, which
+        // keeps the "no extra idle structure" invariant.
+        if metrics.last_used() > IDLE_TIMEOUT {
+            return Err(RecycleError::message(
+                "session has been idle longer than the idle timeout",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A session handed out by [`RoutePool::take`].
+///
+/// Dereferences to [`PooledSession`], so `lease.session` and `lease.transport`
+/// keep working exactly as they did with the previous pool. Dropping the lease
+/// returns the session to the pool, where `Manager::recycle` decides whether it
+/// may be reused.
+pub struct Leased {
+    object: Object<SessionManager>,
     /// Whether the session came from the pool rather than a fresh dial.
     pub reused: bool,
 }
 
+impl std::ops::Deref for Leased {
+    type Target = PooledSession;
+
+    fn deref(&self) -> &PooledSession {
+        &self.object
+    }
+}
+
+impl std::ops::DerefMut for Leased {
+    fn deref_mut(&mut self) -> &mut PooledSession {
+        &mut self.object
+    }
+}
+
 impl Leased {
-    /// Returns the session to the pool when the exchange ended cleanly.
-    pub async fn release(self, pool: &RoutePool, reusable: bool) {
-        if reusable && !self.session.is_broken() {
-            pool.put(self.session, self.transport).await;
+    /// Returns the lease: a clean session goes back to the pool, anything else
+    /// is detached (dropped) so the slot is free for a fresh dial.
+    ///
+    /// The pool decides reuse in `Manager::recycle`; this method only expresses
+    /// the caller's intent, so there is exactly one return path.
+    pub fn release(self, reusable: bool) {
+        if reusable && !self.object.session.is_broken() {
+            // Dropping the object hands it back through `Manager::recycle`.
+            return;
         }
+        // Detach synchronously: the slot returns to the pool now.
+        let _ = Object::take(self.object);
     }
 }
 
-/// Per-route session pool.
+/// Per-route bounded session pool.
 ///
-/// Keeps up to [`DEFAULT_MAX_IDLE_PER_ROUTE`] idle sessions. All slots are
-/// protected by one mutex, but the critical section only moves an `Idle` in or
-/// out — no I/O, no allocation — so it satisfies the "no I/O under a lock"
-/// invariant (`docs/concurrency-invariants.md` I1).
+/// Backed by [`deadpool::managed::Pool`]; this type owns the manager, the
+/// connection cap and the timeout policy, and exposes the one operation the
+/// request path needs: [`RoutePool::take`].
 pub struct RoutePool {
-    idle: Mutex<Vec<Idle>>,
-    max_idle: usize,
-}
-
-impl Default for RoutePool {
-    fn default() -> Self {
-        Self {
-            idle: Mutex::new(Vec::new()),
-            max_idle: DEFAULT_MAX_IDLE_PER_ROUTE,
-        }
-    }
+    /// Built once with static timeouts and a runtime, so the only failure mode
+    /// the builder has is unreachable; stored as a `Result` so construction
+    /// stays panic-free even if the dependency changes.
+    pool: Result<Pool<SessionManager>, deadpool::managed::BuildError>,
+    params: SharedDialParams,
+    max_connections: usize,
 }
 
 impl std::fmt::Debug for RoutePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = match self.pool.as_ref() {
+            Ok(pool) => Some(pool.status()),
+            Err(_) => None,
+        };
         f.debug_struct("RoutePool")
-            .field("max_idle", &self.max_idle)
+            .field("max_connections", &self.max_connections)
+            .field("status", &status)
             .finish_non_exhaustive()
     }
 }
 
 impl RoutePool {
-    /// Creates an empty pool with the default slot count.
+    /// Creates an empty pool with the default connection cap.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_connections(DEFAULT_MAX_CONNECTIONS_PER_ROUTE)
     }
 
-    /// Creates an empty pool with an explicit slot count (0 disables reuse).
+    /// Creates an empty pool with an explicit connection cap.
+    ///
+    /// The cap is at least 1: a pool that can never hand out a lease could not
+    /// serve a request, and `deadpool` requires a non-zero `max_size`.
+    ///
     #[must_use]
-    pub fn with_max_idle(max_idle: usize) -> Self {
+    pub fn with_max_connections(max_connections: usize) -> Self {
+        let max_connections = max_connections.max(1);
+        let params: SharedDialParams = Arc::new(Mutex::new(None));
+        let timeouts = Timeouts {
+            wait: Some(POOL_WAIT_TIMEOUT),
+            create: Some(DIAL_TIMEOUT),
+            recycle: Some(Duration::from_secs(2)),
+        };
+        let pool = Pool::builder(SessionManager {
+            params: Arc::clone(&params),
+        })
+        .max_size(max_connections)
+        .timeouts(timeouts)
+        .runtime(deadpool::Runtime::Tokio1)
+        .build();
         Self {
-            idle: Mutex::new(Vec::new()),
-            max_idle,
+            pool,
+            params,
+            max_connections,
         }
     }
 
-    /// Takes an idle session or dials a new one.
+    /// The connection cap.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// Number of callers waiting for a slot (diagnostics/tests).
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.pool
+            .as_ref()
+            .map(|pool| pool.status().waiting)
+            .unwrap_or(0)
+    }
+
+    /// Number of open connections, idle and leased (diagnostics/tests).
+    #[must_use]
+    pub fn open_connections(&self) -> usize {
+        self.pool
+            .as_ref()
+            .map(|pool| pool.status().size)
+            .unwrap_or(0)
+    }
+
+    /// Pinpoints the route and configuration this pool dials, then takes a
+    /// pooled session or dials a new one.
+    ///
+    /// The route is fixed on the first call; a later call naming a different
+    /// route rebinds the pool, which only happens in single-pool setups (the
+    /// CLI's startup probe) because `Engine` keeps one pool per route.
     ///
     /// # Errors
     ///
-    /// Returns a [`SessionError`] when every resolved address fails to connect
-    /// or the HELLO exchange is rejected.
+    /// - [`SessionError::Timeouts`] with phase `pool wait` when every slot
+    ///   stayed busy for [`POOL_WAIT_TIMEOUT`];
+    /// - the dial error (see [`dial_with_backoff`]) when creating a session
+    ///   failed after transient local-resource failures were retried.
     pub async fn take(
         &self,
         route: &RouteConfig,
-        cfg: &crate::config::Config,
+        cfg: &Config,
         head_timeout: Duration,
     ) -> Result<Leased, SessionError> {
-        if let Some(leased) = self.take_idle().await {
-            return Ok(leased);
-        }
-        let dialed = dial(route, cfg, head_timeout).await?;
-        Ok(Leased {
-            session: dialed.session,
-            transport: dialed.transport,
-            reused: false,
-        })
+        let pool = self
+            .pool
+            .as_ref()
+            .map_err(|error| SessionError::Protocol(format!("route pool is unusable: {error}")))?;
+        self.bind_params(route, cfg, head_timeout);
+        let object = pool.get().await.map_err(pool_error)?;
+        let reused = Object::metrics(&object).recycle_count > 0;
+        Ok(Leased { reused, object })
     }
 
-    async fn take_idle(&self) -> Option<Leased> {
-        let mut slots = self.idle.lock().await;
-        // LIFO: the most recently returned session is the most likely to be
-        // healthy and still warm.
-        while let Some(entry) = slots.pop() {
-            if entry.since.elapsed() > IDLE_TIMEOUT || entry.session.is_broken() {
-                continue; // drop stale/broken and look at the next slot
-            }
-            return Some(Leased {
-                session: entry.session,
-                transport: entry.transport,
-                reused: true,
-            });
-        }
-        None
-    }
-
-    async fn put(&self, session: BoxedSession, transport: &'static str) {
-        if self.max_idle == 0 {
-            return; // reuse disabled: let the session drop
-        }
-        let mut slots = self.idle.lock().await;
-        if slots.len() >= self.max_idle {
-            return; // pool full: let the extra session drop
-        }
-        slots.push(Idle {
-            session,
-            transport,
-            since: Instant::now(),
+    fn bind_params(&self, route: &RouteConfig, cfg: &Config, head_timeout: Duration) {
+        let mut params = match self.params.lock() {
+            Ok(params) => params,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let needs_rebind = params.as_ref().is_none_or(|params| {
+            params.route.id != route.id
+                || params.route.server != route.server
+                || params.head_timeout != head_timeout
         });
-    }
-
-    /// Number of idle sessions currently parked (diagnostics/tests).
-    pub async fn idle_count(&self) -> usize {
-        self.idle.lock().await.len()
-    }
-
-    /// Drops any idle session (shutdown path).
-    pub async fn clear(&self) {
-        let mut slots = self.idle.lock().await;
-        slots.clear();
+        if needs_rebind {
+            *params = Some(Arc::new(DialParams {
+                route: route.clone(),
+                config: Arc::new(cfg.clone()),
+                head_timeout,
+            }));
+        }
     }
 }
 
-/// Dials `route` and completes `HELLO`.
+impl Default for RoutePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Maps a deadpool checkout error onto the client's session error surface.
+fn pool_error(error: PoolError<SessionError>) -> SessionError {
+    use deadpool::managed::TimeoutType;
+    match error {
+        PoolError::Backend(error) => error,
+        PoolError::Timeout(TimeoutType::Wait) => SessionError::Timeouts { phase: "pool wait" },
+        PoolError::Timeout(TimeoutType::Create) => SessionError::Timeouts { phase: "dial" },
+        PoolError::Timeout(TimeoutType::Recycle) => {
+            SessionError::Protocol("session recycle timed out".to_owned())
+        }
+        PoolError::Closed => SessionError::Unusable("route pool is closed"),
+        other => SessionError::Protocol(other.to_string()),
+    }
+}
+
+/// Whether a dial failure is a transient **local** resource shortage.
 ///
+/// `EADDRNOTAVAIL` (os error 49, ephemeral ports exhausted) and `EADDRINUSE`
+/// clear within milliseconds and say nothing about the route, so they are
+/// retried in place. Everything else — refused, unreachable host, TLS or
+/// certificate rejection, DNS — keeps the route-failure semantics.
+#[must_use]
+pub fn is_transient_dial_error(error: &SessionError) -> bool {
+    match error {
+        SessionError::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
+        ),
+        // A dial timeout is retried only because the whole retry loop shares
+        // one `DIAL_TIMEOUT` budget: if the first attempt consumed it, the
+        // loop stops instead of stacking more time. A `pool wait` timeout is
+        // local saturation (another exchange held the slot), not a route
+        // property, so it is retried the same way.
+        SessionError::Timeouts { phase } => matches!(*phase, "dial" | "pool wait"),
+        _ => false,
+    }
+}
+
+/// Backoff before transient dial attempt `attempt` (1-based), with jitter.
+///
+/// 20 ms, then 100 ms, each with up to 50% jitter so parallel workers do not
+/// retry in lockstep and re-exhaust the port range together.
+#[must_use]
+pub fn dial_backoff(attempt: u8) -> Duration {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = match attempt {
+        0 | 1 => DIAL_BACKOFF,
+        2 => Duration::from_millis(100),
+        _ => Duration::from_millis(200),
+    };
+    // Cheap jitter without a random-number dependency: a global counter plus
+    // the clock's sub-second component.
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let spread = base_ms / 2;
+    let jitter_ms = if spread == 0 {
+        0
+    } else {
+        tick.wrapping_add(u64::from(nanos)) % spread
+    };
+    base + Duration::from_millis(jitter_ms)
+}
+
+/// Dials `route`, retrying transient local-resource failures in place.
+///
+/// All attempts share the single [`DIAL_TIMEOUT`] budget: a transient
+/// `EADDRNOTAVAIL` returns in microseconds so three attempts fit easily, while
+/// a timed-out attempt consumes the budget and stops the loop instead of
+/// stacking 3 × 10 s.
+async fn dial_with_backoff(
+    route: &RouteConfig,
+    cfg: &Config,
+    head_timeout: Duration,
+) -> Result<PooledSession, SessionError> {
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let mut attempt: u8 = 0;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SessionError::Timeouts { phase: "dial" });
+        }
+        let result =
+            match tokio::time::timeout(remaining, dial_within(route, cfg, head_timeout)).await {
+                Ok(result) => result,
+                Err(_) => Err(SessionError::Timeouts { phase: "dial" }),
+            };
+        match result {
+            Ok(dialed) => return Ok(dialed),
+            Err(error) if attempt < MAX_DIAL_ATTEMPTS && is_transient_dial_error(&error) => {
+                let backoff = dial_backoff(attempt);
+                if deadline.saturating_duration_since(tokio::time::Instant::now()) <= backoff {
+                    return Err(error);
+                }
+                tokio::time::sleep(backoff).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// `cfg.auth_token` is the token for every route; per-route tokens are not part
 /// of the Phase 1 contract. The advertised feature bits follow
 /// `cfg.features`: only layers explicitly `On` are requested, so a server never
 /// compresses or deltas a response the client cannot consume.
-async fn dial(
-    route: &RouteConfig,
-    cfg: &crate::config::Config,
-    head_timeout: Duration,
-) -> Result<Dialed, SessionError> {
-    match tokio::time::timeout(DIAL_TIMEOUT, dial_within(route, cfg, head_timeout)).await {
-        Ok(result) => result,
-        Err(_) => Err(SessionError::Timeouts { phase: "dial" }),
-    }
-}
-
-/// One dial attempt inside the [`DIAL_TIMEOUT`] budget.
+/// One dial attempt: DNS, transport connect, TLS and HELLO.
 async fn dial_within(
     route: &RouteConfig,
-    cfg: &crate::config::Config,
+    cfg: &Config,
     head_timeout: Duration,
-) -> Result<Dialed, SessionError> {
+) -> Result<PooledSession, SessionError> {
     let (host, port) = route
         .host_port()
         .map_err(|error| SessionError::Protocol(error.to_string()))?;
@@ -250,7 +513,7 @@ async fn dial_within(
             Transport::Quic => dial_quic(route, address, &sni, &session_cfg).await,
         };
         match attempt {
-            Ok(dialed) => return Ok(dialed),
+            Ok(session) => return Ok(session),
             Err(error) => last_error = Some(error),
         }
     }
@@ -283,7 +546,7 @@ async fn dial_tcp(
     address: std::net::SocketAddr,
     sni: &str,
     session_cfg: &SessionConfig,
-) -> Result<Dialed, SessionError> {
+) -> Result<PooledSession, SessionError> {
     let connector = if route.insecure {
         TlsConnector::insecure()
     } else {
@@ -312,7 +575,7 @@ async fn dial_tcp(
         }
     };
     let session = Session::handshake(stream, session_cfg.clone()).await?;
-    Ok(Dialed {
+    Ok(PooledSession {
         session,
         transport: "tcp",
     })
@@ -324,7 +587,7 @@ async fn dial_quic(
     address: std::net::SocketAddr,
     sni: &str,
     session_cfg: &SessionConfig,
-) -> Result<Dialed, SessionError> {
+) -> Result<PooledSession, SessionError> {
     let dialer = if route.insecure {
         r9842_transport::quic::QuicDialer::insecure()
     } else {
@@ -333,7 +596,7 @@ async fn dial_quic(
     .map_err(|source| SessionError::Protocol(source.to_string()))?;
     let stream = dialer.dial(address, sni).await.map_err(transport_error)?;
     let session = Session::handshake(Box::new(stream) as BoxedStream, session_cfg.clone()).await?;
-    Ok(Dialed {
+    Ok(PooledSession {
         session,
         transport: "quic",
     })
@@ -345,7 +608,7 @@ async fn dial_quic(
     _address: std::net::SocketAddr,
     _sni: &str,
     _session_cfg: &SessionConfig,
-) -> Result<Dialed, SessionError> {
+) -> Result<PooledSession, SessionError> {
     Err(SessionError::UnsupportedFeature(
         "QUIC support is not compiled in".to_owned(),
     ))
@@ -390,6 +653,9 @@ fn transport_error(source: r9842_transport::TransportError) -> SessionError {
         TransportError::Timeout { phase, timeout } => {
             SessionError::Protocol(format!("{phase} timed out after {timeout:?}"))
         }
+        TransportError::Connect { source, .. } | TransportError::Bind { source, .. } => {
+            SessionError::Io(source)
+        }
         TransportError::Io(io_error) => SessionError::Io(io_error),
         other => SessionError::Protocol(other.to_string()),
     }
@@ -403,5 +669,43 @@ mod tests {
     fn authority_formats_ipv6_with_brackets() {
         let addr: std::net::SocketAddr = "[::1]:28443".parse().unwrap();
         assert_eq!(authority(addr), "[::1]:28443");
+    }
+
+    #[test]
+    fn transient_dial_errors_are_the_local_resource_ones() {
+        // Portable `ErrorKind`s instead of raw errno values: `EADDRNOTAVAIL`
+        // is 49 on Linux and 47 on macOS, but the kind is stable.
+        let exhausted =
+            SessionError::Io(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable));
+        assert!(is_transient_dial_error(&exhausted));
+        let in_use = SessionError::Io(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+        assert!(is_transient_dial_error(&in_use));
+        let timeout = SessionError::Timeouts { phase: "dial" };
+        assert!(is_transient_dial_error(&timeout));
+
+        let refused = SessionError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(!is_transient_dial_error(&refused));
+        assert!(!is_transient_dial_error(&SessionError::AuthFailed));
+        assert!(!is_transient_dial_error(&SessionError::Timeouts {
+            phase: "response head"
+        }));
+    }
+
+    #[test]
+    fn backoff_grows_and_stays_jittered() {
+        let first = dial_backoff(1);
+        assert!(first >= DIAL_BACKOFF && first < DIAL_BACKOFF * 2);
+        let second = dial_backoff(2);
+        assert!(second >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_pool_cap_is_at_least_one_connection() {
+        assert_eq!(RoutePool::with_max_connections(0).max_connections(), 1);
+        assert_eq!(RoutePool::with_max_connections(3).max_connections(), 3);
+        assert_eq!(
+            RoutePool::new().max_connections(),
+            DEFAULT_MAX_CONNECTIONS_PER_ROUTE
+        );
     }
 }

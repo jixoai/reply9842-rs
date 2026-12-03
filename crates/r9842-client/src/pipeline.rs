@@ -67,7 +67,7 @@ use crate::idem::{IdemMaterial, derive};
 use crate::normalize::NormalizedRequest;
 use crate::route::RoutePolicy;
 use crate::session::{DEFAULT_HEAD_TIMEOUT, RequestSpec, ResumeOutcome, ResumeSpec};
-use crate::tunnel::{Leased, RoutePool};
+use crate::tunnel::{Leased, RoutePool, is_transient_dial_error};
 
 /// Maximum resume attempts per request (`docs/wire-v3.md` §9).
 pub const MAX_RESUME_ATTEMPTS: u8 = 3;
@@ -339,8 +339,17 @@ impl Engine {
             let mut lease = match pool.take(&route, &self.config, DEFAULT_HEAD_TIMEOUT).await {
                 Ok(lease) => lease,
                 Err(error) => {
-                    self.policy.observe_failure(choice.index);
                     record.err = error.summary();
+                    // A local-resource failure (`EADDRNOTAVAIL`) or a dial
+                    // timeout says nothing about the route: `RoutePool::take`
+                    // already retried the same route with backoff inside the
+                    // `DIAL_TIMEOUT` budget, so a transient error that still
+                    // reaches here means that budget is spent. Fail this
+                    // request without down-weighting or excluding the route.
+                    if is_transient_dial_error(&error) {
+                        return self.fail(record, head, &body).await;
+                    }
+                    self.policy.observe_failure(choice.index);
                     excluded.push(choice.index);
                     if excluded.len() >= enabled_routes {
                         return self.fail(record, head, &body).await;
@@ -380,7 +389,7 @@ impl Engine {
                     // lease whose response completed on a *different* lease
                     // (the original failed one): that session is still dirty.
                     let healthy = clean && !lease.session.is_broken();
-                    lease.release(pool, healthy).await;
+                    lease.release(healthy);
                     record.ms_total = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                     self.sink.emit(Event::Completed {
                         record: record.clone(),
@@ -394,7 +403,7 @@ impl Engine {
                 Exchange::Failed(error, written) => {
                     self.policy.observe_failure(choice.index);
                     record.err = error.summary();
-                    lease.release(pool, false).await;
+                    lease.release(false);
 
                     let miss = matches!(
                         error,
@@ -443,7 +452,7 @@ impl Engine {
                         .session
                         .cancel(request_id, self.resume_enabled())
                         .await;
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     record.err = "downstream gone".to_owned();
                     record.ms_total = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                     self.sink.emit(Event::Failed {
@@ -803,18 +812,18 @@ impl Engine {
                     // The resumed response finished on this lease, so it is
                     // reusable; the lease that started the request stays
                     // dirty and is never released by the caller.
-                    lease.release(pool, true).await;
+                    lease.release(true);
                     return Exchange::Completed { clean: false };
                 }
                 ResumeStep::Gone => {
                     let _ = lease.session.cancel(request_id, true).await;
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     record.down_raw = down_raw.load(Ordering::SeqCst);
                     return Exchange::DownstreamGone;
                 }
                 ResumeStep::Failed { error, event_id } => {
                     let _ = lease.session.cancel(request_id, true).await;
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     cursor = event_id;
                     if !error.is_resumable() {
                         return Exchange::Failed(error, offset);
@@ -824,7 +833,7 @@ impl Engine {
                 }
                 ResumeStep::Miss => {
                     let _ = lease.session.cancel(request_id, false).await;
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     self.sink.emit(Event::DeltaMiss {
                         request_id,
                         attempt: *resume_attempts,
@@ -834,12 +843,12 @@ impl Engine {
                 }
                 ResumeStep::HeadFailed(error) => {
                     let _ = lease.session.cancel(request_id, false).await;
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     last_error = error;
                     continue;
                 }
                 ResumeStep::ResumeFailed(error) => {
-                    lease.release(pool, false).await;
+                    lease.release(false);
                     last_error = error;
                     if matches!(
                         last_error,
