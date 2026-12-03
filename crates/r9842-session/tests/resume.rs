@@ -282,10 +282,14 @@ async fn resume_delta_miss_is_reported_as_resume_miss() {
         body: bytes::Bytes::new(),
         flags: RequestFlags::NONE,
     };
-    request.flags = RequestFlags::NONE;
+    // The session is idle again but the peer has closed the connection. Which
+    // error surfaces depends on how the TCP close raced the write: a clean FIN
+    // reads as EOF (`ConnectionClosed`), a reset as `Io`. Both mean "this
+    // session is unusable", which is what the test is about — asserting only
+    // one of them was flaky on the macOS CI runner (2026-12-03).
     assert!(matches!(
         session.request(request).await,
-        Err(SessionError::ConnectionClosed)
+        Err(SessionError::ConnectionClosed | SessionError::Io(_))
     ));
     let _ = server.finish().await;
 }
