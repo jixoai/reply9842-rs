@@ -32,7 +32,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$OUT" ]] || { echo "--out required" >&2; exit 2; }
-mkdir -p "$OUT"
+
+# Pre-create every subdirectory run.sh will write into, **on the host**.
+#
+# Why: Kiri/Docker Desktop bind mounts do not propagate subdirectories that
+# the container creates itself (measured 2026-12-04):
+#
+#   echo x > /out/probe.txt          -> visible on the host   ✅
+#   mkdir /out/sub; echo x > ...     -> NOT visible on host  ❌
+#
+# The container writes into its overlay layer and the files vanish with
+# `--rm`. That silently emptied the delta history for every bench run: the
+# client logged `write_body OK` for all 7 distinct bodies while the host
+# directory stayed empty, so delta hit rate was 0% and Rust looked 2.6x
+# slower than Go purely because it never compressed the 16.7 KiB body.
+#
+# Creating the dirs here (host side) makes them part of the mount point, so
+# writes inside them do reach the host.
+mkdir -p "$OUT"/{cert,spool,history}
 
 if ! $DOCKER image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "building $IMAGE ..."

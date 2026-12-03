@@ -172,6 +172,22 @@ python3 "$ROOT/tools/bench/loadgen.py" \
 # 采样器与 loadgen 同时启动、同时结束；等它写完 sample.csv 再退出。
 SAMPLE_PID=$!
 wait "$SAMPLE_PID" 2>/dev/null || true
-sleep 1
+
+# 客户端在 SIGTERM 后需要时间把 detached 的 history 写入（spawn_blocking）跑完。
+# 不等就会丢：Rust CLI 的 `remember()` 是 drop(JoinHandle) 的异步写盘，进程一死
+# 这些任务就没了 —— 实测压测结束时 history 目录只有一个 format 文件、没有任何
+# body，导致 delta 永远拿不到基线、up_wire 恒等于 up_raw+协议开销。
+# 这里显式等 5 秒再让 cleanup 去 kill（Go 侧同样受益：它的 history 也是异步落盘）。
+echo "waiting 5s for history flush ..."
+sleep 5
+
+# 优雅停客户端：先 SIGTERM 让它有机会收尾，再等 2 秒
+if [[ -n "${CLI_PID:-}" ]]; then
+  kill -TERM "$CLI_PID" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$CLI_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+fi
 
 echo "done: $OUT"
