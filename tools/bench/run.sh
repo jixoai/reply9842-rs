@@ -22,6 +22,7 @@ UPSTREAM_RATE=3000
 REQ_BODY_MB=1
 DOWN_KB=64
 CONC=10
+CONC_EXPLICIT=0
 BENCH_DELTA=auto
 BENCH_RESUME=auto
 BENCH_DOWNLINK=auto
@@ -39,7 +40,8 @@ while [[ $# -gt 0 ]]; do
     --rate) UPSTREAM_RATE="$2"; shift 2;;
     --body-mb) REQ_BODY_MB="$2"; shift 2;;
     --down-kb) DOWN_KB="$2"; shift 2;;
-    --conc) CONC="$2"; shift 2;;
+    # --conc overrides the scenario default (see CONC_EXPLICIT below).
+    --conc) CONC="$2"; CONC_EXPLICIT=1; shift 2;;
     --delta) BENCH_DELTA="$2"; shift 2;;
     --resume) BENCH_RESUME="$2"; shift 2;;
     --downlink) BENCH_DOWNLINK="$2"; shift 2;;
@@ -56,6 +58,13 @@ case "$SCENARIO" in
   w6) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=1;;
   w7) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=128; CONC=10;;
 esac
+
+# A scenario name is a shorthand for "these defaults", not a lock: an explicit
+# --conc must win. Before this, `--scenario w1 --conc 10` silently ran 1-way
+# concurrency (w1's default), which made a port-exhaustion run look clean.
+if [[ "$CONC_EXPLICIT" == "1" ]]; then
+  echo "note: --conc overrides scenario $SCENARIO default" >&2
+fi
 
 [[ -n "$OUT" ]] || { echo "--out required" >&2; exit 2; }
 mkdir -p "$OUT"
