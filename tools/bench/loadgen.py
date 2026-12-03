@@ -8,7 +8,7 @@ import argparse
 import json
 import threading
 import time
-import urllib.request
+import http.client
 
 
 def body_for(seq: int, size: int) -> bytes:
@@ -20,30 +20,50 @@ def body_for(seq: int, size: int) -> bytes:
 
 def worker(addr: str, path: str, conc: int, idx: int, deadline: float, size: int,
            sink: list, lock: threading.Lock) -> None:
+    # Reuse one HTTP/1.1 connection per worker (keep-alive).
+    #
+    # Without this every request opens a fresh TCP connection: at ~1600 req/s
+    # that is 16k sockets in 10 s, which exhausts the local ephemeral ports
+    # (macOS range is 49152-65535) and shows up as EADDRNOTAVAIL 502s. That
+    # artifact made a fast implementation look broken, so the load generator
+    # must keep the connection open like a real SDK does.
+    host, port = addr.rsplit("://", 1)[-1].split(":") if "://" in addr else (addr, None)
+    if port is None:
+        raise SystemExit("--addr must be http://host:port")
+    conn = http.client.HTTPConnection(host, int(port), timeout=180)
     seq = 0
     while time.time() < deadline:
         seq += 1
         body = body_for(seq, size)
-        req = urllib.request.Request(
-            addr + path, data=body, method="POST",
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-        )
         t0 = time.time()
         first = None
         nbytes = 0
         status = 0
         err = ""
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                status = resp.status
-                first = time.time() - t0
-                while True:
-                    chunk = resp.read(4096)
-                    if not chunk:
-                        break
-                    nbytes += len(chunk)
+            conn.request("POST", path, body=body, headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Host": "api.anthropic.com",  # realistic: SDK's own Host opinion
+            })
+            resp = conn.getresponse()
+            status = resp.status
+            first = time.time() - t0
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                nbytes += len(chunk)
+            if resp.will_close:
+                conn.close()
+                conn = http.client.HTTPConnection(host, int(port), timeout=180)
         except Exception as exc:  # noqa: BLE001
             err = f"{type(exc).__name__}: {exc}"[:120]
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            conn = http.client.HTTPConnection(host, int(port), timeout=180)
         rec = {
             "worker": idx, "seq": seq, "status": status,
             "ms_total": int((time.time() - t0) * 1000),
@@ -52,6 +72,10 @@ def worker(addr: str, path: str, conc: int, idx: int, deadline: float, size: int
         }
         with lock:
             sink.append(rec)
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def main() -> None:

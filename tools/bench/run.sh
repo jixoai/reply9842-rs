@@ -11,6 +11,8 @@
 set -euo pipefail
 
 IMPL="go"
+SERVER_KIND="go"
+TS_FEATURES="delta,resume,downlink"
 SCENARIO="w4"
 DURATION=60
 OUT=""
@@ -27,6 +29,8 @@ BENCH_DOWNLINK=auto
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --impl) IMPL="$2"; shift 2;;
+    --server-kind) SERVER_KIND="$2"; shift 2;;
+    --ts-features) TS_FEATURES="$2"; shift 2;;
     --scenario) SCENARIO="$2"; shift 2;;
     --duration) DURATION="$2"; shift 2;;
     --out) OUT="$2"; shift 2;;
@@ -93,13 +97,21 @@ fi
 SRV_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 HEALTH_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 SPOOL="$OUT/spool"; mkdir -p "$SPOOL"
-"$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
-  -upstream "http://127.0.0.1:$UP_PORT" -uphost localhost \
-  -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
-  -spool-dir "$SPOOL" -tmp-mb 512 -idem-mb 512 -idem-max 8000 \
-  -log "$OUT/server.jsonl" -stats "$OUT/server-stats.json" \
-  -health-addr "127.0.0.1:$HEALTH_PORT" \
-  > "$OUT/server.log" 2>&1 &
+if [[ "$SERVER_KIND" == "testserver" ]]; then
+  "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
+    -upstream "http://127.0.0.1:$UP_PORT" \
+    -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
+    -features "$TS_FEATURES" \
+    > "$OUT/server.log" 2>&1 &
+else
+  "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
+    -upstream "http://127.0.0.1:$UP_PORT" -uphost localhost \
+    -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
+    -spool-dir "$SPOOL" -tmp-mb 512 -idem-mb 512 -idem-max 8000 \
+    -log "$OUT/server.jsonl" -stats "$OUT/server-stats.json" \
+    -health-addr "127.0.0.1:$HEALTH_PORT" \
+    > "$OUT/server.log" 2>&1 &
+fi
 PIDS+=($!)
 SRV_PID=$!
 for _ in $(seq 1 200); do
