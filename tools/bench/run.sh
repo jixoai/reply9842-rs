@@ -50,20 +50,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SCENARIO" in
-  w1) UPSTREAM_RATE=0;      REQ_BODY_MB=0.016; DOWN_KB=4;   CONC=1;;
-  w2) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=1;;
-  w3) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  CONC=1;;
-  w4) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=10;;
-  w5) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  CONC=50;;
-  w6) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  CONC=1;;
-  w7) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=128; CONC=10;;
+  w1) UPSTREAM_RATE=0;      REQ_BODY_MB=0.016; DOWN_KB=4;   DEF_CONC=1;;
+  w2) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=1;;
+  w3) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  DEF_CONC=1;;
+  w4) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=10;;
+  w5) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  DEF_CONC=50;;
+  w6) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=1;;
+  w7) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=128; DEF_CONC=10;;
 esac
 
 # A scenario name is a shorthand for "these defaults", not a lock: an explicit
-# --conc must win. Before this, `--scenario w1 --conc 10` silently ran 1-way
-# concurrency (w1's default), which made a port-exhaustion run look clean.
+# --conc must win. Before this fix the scenario branch assigned CONC directly
+# *after* argument parsing, so `--scenario w1 --conc 10` silently ran 1-way
+# concurrency — which made a port-exhaustion run look clean (2026-12-03).
 if [[ "$CONC_EXPLICIT" == "1" ]]; then
-  echo "note: --conc overrides scenario $SCENARIO default" >&2
+  echo "note: --conc=$CONC overrides scenario $SCENARIO default ($DEF_CONC)" >&2
+else
+  CONC="$DEF_CONC"
 fi
 
 [[ -n "$OUT" ]] || { echo "--out required" >&2; exit 2; }
