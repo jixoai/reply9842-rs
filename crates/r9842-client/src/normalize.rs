@@ -6,13 +6,30 @@
 //!    origin-form path, validated method/path syntax, hop-by-hop headers
 //!    stripped, `Host` replaced by the configured upstream authority, duplicate
 //!    header lines preserved in order.
-//! 2. Enforce limits that protect the client and the tunnel: a 32 MiB body cap,
-//!    rejection of absolute-form request targets, and rejection of a client
-//!    `Host` that contradicts the configured tunnel authority.
+//! 2. Enforce limits that protect the client and the tunnel: a 32 MiB body cap
+//!    and rejection of absolute-form request targets.
 //!
 //! The header filter is deliberately explicit: in addition to the fixed list,
 //! every header named by a `Connection` value is dropped, which is what
 //! RFC 9110 §7.6.1 requires.
+//!
+//! # Why `Host` is never a rejection condition
+//!
+//! Proxy semantics: the downstream only ever talks to a local proxy, and the
+//! upstream authority is decided by the tunnel configuration, not by anything
+//! the downstream says. A real deployment sends
+//! `POST http://127.0.0.1:18899/v1/messages` with `Host: api.anthropic.com`
+//! (the SDK's own opinion about the upstream) or with the listener authority;
+//! both are normal, and neither can redirect the tunnel. Rejecting on `Host`
+//! therefore only breaks every real deployment, so the normalizer overwrites
+//! `Host` with the configured authority unconditionally — the same behavior
+//! the Go client has, where the server sets `Host` from `-uphost`
+//! (`docs/wire-v3.md` §2).
+//!
+//! The authority-selection risk lives in the request *target* instead: an
+//! absolute-form target is the way a downstream would try to make the proxy
+//! dial somewhere else (SSRF / `Host` injection through the target), so
+//! absolute-form remains a hard 400 ([`Rejection::AbsoluteForm`]).
 
 use r9842_wire::{Header, Headers, Request};
 
@@ -72,13 +89,6 @@ pub enum Rejection {
         /// The offending target.
         target: String,
     },
-    /// The client `Host` does not match the configured tunnel authority.
-    HostMismatch {
-        /// Host the client sent.
-        got: String,
-        /// Authority the tunnel owns.
-        expected: String,
-    },
     /// The body exceeded [`MAX_REQUEST_BODY`].
     BodyTooLarge {
         /// Declared or observed size in bytes.
@@ -99,9 +109,7 @@ impl Rejection {
     pub const fn status(&self) -> u16 {
         match self {
             Self::BodyTooLarge { .. } => 413,
-            Self::AbsoluteForm { .. } | Self::HostMismatch { .. } | Self::InvalidSyntax { .. } => {
-                400
-            }
+            Self::AbsoluteForm { .. } | Self::InvalidSyntax { .. } => 400,
         }
     }
 
@@ -111,9 +119,6 @@ impl Rejection {
         match self {
             Self::AbsoluteForm { target } => {
                 format!("absolute-form request target rejected: {target}")
-            }
-            Self::HostMismatch { got, expected } => {
-                format!("client Host {got:?} does not match tunnel authority {expected:?}")
             }
             Self::BodyTooLarge { size, limit } => {
                 format!("request body of {size} bytes exceeds the {limit}-byte limit")
@@ -146,12 +151,16 @@ impl Normalizer {
     /// Validates the target/method and filters headers.
     ///
     /// Steps, in order:
-    /// 1. reject absolute-form/authority-form/asterisk targets;
-    /// 2. reject a client `Host` that contradicts the configured authority
-    ///    (accepting case-insensitive equality and the tunnel port omitted);
-    /// 3. strip hop-by-hop headers, including tokens listed by `Connection`;
-    /// 4. replace `Host` with the configured authority;
-    /// 5. validate method/path with [`Request::validate_http_syntax`].
+    /// 1. reject absolute-form/authority-form/asterisk targets — the only
+    ///    path a downstream has to influence which authority is dialed;
+    /// 2. strip hop-by-hop headers, including tokens listed by `Connection`;
+    /// 3. replace `Host` with the configured authority, whatever the client
+    ///    sent (or did not send);
+    /// 4. validate method/path with [`Request::validate_http_syntax`].
+    ///
+    /// A client `Host` is never a rejection condition: proxy semantics say
+    /// the downstream sees a local proxy and the upstream authority comes
+    /// from the tunnel configuration. See the module docs.
     ///
     /// # Errors
     ///
@@ -167,14 +176,6 @@ impl Normalizer {
             return Err(Rejection::AbsoluteForm {
                 target: target.as_str().to_owned(),
             });
-        }
-        if let Some(host) = headers.get("Host") {
-            if !host_matches(host, &self.upstream_host) {
-                return Err(Rejection::HostMismatch {
-                    got: host.to_owned(),
-                    expected: self.upstream_host.clone(),
-                });
-            }
         }
         let filtered = filter_headers(headers, &self.upstream_host);
 
@@ -205,24 +206,6 @@ impl Normalizer {
             content_type,
         })
     }
-}
-
-/// Whether a client `Host` is acceptable for the configured authority.
-///
-/// Exact case-insensitive match, or the same host with the configured port
-/// omitted (browsers routinely drop a default port). A bare host naming a
-/// *different* authority is rejected.
-#[must_use]
-pub fn host_matches(client_host: &str, upstream_host: &str) -> bool {
-    let got = client_host.trim();
-    if got.eq_ignore_ascii_case(upstream_host) {
-        return true;
-    }
-    let expected_host = upstream_host
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(upstream_host);
-    got.eq_ignore_ascii_case(expected_host)
 }
 
 /// Strips hop-by-hop headers and replaces `Host`.
@@ -324,23 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn host_matching_rules() {
-        assert!(host_matches(
-            "magpie.aiweb.xin:28443",
-            "magpie.aiweb.xin:28443"
-        ));
-        assert!(host_matches("MAGPIE.aiweb.xin", "magpie.aiweb.xin:28443"));
-        assert!(!host_matches(
-            "evil.example:28443",
-            "magpie.aiweb.xin:28443"
-        ));
-        assert!(!host_matches(
-            "magpie.aiweb.xin:1",
-            "magpie.aiweb.xin:28443"
-        ));
-    }
-
-    #[test]
     fn rejects_absolute_form_and_bad_syntax() {
         let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
         for target in ["http://evil/x", "https://evil/x", "*", "host:443"] {
@@ -368,17 +334,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_spoofed_host() {
+    fn accepts_and_overwrites_a_foreign_host() {
+        // The real deployment shape: an agent SDK talks to the local proxy but
+        // keeps its own `Host`. The client must accept it and overwrite it with
+        // the configured authority.
         let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
-        let rejected = normalizer
+        let normalized = normalizer
             .normalize(
                 "POST",
                 &Target::parse("/v1/messages"),
-                &headers(&[("Host", "other.example:28443")]),
-                Vec::new(),
+                &headers(&[
+                    ("Host", "api.anthropic.com"),
+                    ("Content-Type", "application/json"),
+                ]),
+                b"{}".to_vec(),
             )
-            .unwrap_err();
-        assert!(matches!(rejected, Rejection::HostMismatch { .. }));
+            .expect("a foreign Host must be accepted");
+        assert_eq!(
+            normalized.headers.get("host"),
+            Some("magpie.aiweb.xin:28443"),
+            "Host must be the configured authority, not the client value"
+        );
+        assert_eq!(normalized.headers.get_all("host").count(), 1);
+    }
+
+    #[test]
+    fn accepts_a_request_without_a_host_header() {
+        // HTTP/1.1 requires `Host`, but hyper and some test harnesses can hand
+        // us a request without one; the normalizer supplies it.
+        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalized = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages"),
+                &headers(&[("Content-Type", "application/json")]),
+                b"{}".to_vec(),
+            )
+            .expect("a request without Host must be accepted");
+        assert_eq!(
+            normalized.headers.get("host"),
+            Some("magpie.aiweb.xin:28443")
+        );
     }
 
     #[test]

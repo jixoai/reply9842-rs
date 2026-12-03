@@ -187,7 +187,10 @@ async fn handle(
     let target = request.uri().to_string();
 
     // Reject non-origin-form targets before reading the body so a proxy-style
-    // client cannot make the tunnel dial an arbitrary authority.
+    // client cannot make the tunnel dial an arbitrary authority. This is the
+    // only authority-affecting check: a client `Host` is *not* a rejection
+    // condition (see `normalize` module docs), because the normalizer always
+    // overwrites it with the configured upstream authority.
     let parsed_target = crate::target::Target::parse(&target);
     if !parsed_target.is_origin_form() {
         return reject(

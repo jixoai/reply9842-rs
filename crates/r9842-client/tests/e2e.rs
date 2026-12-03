@@ -235,6 +235,91 @@ async fn absolute_form_targets_are_rejected() {
 }
 
 #[tokio::test]
+async fn foreign_host_is_accepted_and_overwritten() {
+    // The real deployment shape (and the 2026-12 pressure-test regression):
+    // an agent talks to the local proxy at 127.0.0.1 but keeps its own
+    // upstream `Host`. The client must not reject it; it must overwrite it
+    // with the configured tunnel authority, exactly like the Go client.
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"ok");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1);
+    let request = &snapshot.requests[0];
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(
+        request.headers.get("host"),
+        Some(format!("localhost:{}", server.addr.port()).as_str()),
+        "the upstream must see the configured authority, not api.anthropic.com"
+    );
+    assert_eq!(
+        request.headers.get_all("host").count(),
+        1,
+        "exactly one Host header must survive normalization"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn request_without_host_is_accepted() {
+    // HTTP/1.1 clients normally send `Host`, but a harness or a malformed
+    // client may not. The normalizer supplies the configured authority.
+    let server =
+        FakeServer::start(|_| vec![Step::Respond(Response::ok(vec![Bytes::from_static(b"ok")]))])
+            .await
+            .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1);
+    assert_eq!(
+        snapshot.requests[0].headers.get("host"),
+        Some(format!("localhost:{}", server.addr.port()).as_str())
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn oversized_body_gets_413_and_never_reaches_the_tunnel() {
     let server = FakeServer::start(|_| vec![])
         .await
