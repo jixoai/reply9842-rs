@@ -1,5 +1,18 @@
 name: ci
 
+# 自建 runner（Owner 2026-12-03 指示：jixoai 项目的 CICD 走 self-hosted）。
+#
+# 为什么不是 ubuntu-latest：本仓库是 private，Actions 分钟数走账号付费配额；
+# 配额耗尽时 job 根本不会启动（annotation: "The job was not started because
+# recent account payments have failed..."，runner_id=0、steps=0、2 秒结束）。
+# 自建 runner 不消耗该配额。
+#
+# 标签：`[self-hosted, macOS]`。Rust 测试全在 loopback 上（TLS/QUIC/framing），
+# macOS 与 Linux 行为一致；不用 Windows 是因为部分测试依赖 Unix 路径语义。
+#
+# 若 runner 未对该仓库可见，job 会一直 queued——那时把 runs-on 临时改回
+# ubuntu-latest，并确认账号配额。
+
 on:
   push:
     branches: [main]
@@ -10,14 +23,16 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "stable"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - name: toolchain
+        run: |
+          set -eu
+          rustup show active-toolchain || true
+          rustc --version
+          cargo --version
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
