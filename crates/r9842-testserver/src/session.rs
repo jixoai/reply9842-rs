@@ -998,6 +998,21 @@ fn filter_request_headers(headers: &Headers) -> Headers {
 }
 
 /// Decodes a request body to plaintext.
+///
+/// **This does not implement `docs/wire-v3.md` §7's coupled window bound,
+/// deliberately.** That bound derives the accepted window from
+/// `max_request_bytes` (`clamp(log2 U, 23, 27)`); here the codec's default
+/// limit (a flat window log of 27) applies, and `max_request_bytes` is
+/// checked on the plaintext afterwards.
+///
+/// The gap is safe because this server is a test double: it serves
+/// `DELTA_MISS` for every dcz2 request, so its decoder only ever inflates
+/// bodies this repo's own test clients produced, and it is not deployed
+/// anywhere. The production server (`r9842-server`) does implement the
+/// coupled bound and is what the specification constrains.
+///
+/// It is written down rather than fixed so a future reader does not have to
+/// rediscover why the two disagree with the spec.
 fn decode_body(request: &Request) -> Result<Bytes, WireError> {
     match request.encoding {
         RequestEncoding::Identity => Ok(request.body.clone()),
