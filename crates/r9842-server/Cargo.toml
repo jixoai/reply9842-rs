@@ -1,0 +1,20 @@
+[package]
+name = "r9842-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Production wire-v3 relay server: dictionary-backed delta, streaming spool, idempotent replay"
+
+[[bin]]
+name = "r9842-server"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+
+r9842-codec = { path = "../r9842-codec" }
+
+[dev-dependencies]
+tempfile = "3"

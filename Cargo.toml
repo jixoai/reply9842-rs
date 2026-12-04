@@ -9,6 +9,7 @@ members = [
     "crates/r9842-client",
     "crates/r9842-cli",
     "crates/r9842-testserver",
+    "crates/r9842-server",
 ]
 exclude = ["apps/gui"]
 
