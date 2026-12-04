@@ -12,13 +12,26 @@ use std::io;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use r9842_transport::tls::ServerTlsStream;
 use r9842_wire::{DecodeError, DecodeLimits, EncodeError, Frame};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split,
+};
 use tokio::time::timeout;
 
 /// Bytes requested per socket read while waiting for a frame.
 const READ_CHUNK: usize = 16 * 1024;
+
+/// A byte stream the session layer can serve, whatever transport produced it.
+///
+/// The session machinery only needs framed bytes, but `serve` used to take the
+/// concrete TCP+TLS stream. TCP and QUIC both end up here behind this trait
+/// object, so the same `serve` path serves both transports (wire v3 §5: the
+/// QUIC sequence is "the same sequence on one bidirectional stream").
+pub(crate) trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T> SessionStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+/// The type every accepted session is boxed into.
+pub(crate) type BoxedStream = Box<dyn SessionStream>;
 
 /// Why [`FrameReader::read_frame`] returned no frame.
 #[derive(Debug)]
@@ -72,9 +85,9 @@ impl std::fmt::Display for WriteFrameError {
     }
 }
 
-/// Buffered frame reader for the read half of a TLS stream.
+/// Buffered frame reader for the read half of a session stream.
 pub(crate) struct FrameReader {
-    stream: ReadHalf<ServerTlsStream>,
+    stream: ReadHalf<BoxedStream>,
     buffer: BytesMut,
     limits: DecodeLimits,
     max_buffered: usize,
@@ -82,7 +95,7 @@ pub(crate) struct FrameReader {
 
 impl FrameReader {
     /// Wraps the read half with explicit decode limits.
-    pub(crate) fn new(stream: ReadHalf<ServerTlsStream>, limits: DecodeLimits) -> Self {
+    pub(crate) fn new(stream: ReadHalf<BoxedStream>, limits: DecodeLimits) -> Self {
         let max_buffered = (limits.max_frame as usize)
             .saturating_add(Frame::HEADER_LEN)
             .saturating_add(READ_CHUNK);
@@ -128,15 +141,15 @@ impl FrameReader {
     }
 }
 
-/// Frame writer for the write half of a TLS stream.
+/// Frame writer for the write half of a session stream.
 pub(crate) struct FrameWriter {
-    stream: WriteHalf<ServerTlsStream>,
+    stream: WriteHalf<BoxedStream>,
     write_timeout: Duration,
 }
 
 impl FrameWriter {
     /// Wraps the write half with an explicit write deadline.
-    pub(crate) fn new(stream: WriteHalf<ServerTlsStream>, write_timeout: Duration) -> Self {
+    pub(crate) fn new(stream: WriteHalf<BoxedStream>, write_timeout: Duration) -> Self {
         Self {
             stream,
             write_timeout,
@@ -182,9 +195,9 @@ impl SharedWriter {
     }
 }
 
-/// Splits an accepted TLS stream into a shared reader and writer pair.
+/// Splits an accepted session stream into a shared reader and writer pair.
 pub(crate) fn split_stream(
-    stream: ServerTlsStream,
+    stream: BoxedStream,
     limits: DecodeLimits,
     write_timeout: Duration,
 ) -> (FrameReader, std::sync::Arc<SharedWriter>) {

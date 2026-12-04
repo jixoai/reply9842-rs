@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use r9842_transport::tls::ServerTlsStream;
 use r9842_wire::{
     AuthMode, Cancel, DecodeError, DecodePayload, DeltaMiss, EncodePayload, ErrorCode, ErrorFrame,
     Feature, Frame, FrameType, Headers, Hello, HelloAck, PROTOCOL_VERSION, Ping, Pong, Request,
@@ -35,7 +34,9 @@ use crate::stats::{RequestRecord, Stats};
 use crate::PumpRegistry;
 use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice};
 use crate::error::WireError;
-use crate::framing::{FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream};
+use crate::framing::{
+    BoxedStream, FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream,
+};
 use crate::options::ServerOptions;
 use crate::upstream::{self, UpstreamBase, UpstreamRequest, UpstreamSettings};
 use crate::wirecodes;
@@ -125,6 +126,8 @@ pub(crate) struct Connection {
     /// Disk idempotency region. `None` when the deployment has no idem dir,
     /// in which case retention stays memory-only.
     idem: Option<Arc<crate::idem::IdemStore>>,
+    /// Transport label recorded in the request log (`tcp` or `quic`).
+    transport: &'static str,
     active: Option<Active>,
     /// Set when the peer must not be written to again.
     peer_gone: bool,
@@ -132,27 +135,27 @@ pub(crate) struct Connection {
 
 impl Connection {
     /// Runs one connection until the peer leaves or a fatal error occurs.
+    ///
+    /// Takes the shared server state rather than seven separate handles, so the
+    /// TCP and QUIC accept paths construct a session the same way. `transport`
+    /// is only used for the request log.
     pub(crate) async fn serve(
-        stream: ServerTlsStream,
-        options: Arc<ServerOptions>,
-        store: Arc<Store>,
-        upstream: Arc<UpstreamSet>,
-        pumps: Arc<PumpRegistry>,
-        dictionary: Option<Arc<Dictionary>>,
-        stats: Arc<Stats>,
-        idem: Option<Arc<crate::idem::IdemStore>>,
+        stream: BoxedStream,
+        state: Arc<crate::ServerState>,
+        transport: &'static str,
     ) -> ServeOutcome {
-        let (reader, writer) = split_stream(stream, options.decode_limits(), WRITE_TIMEOUT);
+        let (reader, writer) = split_stream(stream, state.options.decode_limits(), WRITE_TIMEOUT);
         let mut connection = Self {
             reader,
             writer,
-            options,
-            store,
-            upstream,
-            pumps,
-            dictionary,
-            stats,
-            idem,
+            options: Arc::clone(&state.options),
+            store: Arc::clone(&state.store),
+            upstream: Arc::clone(&state.upstream),
+            pumps: Arc::clone(&state.pumps),
+            dictionary: state.dictionary.clone(),
+            stats: Arc::clone(&state.stats),
+            idem: state.idem.clone(),
+            transport,
             active: None,
             peer_gone: false,
         };
@@ -591,7 +594,7 @@ impl Connection {
             down_wire: 0,
             ms_total: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             ms_upstream: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-            transport: "tcp",
+            transport: self.transport,
             err: String::new(),
         };
 
@@ -812,7 +815,7 @@ impl Connection {
                 down_wire: 0,
                 ms_total: 0,
                 ms_upstream: 0,
-                transport: "tcp",
+                transport: self.transport,
                 err: String::new(),
             },
         ));

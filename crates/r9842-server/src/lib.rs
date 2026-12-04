@@ -141,7 +141,7 @@ impl PumpRegistry {
 }
 
 /// Shared state of one running server.
-struct ServerState {
+pub(crate) struct ServerState {
     options: Arc<ServerOptions>,
     store: Arc<Store>,
     upstream: Arc<UpstreamSet>,
@@ -356,14 +356,9 @@ async fn accept_loop(
                         Err(_) => return,
                     };
                     let _ = session::Connection::serve(
-                        stream,
-                        Arc::clone(&state.options),
-                        Arc::clone(&state.store),
-                        Arc::clone(&state.upstream),
-                        Arc::clone(&state.pumps),
-                        state.dictionary.clone(),
-                        Arc::clone(&state.stats),
-                        state.idem.clone(),
+                        Box::new(stream),
+                        Arc::clone(&state),
+                        "tcp",
                     )
                     .await;
                 });
