@@ -47,6 +47,8 @@ pub struct Options {
     pub idem_bytes: u64,
     /// Consume a PROXY protocol v1 line before TLS.
     pub proxy_protocol: bool,
+    /// Also listen for QUIC (UDP) on the same port number as `-listen`.
+    pub quic: bool,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
@@ -73,8 +75,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         };
         // Boolean flags take no value. Without this, `-proxy-protocol -cert x`
         // would consume `-cert` as the value of `-proxy-protocol` and then
-        // report that `-cert` is missing.
-        let boolean = matches!(name, "proxy-protocol");
+        // report that `-cert` is missing. `-quic` has the same shape, so
+        // `-quic -cert x` must not swallow `-cert` either.
+        let boolean = matches!(name, "proxy-protocol" | "quic");
         let value = match inline {
             Some(value) => value,
             None if boolean => "true".to_owned(),
@@ -89,7 +92,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         flags.insert(name.to_owned(), value);
     }
 
-    let mut required = |flags: &mut HashMap<String, String>, name: &str| -> Result<String, String> {
+    let required = |flags: &mut HashMap<String, String>, name: &str| -> Result<String, String> {
         flags
             .remove(name)
             .ok_or_else(|| format!("-{name} is required\n{}", usage()))
@@ -120,6 +123,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     };
     let proxy_protocol = flags
         .remove("proxy-protocol")
+        .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
+    let quic = flags
+        .remove("quic")
         .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
     let log_path = flags.remove("log").map(PathBuf::from);
     let stats_path = flags.remove("stats").map(PathBuf::from);
@@ -152,6 +158,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         idem_dir,
         idem_bytes: idem_mb.saturating_mul(1024 * 1024),
         proxy_protocol,
+        quic,
     })
 }
 
@@ -169,6 +176,7 @@ fn usage() -> String {
     out.push_str("  -idem-dir DIR    disk idempotency region (default off: memory only)\n");
     out.push_str("  -idem-mb N       idempotency region budget (default 512)\n");
     out.push_str("  -proxy-protocol  consume a PROXY protocol v1 line before TLS (default off)\n");
+    out.push_str("  -quic            also listen for QUIC on the same port, over UDP (default off)\n");
     out
 }
 
@@ -237,6 +245,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let server_options = ServerOptions {
             max_conns: options.max_conns,
             proxy_protocol: options.proxy_protocol,
+            quic: options.quic,
             ..ServerOptions::default()
         };
         let handle = RelayServer::start(
@@ -263,6 +272,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             options.dict_dir.display()
         );
         println!("  max-conns    {}", options.max_conns);
+        println!(
+            "  quic         {}",
+            if options.quic { "on (same port, UDP)" } else { "off" }
+        );
 
         let _ = tokio::signal::ctrl_c().await;
         println!("shutting down");
@@ -342,5 +355,27 @@ mod tests {
     fn help_returns_usage() {
         let error = parse(&args(&["-h"])).expect_err("help");
         assert!(error.starts_with("usage:"), "{error}");
+    }
+
+    #[test]
+    fn quic_is_off_by_default() {
+        let options = parse(&required_args(&[])).expect("defaults");
+        assert!(!options.quic, "-quic must default to off");
+        assert!(!options.proxy_protocol);
+    }
+
+    #[test]
+    fn quic_is_a_boolean_and_does_not_swallow_the_next_flag() {
+        // Bare `-quic` followed by another flag: if `quic` were parsed as a
+        // value-taking flag it would consume `-cert`.
+        let options = parse(&required_args(&["-quic"])).expect("bare -quic");
+        assert!(options.quic, "bare -quic must enable it");
+        // An explicit value form is still accepted, and a false value keeps it
+        // off rather than treating "false" as truthy.
+        let options = parse(&args(&[
+            "-cert", "c.pem", "-key", "k.pem", "-upstream", "http://127.0.0.1:9", "-quic=false",
+        ]))
+        .expect("-quic=false");
+        assert!(!options.quic, "-quic=false must stay off");
     }
 }

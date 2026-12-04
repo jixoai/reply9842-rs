@@ -65,6 +65,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use r9842_transport::quic::{QuicConnection, QuicListener};
 use r9842_transport::tls::TlsAcceptor;
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::{Semaphore, watch};
@@ -203,6 +204,19 @@ impl RelayServer {
             .local_addr()
             .map_err(|source| Error::Bind { source })?;
 
+        // QUIC shares the TCP port *number* without sharing the socket: TCP is
+        // SOCK_STREAM, QUIC is UDP. One `-listen` therefore covers both, the
+        // way the Go server's `-listen 0.0.0.0:28443` does. Binding after the
+        // TCP listener means a `:0` request resolves to one port that both
+        // transports use.
+        let quic = if config.options.quic {
+            let listener = QuicListener::bind(local_addr, &config.cert_pem, &config.key_pem)
+                .map_err(quic_bind_error)?;
+            Some(Arc::new(listener))
+        } else {
+            None
+        };
+
         let pumps = Arc::new(PumpRegistry::default());
         let resume_budget_bytes = config.options.resume_budget_bytes;
         let state = Arc::new(ServerState {
@@ -238,7 +252,7 @@ impl RelayServer {
                 }
             });
         }
-        let task = tokio::spawn(accept_loop(listener, acceptor, state, receiver));
+        let task = tokio::spawn(accept_loop(listener, acceptor, quic, state, receiver));
 
         Ok(ServerHandle {
             addr: local_addr,
@@ -246,6 +260,16 @@ impl RelayServer {
             task: Some(task),
             pumps,
         })
+    }
+}
+
+/// Maps a QUIC bind failure onto the server's startup error type.
+fn quic_bind_error(error: r9842_transport::TransportError) -> Error {
+    match error {
+        r9842_transport::TransportError::Io(source) => Error::Bind { source },
+        other => Error::Bind {
+            source: std::io::Error::other(other.to_string()),
+        },
     }
 }
 
@@ -311,14 +335,37 @@ impl Drop for ServerHandle {
 }
 
 /// Accepts connections until shutdown, enforcing the concurrency cap.
+///
+/// The cap is one [`Semaphore`] shared by both transports, so a QUIC connection
+/// cannot bypass `max_conns` by arriving over UDP. See [`accept_quic_one`] for
+/// what exactly holds a permit.
 async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    quic: Option<Arc<QuicListener>>,
     state: Arc<ServerState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let semaphore = Arc::new(Semaphore::new(state.options.max_conns));
     let mut connections = JoinSet::new();
+
+    // QUIC accept work runs in its own task, not as a `select!` branch. The
+    // accept call completes the handshake inline with a 5 s deadline, so a
+    // branch here would let one slow QUIC peer delay TCP accepts by up to the
+    // handshake timeout — the coupling the TCP path already avoids by never
+    // handshaking inline. Both transports then share the semaphore by `Arc`.
+    let quic_task = match quic.as_ref() {
+        Some(listener) => {
+            let listener = Arc::clone(listener);
+            let state = Arc::clone(&state);
+            let semaphore = Arc::clone(&semaphore);
+            let mut shutdown = shutdown.clone();
+            Some(tokio::spawn(async move {
+                accept_quic_loop(listener, state, semaphore, &mut shutdown).await;
+            }))
+        }
+        None => None,
+    };
 
     loop {
         tokio::select! {
@@ -355,12 +402,7 @@ async fn accept_loop(
                         Ok(stream) => stream,
                         Err(_) => return,
                     };
-                    let _ = session::Connection::serve(
-                        Box::new(stream),
-                        Arc::clone(&state),
-                        "tcp",
-                    )
-                    .await;
+                    let _ = session::Connection::serve(Box::new(stream), state, "tcp").await;
                 });
             }
             joined = connections.join_next(), if !connections.is_empty() => {
@@ -369,6 +411,109 @@ async fn accept_loop(
         }
     }
 
+    // The QUIC loop closes its endpoint and joins its sessions before it
+    // returns, so awaiting it here is what makes QUIC part of the same
+    // teardown: nothing is left spawning into a dying server.
+    if let Some(task) = quic_task {
+        let _ = task.await;
+    }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
+}
+
+/// Accepts QUIC connections until shutdown, one session per connection.
+///
+/// # Permit granularity
+///
+/// The permit is held for the whole connection, and this server serves exactly
+/// **one session per connection** (see [`accept_quic_one`]). Per-connection and
+/// per-session therefore coincide, so one permit can neither under-count a
+/// connection nor hide extra sessions behind a single permit. If this ever
+/// serves many streams per connection, the permit must move inside the
+/// per-stream task instead.
+async fn accept_quic_loop(
+    listener: Arc<QuicListener>,
+    state: Arc<ServerState>,
+    semaphore: Arc<Semaphore>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    // Sessions are owned here, not detached: shutdown must be able to abort
+    // them and wait, exactly like the TCP `connections` set. The outer loop
+    // awaits this whole task before tearing down, so nothing spawns into a
+    // dying server.
+    let mut sessions: JoinSet<()> = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept_connection() => {
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    // One bad datagram must not take the listener down; the
+                    // TCP path `continue`s on error for the same reason.
+                    Err(_) => continue,
+                };
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    // Over the cap: close the QUIC connection rather than drop
+                    // the handle, so the peer is told instead of left to idle.
+                    connection.close(b"too many connections");
+                    continue;
+                };
+                let state = Arc::clone(&state);
+                // The session runs in its own task so this loop can keep
+                // accepting. The permit moves into that task, which is what
+                // keeps the connection counted until its session ends.
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    accept_quic_one(connection, state).await;
+                });
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                let _ = joined;
+            }
+        }
+    }
+
+    // Closing the endpoint tells every live connection to stop, which ends
+    // their sessions; abort is the backstop for a session stuck in a write.
+    listener.close();
+    sessions.abort_all();
+    while sessions.join_next().await.is_some() {}
+}
+
+/// Serves the first (and only) session of one accepted QUIC connection.
+///
+/// # Why one session per connection
+///
+/// A QUIC connection may host many concurrent bidi streams, each its own wire
+/// v3 session, and the transport exposes `accept_connection` for exactly that.
+/// This server deliberately takes only the first session: serving every stream
+/// would mean tracking a connection's lifetime against the `JoinSet` and the
+/// permit, and a peer that opens streams forever would pin a permit even after
+/// its last session ended. One session per connection is the simpler bound and
+/// cannot leak — when it returns, the connection is closed and both the stream
+/// and the UDP socket are released.
+///
+/// The tradeoff is one extra QUIC handshake per session versus stream reuse;
+/// wire v3 clients already dial per session (`QuicDialer::dial` opens a
+/// connection and one stream), so this matches how they behave today.
+async fn accept_quic_one(connection: QuicConnection, state: Arc<ServerState>) {
+    let stream = match connection.accept_session().await {
+        Ok(stream) => stream,
+        // No stream within the session deadline (or the peer left): closing
+        // releases the connection's resources.
+        Err(_) => {
+            connection.close(b"no session");
+            return;
+        }
+    };
+    let _ = session::Connection::serve(Box::new(stream), state, "quic").await;
+    // The session is over; drop the connection so its remaining streams and
+    // UDP resources are released rather than lingering until the idle timeout.
+    connection.close(b"session complete");
 }

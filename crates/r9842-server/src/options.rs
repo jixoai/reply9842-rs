@@ -61,6 +61,15 @@ pub struct ServerOptions {
     /// is a no-op for a direct client, but a misdetection on the LB side is a
     /// deployment error, not something to paper over.
     pub proxy_protocol: bool,
+    /// Also listen for QUIC on the same port number, over UDP.
+    ///
+    /// TCP and QUIC can share a port number because one is a stream socket and
+    /// the other is datagram; this matches the Go server's single `-listen`
+    /// flag. Off by default: the Go production server does not enable QUIC
+    /// either, so leaving it off keeps the two server versions behaviourally
+    /// identical on a transport that has never been validated in production.
+    /// Turning it on is an operator decision.
+    pub quic: bool,
 }
 
 impl Default for ServerOptions {
@@ -77,6 +86,7 @@ impl Default for ServerOptions {
             upstream_idle_timeout: Duration::from_secs(120),
             server_name: DEFAULT_SERVER_NAME.to_owned(),
             proxy_protocol: false,
+            quic: false,
         }
     }
 }

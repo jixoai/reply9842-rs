@@ -21,7 +21,10 @@ thiserror.workspace = true
 tokio.workspace = true
 
 r9842-codec = { path = "../r9842-codec" }
-r9842-transport = { path = "../r9842-transport" }
+# `quic` is named explicitly rather than inherited from the transport's default
+# features: the server's QUIC listener and the QUIC tests must both exist even if
+# someone later trims the default set.
+r9842-transport = { path = "../r9842-transport", features = ["quic"] }
 r9842-wire = { path = "../r9842-wire" }
 
 [dev-dependencies]
