@@ -52,6 +52,7 @@ const PROBE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// be opened, or the listener cannot be bound.
 pub fn run(args: Args) -> Result<(), String> {
     let config = validated(&args)?;
+    warn_insecure_routes(&config);
     probe_tunnel(&config)?;
     let (sink, writer) = EventLogger::open(args.log.as_deref())?;
     let result = serve(config, sink);
@@ -60,6 +61,41 @@ pub fn run(args: Args) -> Result<(), String> {
         eprintln!("r9842: dropped {dropped} events (log consumer too slow)");
     }
     result
+}
+
+/// Announces every route that skips certificate verification.
+///
+/// `-insecure` disables TLS peer verification for the *whole* tunnel, which
+/// makes the connection indistinguishable from a man-in-the-middle proxy. The
+/// flag is legitimate for a self-signed certificate during a rollout, but it
+/// must never be silent: without a line like this an operator has no way to
+/// audit which deployments are running unverified (openspec
+/// `guard-insecure-mode`). Names the affected routes so a multi-route config
+/// cannot hide one behind the others.
+fn warn_insecure_routes(config: &Config) {
+    let insecure = insecure_route_ids(config);
+    if insecure.is_empty() {
+        return;
+    }
+    eprintln!(
+        "r9842: WARNING: TLS certificate verification is DISABLED for route(s) {}. \
+         The tunnel is not authenticated and can be impersonated; use -insecure \
+         only with a self-signed certificate you control.",
+        insecure.join(", ")
+    );
+}
+
+/// Route ids that skip certificate verification, in configuration order.
+///
+/// Split out of [`warn_insecure_routes`] so the decision is testable without
+/// capturing stderr.
+fn insecure_route_ids(config: &Config) -> Vec<&str> {
+    config
+        .routes
+        .iter()
+        .filter(|route| route.insecure)
+        .map(|route| route.id.as_str())
+        .collect()
 }
 
 /// Checks the CLI-level invariants and normalizes the client configuration.
@@ -142,5 +178,53 @@ async fn wait_for_signal() -> Result<&'static str, String> {
             .await
             .map_err(|error| format!("failed to install the SIGINT handler: {error}"))?;
         Ok("SIGINT")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r9842_client::config::{FeaturePolicy, RouteConfig, TransportKind};
+
+    fn config_with_routes(insecure_flags: &[(&str, bool)]) -> Config {
+        Config {
+            listen: "127.0.0.1:0".parse().expect("addr"),
+            server: "127.0.0.1:1".to_owned(),
+            server_name: Some("localhost".to_owned()),
+            auth_token: None,
+            transport: TransportKind::Tcp,
+            features: FeaturePolicy::default(),
+            history_dir: std::path::PathBuf::new(),
+            history_bytes: 0,
+            routes: insecure_flags
+                .iter()
+                .map(|(id, insecure)| RouteConfig {
+                    insecure: *insecure,
+                    ..RouteConfig::direct(*id, "127.0.0.1:1")
+                })
+                .collect(),
+            secrets: std::sync::Arc::new(|| None),
+        }
+    }
+
+    #[test]
+    fn a_verified_route_produces_no_warning() {
+        let config = config_with_routes(&[("route-a", false)]);
+        assert!(insecure_route_ids(&config).is_empty());
+    }
+
+    #[test]
+    fn an_insecure_route_is_named() {
+        let config = config_with_routes(&[("route-a", true), ("route-b", false)]);
+        assert_eq!(insecure_route_ids(&config), vec!["route-a"]);
+    }
+
+    #[test]
+    fn every_insecure_route_is_named_so_none_hides_behind_another() {
+        // The regression this guards: a single warning that only says
+        // "something is insecure" cannot tell an operator which route in a
+        // multi-route config was misconfigured.
+        let config = config_with_routes(&[("alpha", true), ("beta", false), ("gamma", true)]);
+        assert_eq!(insecure_route_ids(&config), vec!["alpha", "gamma"]);
     }
 }
