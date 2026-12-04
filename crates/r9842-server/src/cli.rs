@@ -13,9 +13,22 @@ use crate::dictionary::Dictionary;
 use crate::options::ServerOptions;
 use crate::{RelayServer, ServerConfig};
 
-/// Default dictionary budget, matching the Go server's `-cache-mb`.
+/// Default dictionary budget: **disk**, matching the Go server's `-cache-mb`.
+///
+/// This is a **on-disk** budget. `Dictionary` keeps only an index
+/// (`BaseId → (size, path)`, roughly 100 B per entry) in memory and reads each
+/// base off disk per request, so 256 MB here costs no measurable RSS. It is
+/// deliberately not counted against [`crate::MEMORY_BUDGET_BYTES`]: the owner's
+/// rule is that immutable content persists and streams, and a dictionary base
+/// is exactly that.
 pub const DEFAULT_DICT_MB: u64 = 256;
-/// Default idempotency-region budget, matching the Go server's `-idem-mb`.
+/// Default idempotency-region budget: **disk**, matching the Go server's
+/// `-idem-mb`.
+///
+/// Also on-disk: `IdemStore` holds one index entry per retained response
+/// (key, status, headers, byte length, paths — roughly 150 B) and reads bodies
+/// with `fs::read` when a `RESUME` asks for one. The body budget never becomes
+/// resident, so it does not compete with the 64 MB process target.
 pub const DEFAULT_IDEM_MB: u64 = 512;
 /// Default listen address (all interfaces on the tunnel port).
 const DEFAULT_LISTEN: &str = "0.0.0.0:28443";
@@ -169,12 +182,12 @@ fn usage() -> String {
     out.push_str("  -key PATH        PEM private key (required)\n");
     out.push_str("  -upstream URL    http://host[:port] base to forward to (required)\n");
     out.push_str("  -dict-dir DIR    dictionary bodies root (default /var/lib/reply9842/dicts)\n");
-    out.push_str("  -dict-mb N       dictionary budget in MB (default 256)\n");
-    out.push_str("  -max-conns N     concurrent connection cap (default 64)\n");
+    out.push_str("  -dict-mb N       dictionary budget in MB, on disk (default 256)\n");
+    out.push_str("  -max-conns N     concurrent connection cap (default 32)\n");
     out.push_str("  -log PATH        per-request JSONL log (default off)\n");
     out.push_str("  -stats PATH      periodic stats snapshot (default off)\n");
     out.push_str("  -idem-dir DIR    disk idempotency region (default off: memory only)\n");
-    out.push_str("  -idem-mb N       idempotency region budget (default 512)\n");
+    out.push_str("  -idem-mb N       idempotency region budget in MB, on disk (default 512)\n");
     out.push_str("  -proxy-protocol  consume a PROXY protocol v1 line before TLS (default off)\n");
     out.push_str("  -quic            also listen for QUIC on the same port, over UDP (default off)\n");
     out
@@ -308,6 +321,47 @@ mod tests {
         assert_eq!(options.listen, DEFAULT_LISTEN);
         assert_eq!(options.dict_bytes, DEFAULT_DICT_MB * 1024 * 1024);
         assert_eq!(options.max_conns, crate::DEFAULT_MAX_CONNS);
+    }
+
+    /// The flags this binary can set must not push the process past the
+    /// memory target.
+    ///
+    /// `-dict-mb` and `-idem-mb` are disk budgets: the stores read bodies off
+    /// disk and keep only an index, so they are deliberately absent from the
+    /// sum. `-max-conns` is the one flag here that is memory, so it is the one
+    /// the gate can catch.
+    #[test]
+    fn the_cli_defaults_stay_within_the_memory_target() {
+        let options = parse(&required_args(&[])).expect("defaults");
+        let derived = crate::ServerOptions {
+            max_conns: options.max_conns,
+            ..crate::ServerOptions::default()
+        }
+        .estimated_peak_bytes();
+        assert!(
+            derived <= crate::MEMORY_BUDGET_BYTES,
+            "the CLI defaults derive {derived} bytes, over the {}-byte target",
+            crate::MEMORY_BUDGET_BYTES
+        );
+    }
+
+    /// A deployment that raises `-max-conns` past the budget must be visible,
+    /// not silently accepted as "just a concurrency knob".
+    ///
+    /// This does not reject the value — an operator may have a larger host —
+    /// but it pins that the *default* is the value that fits, so a future edit
+    /// raising the default fails here rather than in production.
+    #[test]
+    fn the_connection_cap_is_the_memory_relevant_flag() {
+        let base = crate::ServerOptions::default();
+        let doubled = crate::ServerOptions {
+            max_conns: base.max_conns * 2,
+            ..ServerOptions::default()
+        };
+        assert!(
+            doubled.estimated_peak_bytes() > base.estimated_peak_bytes(),
+            "raising max_conns must raise the derived footprint"
+        );
     }
 
     #[test]

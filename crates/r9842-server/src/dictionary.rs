@@ -399,19 +399,27 @@ fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<RebuiltIndex> {
             }
             continue;
         }
-        let Ok(contents) = fs::read(&path) else {
+        // The index entry stores `id`, `size` and `path` only; `get` reads the
+        // body off disk per request and checks that length before decoding.
+        // Reading every body here to learn a length `metadata` already returned
+        // made startup open the whole dictionary: with a 45 MB corpus that is
+        // 45 MB of transient RSS, and with the previous 256 MB default it would
+        // have been 256 MB against a 64 MB process target.
+        //
+        // A body is therefore admitted on its recorded length. A file that
+        // shrinks to something below `MIN_DICT_BODY` in place — only possible
+        // through external tampering, since inserts go through a temp file and
+        // rename — is dropped on the next `get`, which compares the length it
+        // read against `entry.size` and forgets the entry on a mismatch.
+        // A body longer than `usize` cannot be read into memory on this
+        // target, so it could never serve as a delta base. Skipping it keeps
+        // `Entry::size` honest instead of truncating a length comparison that
+        // `get` relies on.
+        let Ok(size) = usize::try_from(size) else {
             let _ = fs::remove_file(&path);
             continue;
         };
-        if contents.len() < MIN_DICT_BODY {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let entry = Arc::new(Entry {
-            id,
-            size: contents.len(),
-            path,
-        });
+        let entry = Arc::new(Entry { id, size, path });
         used_bytes = used_bytes.saturating_add(entry.size as u64);
         by_id.insert(id, Arc::clone(&entry));
         entries.push(entry);

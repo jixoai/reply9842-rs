@@ -71,10 +71,13 @@ use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-pub use dictionary::Dictionary;
+pub use dictionary::{Dictionary, MIN_DICT_BODY};
 pub use idem::{IdemStore, Meta};
 pub use error::{Error, Result};
-pub use options::{DEFAULT_MAX_CONNS, DEFAULT_SERVER_NAME, ServerOptions, parse_feature_list};
+pub use options::{
+    DEFAULT_MAX_CONNS, DEFAULT_RESUME_BUDGET_BYTES, DEFAULT_SERVER_NAME, IDLE_BASE_BYTES,
+    MEMORY_BUDGET_BYTES, PER_CONNECTION_BYTES, ServerOptions, parse_feature_list,
+};
 pub use stats::{RequestRecord, Snapshot, Stats};
 pub use upstream::{UpstreamBase, UpstreamSet};
 

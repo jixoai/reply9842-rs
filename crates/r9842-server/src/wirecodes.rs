@@ -29,6 +29,13 @@ pub(crate) const UPSTREAM_TIMEOUT: u16 = 2002;
 pub(crate) const UPSTREAM_RESET: u16 = 2003;
 /// `2004 UPSTREAM_BAD_RESPONSE`.
 pub(crate) const UPSTREAM_BAD_RESPONSE: u16 = 2004;
+/// `4001 DOWNSTREAM_GONE`.
+///
+/// Reported when a non-retained response could not be written because the
+/// downstream stopped consuming it. The un-retained path applies backpressure
+/// instead of buffering the body, so its stall surfaces here rather than as
+/// unbounded memory growth.
+pub(crate) const DOWNSTREAM_GONE: u16 = 4001;
 
 /// How an upstream exchange failed before a response head was available.
 #[derive(Debug)]

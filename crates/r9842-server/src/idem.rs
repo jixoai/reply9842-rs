@@ -378,6 +378,22 @@ impl IdemStore {
     /// entry; a failed write rolls the entry back. Eviction happens afterwards,
     /// with the unlinks outside the lock.
     pub fn put(&self, meta: Meta, body: &[u8]) -> io::Result<()> {
+        let chunks = [bytes::Bytes::copy_from_slice(body)];
+        self.put_chunks(meta, &chunks)
+    }
+
+    /// Stores a body held as a list of immutable chunks, without joining them.
+    ///
+    /// The body is written chunk by chunk into the temporary file, so the
+    /// caller's `Bytes` handles are shared rather than copied into one
+    /// contiguous `Vec`. For a `RESUME` retention of an 8 MiB response this
+    /// removes a second 8 MiB allocation on the pump task at exactly the moment
+    /// the response ended — the peak the Owner's "immutable content belongs on
+    /// disk, streamed" rule is about.
+    ///
+    /// Concatenating first would also be correct; streaming is chosen because
+    /// the chunks already exist and only their bytes are needed on disk.
+    pub fn put_chunks(&self, meta: Meta, chunks: &[bytes::Bytes]) -> io::Result<()> {
         let Some(idem_key) = parse_key_hex(&meta.idem_key) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -407,7 +423,7 @@ impl IdemStore {
         }
 
         io_delay();
-        if let Err(error) = write_atomic(&entry.body_path, body)
+        if let Err(error) = write_chunks_atomic(&entry.body_path, chunks)
             .and_then(|()| write_atomic(&entry.meta_path, entry.meta.encode().as_bytes()))
         {
             // Roll back so a later `put` retries instead of pointing at files
@@ -735,6 +751,44 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Writes a chunk list to `path` through a temp file plus rename.
+///
+/// Same durability contract as [`write_atomic`] (no fsync — the region is a
+/// cache), but the body is appended chunk by chunk instead of being joined into
+/// one buffer first. The chunks are borrowed `Bytes` handles, so this holds no
+/// second copy of the body.
+fn write_chunks_atomic(path: &Path, chunks: &[bytes::Bytes]) -> io::Result<()> {
+    let temp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("tmp")
+    ));
+    let write = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        for chunk in chunks {
+            file.write_all(chunk)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Not part of the public surface; kept for the `Duration` import used by
 /// callers that build a `created_at` from a TTL.
 #[allow(dead_code)]
@@ -745,8 +799,9 @@ fn ttl_deadline(ttl: Duration) -> u64 {
 /// What to persist once an upstream response completes.
 ///
 /// Handed to the pump task when the request carried `RESUME_ENABLED` and the
-/// server has a disk region. The pump calls [`RetainPlan::persist`] exactly
-/// when the body ends — the one moment the full plaintext exists in memory.
+/// server has a disk region. The pump calls [`RetainPlan::persist`] when the
+/// body ends, then the chunks it has been holding are written straight to disk
+/// rather than joined into a second in-memory copy.
 #[derive(Debug, Clone)]
 pub struct RetainPlan {
     store: Arc<IdemStore>,
@@ -769,14 +824,11 @@ impl RetainPlan {
     /// and this method has exactly one caller (`upstream.rs`). Publishing it
     /// wider would only widen the surface for no gain.
     pub(crate) fn persist(&self, buffer: &crate::buffer::BufferState) {
-        let (status, headers, body) = {
+        let (status, headers, chunked) = {
             let inner = buffer.lock();
-            let mut body = Vec::with_capacity(inner.total as usize);
-            for chunk in &inner.chunks {
-                body.extend_from_slice(chunk);
-            }
-            (inner.status.unwrap_or(0), inner.headers.clone(), body)
+            (inner.status.unwrap_or(0), inner.headers.clone(), inner.chunks.clone())
         };
+        let body_len: u64 = chunked.iter().map(|chunk| chunk.len() as u64).sum();
         let meta = Meta {
             idem_key: hex(&self.idem_key),
             status,
@@ -784,13 +836,20 @@ impl RetainPlan {
                 .iter()
                 .map(|header| (header.name.clone(), header.value.clone()))
                 .collect(),
-            body_len: body.len() as u64,
+            body_len,
             final_: true,
             created_at: unix_now(),
         };
-        // A failed persist only costs one resume; the response was already
-        // delivered, so this must not surface as a request error.
-        let _ = self.store.put(meta, &body);
+        // The chunks are cloned handles (`Bytes`), not copies: the bytes stay
+        // shared with the buffer while the file is written chunk by chunk, so
+        // persisting an 8 MiB body no longer creates a second 8 MiB `Vec`. The
+        // Owner's rule is that immutable content belongs on disk and streams;
+        // concatenating it in RAM first was the one place this server still
+        // copied a whole body.
+        //
+        // A failed persist only costs one resume — the response was already
+        // delivered — so this must not surface as a request error.
+        let _ = self.store.put_chunks(meta, &chunked);
     }
 
     /// The key this plan writes under.

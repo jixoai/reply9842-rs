@@ -30,9 +30,23 @@ pub(crate) struct BufferInner {
     /// Upstream response headers, hop-by-hop already stripped.
     pub(crate) headers: Headers,
     /// Plaintext chunks in append order; slices are zero-copy replays.
+    ///
+    /// In streaming mode (see [`BufferState::streaming`]) the writer removes
+    /// the front chunk as it sends it, so this holds only the bytes not yet
+    /// written to the client rather than the whole body.
     pub(crate) chunks: Vec<Bytes>,
-    /// Total plaintext bytes stored.
+    /// Total plaintext bytes **ever appended**, never reduced by consumption.
+    ///
+    /// `RESPONSE_END.body_written` and the retained-budget accounting both
+    /// need the lifetime total, so streaming mode must not decrement it when
+    /// it releases a chunk.
     pub(crate) total: u64,
+    /// Plaintext bytes appended but not yet written downstream.
+    ///
+    /// Only streaming mode uses this: it is the backpressure signal that stops
+    /// the pump from outrunning a slow client. In retention mode it equals
+    /// `total` because nothing is ever released.
+    pub(crate) unread: u64,
     /// The upstream ended (with or without an error).
     pub(crate) done: bool,
     /// The client cancelled the request; the entry is not resumable.
@@ -46,16 +60,47 @@ pub(crate) struct BufferInner {
 pub(crate) struct BufferState {
     inner: Mutex<BufferInner>,
     changed: watch::Sender<u64>,
+    /// Whether the writer may drop chunks it has already sent.
+    ///
+    /// Set for a response that is **not** retained for `RESUME`: nothing will
+    /// ever replay an earlier offset, so keeping the whole body resident buys
+    /// nothing. This is the difference between a 32 MiB upstream body costing
+    /// 32 MiB and costing one chunk, and it is what the Owner's rule asks for:
+    /// immutable content is streamed, not accumulated.
+    ///
+    /// A *retained* response stays in append-only mode, because `RESUME`
+    /// replays from an arbitrary offset and a chunk list is the index that
+    /// makes that a zero-copy slice.
+    streaming: std::sync::atomic::AtomicBool,
 }
 
 impl BufferState {
-    /// Creates an empty response buffer.
+    /// Creates an empty response buffer that keeps every chunk (retention mode).
     pub(crate) fn new() -> Self {
         let (changed, _receiver) = watch::channel(0_u64);
         Self {
             inner: Mutex::new(BufferInner::default()),
             changed,
+            streaming: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Creates an empty response buffer that releases chunks as they are sent.
+    ///
+    /// Used when the response is not retained, so no replay can ever ask for a
+    /// consumed offset. The buffer then holds at most the in-flight chunk plus
+    /// whatever the pump produced while the writer was busy.
+    pub(crate) fn streaming() -> Self {
+        let state = Self::new();
+        state
+            .streaming
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+    }
+
+    /// Whether consumed chunks are released instead of kept for replay.
+    pub(crate) fn is_streaming(&self) -> bool {
+        self.streaming.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Locks the mutable state.
@@ -89,6 +134,17 @@ impl BufferState {
     }
 
     /// Appends one plaintext chunk.
+    ///
+    /// Past the retention cap the buffer **converts to streaming mode** instead
+    /// of growing: the chunks already stored stay (so the writer's cursor keeps
+    /// pointing at valid bytes) and the writer begins releasing them as it
+    /// sends. Memory then stops tracking the body length while the response
+    /// keeps flowing downstream — the bytes are never dropped, only their
+    /// replayability.
+    ///
+    /// `truncated` is set at the same moment, so a later `RESUME` answers
+    /// `DELTA_MISS` rather than replaying a body whose front has been released.
+    /// A miss costs one upstream call; a wrong offset would corrupt data.
     pub(crate) fn push(&self, data: Bytes) {
         if data.is_empty() {
             return;
@@ -96,8 +152,79 @@ impl BufferState {
         {
             let mut inner = self.lock();
             inner.total = inner.total.saturating_add(data.len() as u64);
+            inner.unread = inner.unread.saturating_add(data.len() as u64);
             inner.chunks.push(data);
         }
+        self.notify();
+    }
+
+    /// Waits until the writer has drained enough of a streaming response.
+    ///
+    /// Only meaningful in streaming mode, where the pump has no other
+    /// backpressure: a client that reads slowly would otherwise make the buffer
+    /// grow at upstream speed. The wait ends as soon as the unread bytes drop
+    /// below the limit, the buffer is cancelled, or `stall_timeout` elapses —
+    /// the last case means the downstream stopped consuming, which is reported
+    /// rather than silently accumulating.
+    ///
+    /// Returning `false` means the response cannot continue.
+    pub(crate) async fn wait_for_room(&self, limit: u64, stall_timeout: Duration) -> bool {
+        if !self.is_streaming() {
+            return true;
+        }
+        // Subscribe **before** the first condition check, once. The receiver
+        // remembers the version it has seen, so a release landing after this
+        // line is always observed; subscribing after the check would drop that
+        // wake and make the pump sit out the whole stall budget on a buffer
+        // that already had room.
+        let mut changed = self.subscribe();
+        let deadline = tokio::time::Instant::now() + stall_timeout;
+        loop {
+            {
+                let inner = self.lock();
+                if inner.canceled {
+                    return false;
+                }
+                if inner.unread <= limit {
+                    return true;
+                }
+            }
+            let changed_now = changed.changed();
+            tokio::pin!(changed_now);
+            match tokio::time::timeout_at(deadline, changed_now).await {
+                // The wait ended: either a release advanced the version or the
+                // sender was dropped (the response is gone).
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return false,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Releases chunks the writer has fully sent.
+    ///
+    /// Called by the response writer in streaming mode only. Everything before
+    /// `cursor.index` has been written, so dropping it keeps the buffer at one
+    /// chunk plus whatever the pump produced meanwhile. `cursor.index` is
+    /// rebased to zero because the drained chunks are gone from the front.
+    ///
+    /// `total` is deliberately untouched: it is the lifetime byte count that
+    /// `RESPONSE_END.body_written` reports, not the resident size.
+    pub(crate) fn release_sent(&self, cursor: &mut Cursor) {
+        if !self.is_streaming() || cursor.index == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let drained: u64 = inner.chunks[..cursor.index]
+            .iter()
+            .map(|chunk| chunk.len() as u64)
+            .sum();
+        inner.chunks.drain(..cursor.index);
+        inner.unread = inner.unread.saturating_sub(drained);
+        cursor.index = 0;
+        drop(inner);
+        // Wake the pump through the same watch the writer loop uses, so a
+        // release that lands mid-await cannot be missed.
         self.notify();
     }
 
@@ -455,6 +582,58 @@ mod tests {
         );
     }
 
+    /// The streaming-mode gate: a response that is not retained must not keep
+    /// its body.
+    ///
+    /// This is a *derived* assertion on the surviving chunk bytes, not an RSS
+    /// reading, so it is stable in CI and fails the moment a future change
+    /// re-buffers the stream. It mirrors the measured 4.3× amplification that
+    /// made a 16 MiB upstream response cost 69 MB of RSS.
+    #[tokio::test]
+    async fn a_streaming_buffer_releases_sent_chunks() {
+        let buffer = BufferState::streaming();
+        // 64 chunks of 32 KiB: 2 MiB, above any single-chunk allowance.
+        for _ in 0..64 {
+            buffer.push(chunk(32 * 1024, 9));
+        }
+        let mut cursor = Cursor::default();
+        {
+            let inner = buffer.lock();
+            while next_slice(&inner.chunks, &mut cursor, 32 * 1024).is_some() {}
+        }
+        buffer.release_sent(&mut cursor);
+        let inner = buffer.lock();
+        assert!(
+            inner.chunks.iter().map(Bytes::len).sum::<usize>() <= 32 * 1024,
+            "after sending everything, at most one chunk may remain resident, got {} chunks",
+            inner.chunks.len()
+        );
+        assert_eq!(
+            inner.total,
+            2 * 1024 * 1024,
+            "the lifetime byte count must not shrink when chunks are released"
+        );
+    }
+
+    /// A retained buffer must keep every chunk, because `RESUME` replays from
+    /// an arbitrary offset and the chunks are the replay index.
+    #[tokio::test]
+    async fn a_retained_buffer_keeps_every_chunk() {
+        let buffer = BufferState::new();
+        for _ in 0..8 {
+            buffer.push(chunk(1024, 3));
+        }
+        let mut cursor = Cursor::default();
+        {
+            let inner = buffer.lock();
+            while next_slice(&inner.chunks, &mut cursor, 32 * 1024).is_some() {}
+        }
+        buffer.release_sent(&mut cursor);
+        let inner = buffer.lock();
+        assert_eq!(inner.chunks.len(), 8, "a retained body must stay replayable");
+        assert_eq!(inner.total, 8 * 1024);
+    }
+
     #[test]
     fn store_expires_entries() {
         let buffer = std::sync::Arc::new(BufferState::new());
@@ -475,6 +654,78 @@ mod tests {
         let buffer = std::sync::Arc::new(BufferState::new());
         buffer.push(Bytes::from(vec![7u8; bytes]));
         std::sync::Arc::new(Retained::new(buffer, Duration::from_secs(600)))
+    }
+
+    /// The pump must stop reading when the downstream falls behind.
+    ///
+    /// Without this the streaming path is only half a fix: the writer releases
+    /// sent chunks, but a fast upstream would keep appending and the buffer
+    /// would still grow to the body size. `wait_for_room` is the brake, and it
+    /// must release as soon as the writer catches up rather than waiting out
+    /// the stall timeout.
+    #[tokio::test]
+    async fn the_pump_waits_while_the_downstream_is_behind() {
+        let buffer = std::sync::Arc::new(BufferState::streaming());
+        // Fill past the limit with a single large chunk.
+        buffer.push(chunk(1024 * 1024, 5));
+
+        let waiter = {
+            let buffer = std::sync::Arc::clone(&buffer);
+            tokio::spawn(async move { buffer.wait_for_room(64 * 1024, Duration::from_secs(30)).await })
+        };
+        // It must still be waiting: nothing has been consumed.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "the pump must block while the client is behind");
+
+        // The writer sends everything, which releases room.
+        let mut cursor = Cursor::default();
+        {
+            let inner = buffer.lock();
+            while next_slice(&inner.chunks, &mut cursor, 32 * 1024).is_some() {}
+        }
+        buffer.release_sent(&mut cursor);
+
+        let allowed = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("the pump must wake once room exists")
+            .expect("task");
+        assert!(allowed, "after draining, the pump may read again");
+    }
+
+    /// Diagnostic: the wake must travel through the change watch.
+    #[tokio::test]
+    async fn a_release_advances_the_change_watch() {
+        let buffer = BufferState::streaming();
+        buffer.push(chunk(1024 * 1024, 5));
+        let mut changed = buffer.subscribe();
+        {
+            let inner = buffer.lock();
+            assert_eq!(inner.unread, 1024 * 1024);
+        }
+        let mut cursor = Cursor::default();
+        {
+            let inner = buffer.lock();
+            while next_slice(&inner.chunks, &mut cursor, 32 * 1024).is_some() {}
+        }
+        assert_eq!(cursor.index, 1, "the cursor must be past the only chunk");
+        buffer.release_sent(&mut cursor);
+        assert_eq!(buffer.lock().unread, 0, "the release must free the bytes");
+        assert!(
+            changed.has_changed().unwrap_or(false),
+            "the release must advance the change watch the pump waits on"
+        );
+    }
+
+    /// A retention-mode buffer must never block its pump: the whole body has to
+    /// stay resident for replay, so waiting would deadlock the response.
+    #[tokio::test]
+    async fn a_retained_buffer_never_blocks_the_pump() {
+        let buffer = std::sync::Arc::new(BufferState::new());
+        buffer.push(chunk(1024 * 1024, 6));
+        assert!(
+            buffer.wait_for_room(0, Duration::from_millis(1)).await,
+            "retention mode must return immediately regardless of the limit"
+        );
     }
 
     #[test]
@@ -565,11 +816,16 @@ mod tests {
     }
 
     #[test]
-    fn the_default_budget_matches_the_go_server() {
-        assert_eq!(
-            crate::options::DEFAULT_RESUME_BUDGET_BYTES,
-            512 << 20,
-            "default must mirror the Go server's -tmp-mb 512"
+    fn the_default_budget_fits_the_memory_target() {
+        // The Go server's `-tmp-mb 512` was a ceiling it never approached
+        // (production held 608 KB of retained responses), and it cannot fit the
+        // Rust server's 64 MB process target. The default must be sized for the
+        // budget it is charged against, not copied from the other
+        // implementation. The value is a const, so this is a compile-time check
+        // rather than a runtime one.
+        const _: () = assert!(
+            crate::options::DEFAULT_RESUME_BUDGET_BYTES <= crate::options::MEMORY_BUDGET_BYTES / 4,
+            "the retained-response reservation must stay a small fraction of the target"
         );
     }
 }

@@ -516,9 +516,23 @@ impl Connection {
             }
         };
 
-        let buffer = Arc::new(BufferState::new());
+        // Retention decides the buffer's lifetime policy, so it must be known
+        // before the buffer exists.
+        //
+        // A retained response keeps every chunk: `RESUME` may replay any
+        // offset, and an append-only chunk list is the index that makes that a
+        // zero-copy slice. A non-retained response is a pure stream — nothing
+        // will ever ask for an earlier byte — so the writer releases chunks as
+        // it sends them and the resident set stays at one chunk, not the whole
+        // body. Without that split, a 32 MiB upstream body occupied 32 MiB of
+        // RAM even with `RESUME` off entirely.
         let retains = self.options.features.contains(Feature::RESUME)
             && request.flags.contains(RequestFlags::RESUME_ENABLED);
+        let buffer = Arc::new(if retains {
+            BufferState::new()
+        } else {
+            BufferState::streaming()
+        });
         if retains {
             let retained = Arc::new(Retained::new(Arc::clone(&buffer), self.options.resume_ttl));
             self.store.insert(request.idem_key, retained);
@@ -537,8 +551,14 @@ impl Connection {
         // task; it finishes on the blocking pool, never on an async worker.
         // `insert` is idempotent (content addressing), so the request that
         // just used this body as its base writes nothing new.
+        //
+        // `Bytes::clone` is a refcount bump, not a copy: `plaintext.to_vec()`
+        // here duplicated the whole body at the exact moment the request
+        // completed, which measured +31 MB for a 31 MiB request — a doubling
+        // of the largest single allocation the process makes. The upstream
+        // request and the blocking write now share one buffer.
         if let Some(dictionary) = self.dictionary.as_ref().cloned() {
-            let body = plaintext.to_vec();
+            let body = plaintext.clone();
             drop(tokio::task::spawn_blocking(move || dictionary.insert(&body)));
         }
 
@@ -1176,6 +1196,11 @@ async fn stream_frames(sink: FrameSink) {
                     return;
                 }
             }
+            // Streaming mode: those bytes are downstream now, so drop them.
+            // This is what keeps a non-retained 32 MiB body from occupying
+            // 32 MiB of RAM. It is a no-op for a retained buffer, where the
+            // same chunks are the replay index.
+            buffer.release_sent(&mut cursor);
             continue;
         }
 

@@ -156,6 +156,37 @@ fn reopen_over_budget_keeps_only_what_fits() {
     assert_eq!(reopened.len(), 1, "only the newest body fits");
 }
 
+/// Reopening must restore the same index the first open built.
+///
+/// The allocation-level gate ("opening must not read the bodies") lives in
+/// `tests/open_memory.rs`, because it needs a counting allocator and this
+/// module runs in the same binary as the rest of the unit tests. This test
+/// covers the complementary property: an index recovered from metadata alone is
+/// still enough to resolve a body.
+#[test]
+fn a_reopened_index_still_resolves_its_bodies() {
+    let dir = temp_dir("dict-open-no-body-read");
+    const BODY: usize = 8 * 1024 * 1024;
+    let id = {
+        let store = Dictionary::open(dir.path().to_path_buf(), 16 << 20).expect("open");
+        let id = store.insert(&body(41, BODY));
+        assert_eq!(store.len(), 1);
+        id
+    };
+
+    let reopened = Dictionary::open(dir.path().to_path_buf(), 16 << 20).expect("reopen");
+    assert_eq!(reopened.len(), 1, "the body must still be indexed");
+    assert_eq!(
+        reopened.bytes(),
+        BODY as u64,
+        "the index must account the body's recorded length"
+    );
+    assert!(
+        reopened.get(&id).is_some(),
+        "an indexed body must still resolve through `get`"
+    );
+}
+
 #[test]
 fn a_truncated_body_is_treated_as_a_miss_and_dropped() {
     let dir = temp_dir("dict-truncated");

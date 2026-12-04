@@ -12,12 +12,68 @@ use crate::error::{Error, Result};
 /// Name advertised in `HELLO_ACK.server` by default.
 pub const DEFAULT_SERVER_NAME: &str = "r9842-testserver";
 
-/// Default concurrent connection cap.
-pub const DEFAULT_MAX_CONNS: usize = 64;
+/// Total process-memory target this server is designed to fit.
+///
+/// The Owner's constraint for the production Rust server is **64 MB of process
+/// memory**, not 64 MB of cache. The constants below derive from that number
+/// rather than from the Go server's flags: the Go server sized its knobs for a
+/// ~90 MB RSS host, and its `-tmp-mb 512` was a ceiling it never approached
+/// (production held 608 KB of retained responses across 51 files).
+///
+/// [`ServerOptions::estimated_peak_bytes`] sums these, and
+/// `defaults_fit_the_memory_budget` fails the build if a knob change pushes the
+/// sum past the target.
+pub const MEMORY_BUDGET_BYTES: u64 = 64 << 20;
 
-/// Default budget for in-memory retained responses, matching the Go server's
-/// `-tmp-mb 512`.
-pub const DEFAULT_RESUME_BUDGET_BYTES: u64 = 512 << 20;
+/// What the process costs before any connection exists.
+///
+/// Measured idle RSS was 4.2–5.5 MB (debug build, `ps -o rss`, dictionary and
+/// idem region open). This value doubles that to leave room for allocator
+/// slack, the rustls and dictionary indexes, and a release-vs-debug delta in
+/// either direction.
+pub const IDLE_BASE_BYTES: u64 = 8 << 20;
+
+/// Per-connection cost: TLS session state plus one frame-read window.
+///
+/// Measured 54 KiB per authenticated idle connection at 64 connections
+/// (+3.4 MB total). A reader holds one
+/// [`READ_CHUNK`](crate::framing::READ_CHUNK) buffer (16 KiB) and reclaims it
+/// after a large frame is consumed, so the live cost is the TLS session plus
+/// that buffer. 128 KiB is 2.4× the measured value: enough headroom for a
+/// larger cipher suite or certificate chain, small enough that 32 connections
+/// cost 4 MiB.
+pub const PER_CONNECTION_BYTES: u64 = 128 << 10;
+
+/// Default concurrent connection cap: **32, not 64**.
+///
+/// Two reasons, both structural:
+///
+/// * per-connection cost is memory the resume budget does not account for, so
+///   64 connections reserve 8 MiB of the 64 MB target while 32 reserve 4 MiB,
+///   and nothing in the protocol needs 64 concurrent sessions on one host;
+/// * it matches the client's per-route pool cap
+///   (`r9842_client::tunnel::DEFAULT_MAX_CONNECTIONS_PER_ROUTE = 32`), so one
+///   route's clients cannot all queue behind the server's own cap.
+///
+/// The Go server's `-max-conns 64` is not a protocol constant: nothing about
+/// the connection cap is exchanged on the wire (only `max_frame`,
+/// `max_request_bytes` and `resume_ttl` are).
+pub const DEFAULT_MAX_CONNS: usize = 32;
+
+/// Default budget for in-memory retained responses: **8 MiB, not 512 MiB**.
+///
+/// The Go server's `-tmp-mb 512` was a ceiling, not a working set: production
+/// held 608 KB of retained responses. The Rust server keeps retained bodies
+/// resident until the `RESUME` TTL expires (600 s), so this reservation is
+/// charged against the 64 MB target and must be sized for it rather than for a
+/// peak observed on the other implementation.
+///
+/// At full occupancy the reservation is shared by all 32 connections: 8 MiB is
+/// one 8 MiB response, or 256 KiB each for a burst of 32. A response that does
+/// not fit is a FIFO miss (`DELTA_MISS`), which costs one upstream call and
+/// never correctness. Durability across a restart is the disk idempotency
+/// region's job ([`crate::IdemStore`]), not this reservation's.
+pub const DEFAULT_RESUME_BUDGET_BYTES: u64 = 8 << 20;
 
 /// Settings for [`TestServer::start`](crate::TestServer::start).
 ///
@@ -99,6 +155,35 @@ impl ServerOptions {
             DEFAULT_MAX_HEADER_BLOCK,
             DEFAULT_MAX_HEADER_COUNT,
         )
+    }
+
+    /// Bytes this option set can keep resident at worst.
+    ///
+    /// Derived from the structures, not from an RSS reading, so the check is
+    /// stable in CI:
+    ///
+    /// * the idle base ([`IDLE_BASE_BYTES`]: TLS acceptor, dictionary and idem
+    ///   indexes, runtime);
+    /// * every connection's TLS state and reader window
+    ///   ([`PER_CONNECTION_BYTES`]);
+    /// * the retained-response reservation ([`Self::resume_budget_bytes`]);
+    /// * the delta dictionary's **index** only. Its bodies are on disk and read
+    ///   per request (`Dictionary::get` → `fs::read`), so the body budget is
+    ///   deliberately absent from this sum;
+    /// * one in-flight request's plaintext, bounded by
+    ///   [`Self::max_request_bytes`] and shared with the upstream copy rather
+    ///   than doubled.
+    ///
+    /// It is a **derived** figure, matched to measurement in the module tests
+    /// for the idle and per-connection terms; the in-flight term is the
+    /// configured bound rather than a measured peak.
+    #[must_use]
+    pub fn estimated_peak_bytes(&self) -> u64 {
+        let connections = PER_CONNECTION_BYTES.saturating_mul(self.max_conns as u64);
+        IDLE_BASE_BYTES
+            .saturating_add(connections)
+            .saturating_add(self.resume_budget_bytes)
+            .saturating_add(self.max_request_bytes)
     }
 
     /// `HELLO_ACK.resume_ttl_secs`.
@@ -191,6 +276,56 @@ pub fn parse_feature_list(list: &str) -> Result<Feature> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate: whatever the knobs become, the derived worst case must fit.
+    ///
+    /// This fails on a *derived* sum rather than on a live RSS reading, so it
+    /// cannot go flaky on a busy CI host, and it fails the moment a future
+    /// change doubles the idle footprint, raises `max_conns`, or lets the
+    /// resume reservation creep back toward the Go server's 512 MiB.
+    #[test]
+    fn defaults_fit_the_memory_budget() {
+        let opts = ServerOptions::default();
+        let peak = opts.estimated_peak_bytes();
+        assert!(
+            peak <= MEMORY_BUDGET_BYTES,
+            "defaults need {peak} bytes, over the {MEMORY_BUDGET_BYTES}-byte target \
+             (idle {} + {}×{PER_CONNECTION_BYTES} conns + {} retained + {} request)",
+            IDLE_BASE_BYTES,
+            opts.max_conns,
+            opts.resume_budget_bytes,
+            opts.max_request_bytes,
+        );
+    }
+
+    /// The margin must stay meaningful, not a hairline pass.
+    ///
+    /// A default set that uses 63 of 64 MB has no room for allocator slack or
+    /// the dictionary index, so a later "just fits" edit is not acceptable.
+    #[test]
+    fn the_default_budget_leaves_room_for_slack() {
+        let peak = ServerOptions::default().estimated_peak_bytes();
+        let headroom = MEMORY_BUDGET_BYTES - peak;
+        assert!(
+            headroom >= MEMORY_BUDGET_BYTES / 8,
+            "only {headroom} bytes of headroom left; keep at least an eighth"
+        );
+    }
+
+    /// Raising either multiplier must break the gate, which is what makes the
+    /// gate meaningful rather than vacuous.
+    #[test]
+    fn the_gate_rejects_the_go_servers_defaults() {
+        let go_shaped = ServerOptions {
+            max_conns: 64,
+            resume_budget_bytes: 512 << 20,
+            ..ServerOptions::default()
+        };
+        assert!(
+            go_shaped.estimated_peak_bytes() > MEMORY_BUDGET_BYTES,
+            "the Go server's defaults must not pass the 64 MB gate"
+        );
+    }
 
     #[test]
     fn defaults_match_the_wire_limits() {

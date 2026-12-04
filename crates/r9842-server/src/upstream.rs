@@ -255,6 +255,24 @@ pub(crate) struct UpstreamResponse {
     pub(crate) sender: SendRequest<ClientBody>,
 }
 
+/// Bytes of a streaming (non-retained) response the pump may run ahead of the
+/// downstream writer.
+///
+/// In retention mode the whole body must stay resident, so the pump never
+/// waits. In streaming mode this is the only thing stopping a fast upstream
+/// and a slow client from turning a live buffer into the whole body: a
+/// `RESPONSE_CHUNK` carries at most 32 KiB, so 4 MiB is roughly 128 chunks of
+/// slack — enough to absorb a scheduling hiccup without letting memory track
+/// body size.
+pub(crate) const STREAM_HIGH_WATER: u64 = 4 << 20;
+
+/// How long the pump tolerates a downstream that consumes nothing.
+///
+/// A client that stops reading this long cannot resume anyway (the response is
+/// un-retained by definition here), so stopping the upstream is the right move
+/// rather than accumulating its body.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl UpstreamResponse {
     /// Streams the body into `buffer` while driving the connection.
     ///
@@ -276,6 +294,19 @@ impl UpstreamResponse {
         // dropping either closes the upstream stream.
         let _sender = sender;
         loop {
+            // Backpressure before the next read. Retention mode returns
+            // immediately, so retained responses still buffer completely; a
+            // streaming buffer stays at one chunk plus `STREAM_HIGH_WATER`.
+            if !buffer
+                .wait_for_room(STREAM_HIGH_WATER, STREAM_STALL_TIMEOUT)
+                .await
+            {
+                buffer.fail(
+                    wirecodes::DOWNSTREAM_GONE,
+                    "the downstream stopped consuming the response",
+                );
+                break;
+            }
             match timeout(idle_timeout, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
