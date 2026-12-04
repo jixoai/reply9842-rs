@@ -16,11 +16,32 @@ tools/conformance/run.sh
 ```
 
 Needs `cargo`. The Go half also needs Go 1.21+ and a local checkout of the
-production codec, defaulting to `/Users/kzf/dev/GitHub/reply9842`. Override with:
+production codec.
+
+`run.sh` finds the checkout itself: `GO_REPO` if set, otherwise it probes
+`../reply9842`, `../../reply9842`, `~/dev/GitHub/reply9842` and
+`~/GitHub/reply9842` (relative to this repo, then to `$HOME`). A candidate only
+counts if its `go.mod` declares `module github.com/jixoai/reply9842` **and** it
+has an `internal/codec` directory, so a look-alike clone is rejected instead of
+producing a confusing build error.
+
+Point it at a specific clone when the probe misses, or when the checkout lives
+somewhere else:
 
 ```sh
 GO_REPO=/path/to/reply9842 tools/conformance/run.sh
 ```
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | every enforced assertion passed |
+| 1 | a conformance assertion failed — a real regression |
+| 2 | a prerequisite is missing (no Go toolchain, no Go checkout) |
+
+The split matters: a missing prerequisite must not read as "the code is broken".
+Exit 2 also prints the list of locations it tried and how to fix it.
 
 Optional modes:
 
