@@ -542,7 +542,7 @@ impl Connection {
         // is a lower bound for a streamed body — the same way the Go server
         // logs the head-time figure and lets `server-stats.json` carry the
         // totals.
-        self.stats.record(&RequestRecord {
+        let record = RequestRecord {
             method: request.method.clone(),
             path: request.path.clone(),
             status: response.status,
@@ -560,7 +560,7 @@ impl Connection {
             ms_upstream: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             transport: "tcp",
             err: String::new(),
-        });
+        };
 
         let head = ResponseHead {
             request_id: request.request_id,
@@ -598,6 +598,8 @@ impl Connection {
             },
             Cursor::default(),
             Arc::clone(&stop),
+            Arc::clone(&self.stats),
+            record,
         ));
 
         let buffer = buffer;
@@ -738,6 +740,25 @@ impl Connection {
             },
             cursor,
             Arc::clone(&stop),
+            // A resume replays an already-counted response; it must not add
+            // another request to the counters. `RecordOnce` keeps the write
+            // path uniform while discarding the record.
+            Arc::clone(&self.stats),
+            RequestRecord {
+                method: "RESUME".to_owned(),
+                path: String::new(),
+                status: 0,
+                enc: "resume-replay",
+                base_hit: false,
+                up_raw: 0,
+                up_wire: 0,
+                down_raw: 0,
+                down_wire: 0,
+                ms_total: 0,
+                ms_upstream: 0,
+                transport: "tcp",
+                err: String::new(),
+            },
         ));
 
         // The upstream pump (if it is still running) belongs to whoever owns
@@ -960,6 +981,8 @@ async fn stream_frames(
     ticker: RetainTicker,
     mut cursor: Cursor,
     stop: Arc<AtomicBool>,
+    stats: Arc<Stats>,
+    mut record: RequestRecord,
 ) {
     let mut changed = buffer.subscribe();
     loop {
@@ -1005,6 +1028,10 @@ async fn stream_frames(
             return;
         }
         if let Some(error) = error {
+            record.err = error.message.clone();
+            record.down_raw = total;
+            record.down_wire = total;
+            stats.record(&record);
             let message = truncate_message(&error.message);
             if let Ok(frame) =
                 ErrorFrame::new(request_id, ErrorCode::from_u16(error.code), message).to_frame()
@@ -1021,6 +1048,13 @@ async fn stream_frames(
             let Ok(frame) = end.to_frame() else {
                 return;
             };
+            // Record here, not at the head: `total` is only final once the
+            // upstream ended. The Go server has the same split and its
+            // `down_raw` figures come from this point.
+            record.down_raw = total;
+            record.down_wire = total;
+            record.ms_total = record.ms_total.max(record.ms_upstream);
+            stats.record(&record);
             let _ = writer.write_frame(&frame).await;
             return;
         }
