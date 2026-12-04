@@ -217,6 +217,12 @@ where
                         // still in flight and hyper reports "could not be
                         // parsed" instead of delivering the response. This is a
                         // fixture artefact; a real upstream reads its input.
+                        //
+                        // Independent of any particular test: it is what makes
+                        // any fixture exchange with a non-trivial request body
+                        // deterministic. The decode-limit tests depend on it,
+                        // but so would any future test posting a body larger
+                        // than one socket buffer.
                         use http_body_util::BodyExt as _;
                         let _ = request.into_body().collect().await;
                         let status = StatusCode::from_u16(status)
