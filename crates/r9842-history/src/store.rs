@@ -234,13 +234,21 @@ impl DiskHistory {
         if id.is_zero() {
             return false;
         }
-        let mut guard = self.inner();
-        let Some(index) = guard.items.iter().position(|candidate| candidate.id == *id) else {
-            return false;
+        // The unlink happens **outside** the lock, for the same reason as in
+        // `remember`: holding the mutex across `fs::remove_file` is the
+        // pattern behind three production lock-avalanches in the Go server
+        // (docs/concurrency-invariants.md I1). `forget` runs on every
+        // `DELTA_MISS`, so it is a request-path call, not a rare one.
+        let removed = {
+            let mut guard = self.inner();
+            let Some(index) = guard.items.iter().position(|candidate| candidate.id == *id) else {
+                return false;
+            };
+            let candidate = guard.items.remove(index);
+            guard.used_bytes = guard.used_bytes.saturating_sub(candidate.size as u64);
+            candidate
         };
-        let candidate = guard.items.remove(index);
-        guard.used_bytes = guard.used_bytes.saturating_sub(candidate.size as u64);
-        let _ = fs::remove_file(&candidate.path);
+        let _ = fs::remove_file(&removed.path);
         true
     }
 
