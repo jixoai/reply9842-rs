@@ -45,6 +45,7 @@ pub mod cli;
 pub mod dictionary;
 mod error;
 mod framing;
+pub mod idem;
 mod options;
 mod session;
 pub mod stats;
@@ -53,6 +54,8 @@ mod wirecodes;
 
 #[cfg(test)]
 mod dictionary_tests;
+#[cfg(test)]
+mod idem_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -65,6 +68,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub use dictionary::Dictionary;
+pub use idem::{IdemStore, Meta};
 pub use error::{Error, Result};
 pub use options::{DEFAULT_MAX_CONNS, DEFAULT_SERVER_NAME, ServerOptions, parse_feature_list};
 pub use stats::{RequestRecord, Snapshot, Stats};
