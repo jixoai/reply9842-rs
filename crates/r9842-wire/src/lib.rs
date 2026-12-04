@@ -83,7 +83,8 @@ pub use headers::{
 };
 pub use limits::{
     DEFAULT_MAX_FRAME, DEFAULT_MAX_HEADER_BLOCK, DEFAULT_MAX_HEADER_COUNT,
-    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_RESUME_TTL_SECS, DecodeLimits, Limits,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RESUME_TTL_SECS, DecodeLimits,
+    Limits,
 };
 pub use messages::{
     Cancel, DecodePayload, DeltaMiss, EncodePayload, ErrorFrame, Hello, HelloAck, Ping, Pong,

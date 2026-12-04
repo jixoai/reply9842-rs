@@ -6,11 +6,16 @@
 //! window log 27 = 128 MiB).
 //!
 //! The streaming [`StreamDecoder`] only enforces the window limit; it has no
-//! output cap because a session-layer caller bounds the plaintext by
-//! `body_len`/`max_frame` as it forwards bytes. Callers that negotiated smaller
-//! values (for example the server applying `max_request_bytes`, or a client
-//! applying `body_len`) should tighten the one-shot limits with
-//! [`DecodeLimits`] instead of relying on the defaults.
+//! output cap of its own. The calling session layer bounds the plaintext it
+//! forwards: by `body_len` when `RESPONSE_HEAD` declares one, and by the
+//! protocol's `max decoded body` ceiling when `body_len` is `-1` (unknown
+//! length, streaming) or before a head arrives. The caller counts produced
+//! plaintext and aborts as soon as either bound is crossed; a caller that
+//! forwards bytes without counting reopens the unbounded-inflate hole for a
+//! response whose length is unknown. Callers that negotiated smaller values
+//! (for example the server applying `max_request_bytes`, or a client applying
+//! `body_len`) should tighten the one-shot limits with [`DecodeLimits`] instead
+//! of relying on the defaults.
 //!
 //! [`StreamDecoder`]: crate::StreamDecoder
 

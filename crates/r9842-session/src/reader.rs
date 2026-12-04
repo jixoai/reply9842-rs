@@ -9,8 +9,8 @@ use bytes::Bytes;
 
 use r9842_codec::{Error as CodecError, StreamDecoder};
 use r9842_wire::{
-    DecodePayload, ErrorFrame, FrameType, Headers, ResponseChunk, ResponseEncoding, ResponseEnd,
-    ResponseHead,
+    DEFAULT_MAX_RESPONSE_BYTES, DecodePayload, ErrorFrame, FrameType, Headers, ResponseChunk,
+    ResponseEncoding, ResponseEnd, ResponseHead,
 };
 
 use crate::error::SessionError;
@@ -32,6 +32,16 @@ const ZSTD_MAX_HEADER: usize = 18;
 /// Maximum accepted zstd window log for response streams (`docs/wire-v3.md`
 /// §7: 27, i.e. a 128 MiB window).
 const WINDOW_LOG_MAX: u32 = 27;
+
+/// Plaintext ceiling for one response (`docs/wire-v3.md` §7/§9).
+///
+/// The effective limit is the smaller of this ceiling and
+/// `RESPONSE_HEAD.body_len` when the head declares a length. A `body_len` of
+/// `-1` means the producer states no length in advance, so only this ceiling
+/// applies — a streaming response is cut off here rather than buffered without
+/// limit. A resume starts from `ResumeSpec::from`, so the ceiling covers the
+/// whole logical response, not just the bytes of the new legs.
+const RESPONSE_LIMIT: u64 = DEFAULT_MAX_RESPONSE_BYTES;
 
 /// One active response stream.
 ///
@@ -188,8 +198,9 @@ where
     ///
     /// [`SessionError::Remote`] for an `ERROR` frame,
     /// [`SessionError::Codec`] for corrupt or truncated compressed data,
-    /// [`SessionError::Protocol`] for foreign request ids, a second head or
-    /// plaintext beyond the declared `body_len`, and transport/decode errors.
+    /// [`SessionError::Protocol`] for foreign request ids, a second head,
+    /// plaintext beyond the smaller of the declared `body_len` and the
+    /// protocol ceiling, and transport/decode errors.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, SessionError> {
         if self.finished && self.terminal {
             return Ok(None);
@@ -430,18 +441,40 @@ where
         Ok(Some(pump))
     }
 
-    /// Accounts for one plaintext chunk and checks the declared length.
+    /// Accounts for one plaintext chunk and checks the effective length limit.
+    ///
+    /// The limit is the smaller of [`RESPONSE_LIMIT`] and the declared
+    /// `body_len` when the head states one (`>= 0`). A `body_len` of `-1`
+    /// means the producer does not state a length in advance, so the ceiling
+    /// alone applies: without it a buggy or hostile server could stream an
+    /// unbounded inflate into the client (the window limit bounds decoder
+    /// memory, not plaintext).
     fn account(&mut self, len: usize) -> Result<(), SessionError> {
         let written = self.written.saturating_add(len as u64);
-        if let Some(head) = &self.head
-            && head.body_len >= 0
-            && written > head.body_len as u64
-        {
+        let declared = match &self.head {
+            Some(head) if head.body_len >= 0 => Some(head.body_len as u64),
+            // `-1` (unknown) and, before the head arrives, no declaration at
+            // all: only the protocol ceiling applies.
+            _ => None,
+        };
+        let limit = declared.map_or(RESPONSE_LIMIT, |len| len.min(RESPONSE_LIMIT));
+        if written > limit {
+            if declared.is_some_and(|len| len < RESPONSE_LIMIT) {
+                self.session
+                    .mark_unusable("response exceeds its declared body_len");
+                return Err(SessionError::protocol(format!(
+                    "response produced more plaintext than the declared body_len of {} bytes",
+                    declared.unwrap_or(0)
+                )));
+            }
             self.session
-                .mark_unusable("response exceeds its declared body_len");
+                .mark_unusable("response exceeds the plaintext ceiling");
             return Err(SessionError::protocol(format!(
-                "response produced more plaintext than the declared body_len of {} bytes",
-                head.body_len
+                "response produced more than the {RESPONSE_LIMIT}-byte plaintext ceiling \
+                 (body_len {})",
+                self.head
+                    .as_ref()
+                    .map_or("-1".to_owned(), |head| { head.body_len.to_string() })
             )));
         }
         self.written = written;

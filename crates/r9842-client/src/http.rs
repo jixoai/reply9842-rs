@@ -463,14 +463,18 @@ mod tests {
     /// 1024 p50-sized bodies stay around 1.4 GB).
     #[test]
     fn default_cap_matches_the_measured_sizing() {
-        assert!(
-            MAX_CONCURRENT_CONNECTIONS >= 1024,
-            "cap must leave headroom over measured concurrency"
-        );
-        assert!(
-            MAX_CONCURRENT_CONNECTIONS <= 4096,
-            "cap must bound worst-case memory near the documented figure"
-        );
+        const {
+            assert!(
+                MAX_CONCURRENT_CONNECTIONS >= 1024,
+                "cap must leave headroom over measured concurrency"
+            );
+        }
+        const {
+            assert!(
+                MAX_CONCURRENT_CONNECTIONS <= 4096,
+                "cap must bound worst-case memory near the documented figure"
+            );
+        }
     }
 
     #[test]

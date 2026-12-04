@@ -26,6 +26,20 @@ pub const DEFAULT_MAX_HEADER_COUNT: u32 = 1024;
 /// Default maximum request body: 32 MiB (33,554,432 bytes).
 pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Default maximum response plaintext: 32 MiB (33,554,432 bytes).
+///
+/// This is the **response-side** bound from `docs/wire-v3.md` §7/§9 (`max
+/// decoded body`): the plaintext a decoder may produce for one response, after
+/// decompression. It is deliberately separate from
+/// [`DEFAULT_MAX_REQUEST_BYTES`], which bounds the client's outgoing request
+/// body (an *encoded* length on the wire). The two are equal in value but mean
+/// different things, so they must not be unified.
+///
+/// When `RESPONSE_HEAD.body_len` is `>= 0`, the effective limit is the smaller
+/// of this ceiling and `body_len`. When `body_len` is `-1` the producer states
+/// no length in advance, so only this ceiling applies.
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Default resume retention: 600 seconds.
 pub const DEFAULT_RESUME_TTL_SECS: u32 = 600;
 
@@ -74,7 +88,8 @@ impl Default for DecodeLimits {
 /// This mirrors the limits in `docs/wire-v3.md` §9 that both sides must agree
 /// on. Decoding uses the subset in [`DecodeLimits`]; `max_request_bytes` and
 /// `resume_ttl_secs` are exchanged through `HELLO_ACK` and enforced by the
-/// session layer.
+/// session layer, while `max_response_bytes` is fixed by the specification
+/// (only the decoders on the receiving side apply it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Maximum frame payload.
@@ -85,6 +100,8 @@ pub struct Limits {
     pub max_header_count: u32,
     /// Maximum decoded request body.
     pub max_request_bytes: u64,
+    /// Maximum decoded response plaintext (`max decoded body`).
+    pub max_response_bytes: u64,
     /// Resume retention in seconds.
     pub resume_ttl_secs: u32,
 }
@@ -108,6 +125,7 @@ impl Default for Limits {
             max_header_block: DEFAULT_MAX_HEADER_BLOCK,
             max_header_count: DEFAULT_MAX_HEADER_COUNT,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             resume_ttl_secs: DEFAULT_RESUME_TTL_SECS,
         }
     }
@@ -130,6 +148,7 @@ mod tests {
         assert_eq!(limits.max_header_block, 256 * 1024);
         assert_eq!(limits.max_header_count, 1024);
         assert_eq!(limits.max_request_bytes, 32 * 1024 * 1024);
+        assert_eq!(limits.max_response_bytes, 32 * 1024 * 1024);
         assert_eq!(limits.resume_ttl_secs, 600);
         assert_eq!(DecodeLimits::from(limits), limits.decode_limits());
         assert_eq!(DecodeLimits::default(), limits.decode_limits());

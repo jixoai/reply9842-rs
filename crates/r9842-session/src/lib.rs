@@ -67,8 +67,11 @@
 //!
 //! If the head declares `body_len`, the reader fails with a protocol error as
 //! soon as more plaintext than declared is produced. An unknown `body_len`
-//! (`-1`) is not capped: long SSE responses are legitimate. The zstd window
-//! limit still bounds decoder memory.
+//! (`-1`, streaming) declares no length, so the protocol's
+//! `DEFAULT_MAX_RESPONSE_BYTES` ceiling applies instead: a response that
+//! crosses it is aborted, not silently truncated at the ceiling. Long SSE
+//! responses are legitimate, but only up to that bound. The zstd window limit
+//! separately bounds decoder memory.
 //!
 //! # SSE event ids
 //!

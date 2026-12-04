@@ -157,8 +157,11 @@ impl<W: Write> Write for StreamEncoder<W> {
 /// (at construction for buffered readers with data already available) and
 /// surfaces as [`Error::WindowTooLarge`] rather than an opaque zstd error.
 ///
-/// This type imposes no output limit: the session layer must count plaintext
-/// bytes against `body_len`/`max_frame` and abort when they exceed it.
+/// This type imposes no output limit of its own: the session layer must count
+/// plaintext bytes against the smaller of `RESPONSE_HEAD.body_len` (when it is
+/// declared) and the protocol's `max decoded body` ceiling, and abort when they
+/// exceed it. An unknown length (`body_len = -1`) is bounded by the ceiling
+/// alone.
 pub struct StreamDecoder<R: BufRead> {
     inner: zstd::stream::read::Decoder<'static, PrefixedReader<R>>,
 }
