@@ -368,9 +368,18 @@ Additional requirements:
   a few hundred bytes. A cap derived only from `U` would reject frames this
   profile's own encoder produces, so 23 is the floor.
 - Response decoders MUST enforce a window log ≤ 27 (128 MiB).
-- Decoders MUST enforce an output limit of 32 MiB (or the negotiated
-  `max_request_bytes` / `body_len`, whichever is smaller). A window declaration
-  above the applicable bound, or output beyond that limit, is `1006
+- Decoders MUST enforce an output limit on the decoded plaintext, with a
+  different source per direction, because the two heads carry different fields:
+  - **Request** decoding (the client's `body`, whose `body.len` is the **encoded**
+    length): the limit is 32 MiB, or the negotiated `max_request_bytes` from
+    `HELLO_ACK`, whichever is smaller. A `REQUEST` carries no plaintext length.
+  - **Response** decoding (the server's `body`, plus `RESPONSE_HEAD.body_len`,
+    the **plaintext** length or −1 when unknown): the limit is 32 MiB, or
+    `body_len` when it is ≥ 0, whichever is smaller. A `body_len` of −1 means the
+    producer does not state a length in advance, so only the 32 MiB ceiling
+    applies — a streaming response must still be cut off at that bound rather
+    than buffered without limit.
+  Exceeding the applicable bound, by window declaration or by output, is `1006
   FRAME_TOO_LARGE`; corrupt or non-conforming frames are `1011
   INTEGRITY_MISMATCH`.
 - Compressed bytes are **not** normative. Encoders may emit different bytes for
