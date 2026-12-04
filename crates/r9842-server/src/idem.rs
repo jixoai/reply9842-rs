@@ -300,9 +300,12 @@ fn read_json_string(text: &str) -> Option<(String, usize)> {
 }
 
 /// One indexed entry.
+///
+/// The key lives only in the map (`Inner::entries`) and in `meta.idem_key`;
+/// a separate copy on the entry was never read. Two homes for the same value
+/// invite them drifting apart.
 #[derive(Debug)]
 struct Entry {
-    idem_key: [u8; 32],
     meta: Meta,
     body_path: PathBuf,
     meta_path: PathBuf,
@@ -382,7 +385,6 @@ impl IdemStore {
             ));
         };
         let entry = Arc::new(Entry {
-            idem_key,
             body_path: self.dir.join(format!("{}.{BODY_EXT}", meta.idem_key)),
             meta_path: self.dir.join(format!("{}.{META_EXT}", meta.idem_key)),
             meta,
@@ -620,7 +622,10 @@ fn is_own_name(name: &str) -> bool {
     (ext == BODY_EXT || ext == META_EXT) && stem.len() == 64
 }
 
-fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<(HashMap<[u8; 32], Arc<Entry>>, u64)> {
+/// `(index, bytes used)`: what a scan of the region contents yields.
+type RebuiltIndex = (HashMap<[u8; 32], Arc<Entry>>, u64);
+
+fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<RebuiltIndex> {
     let mut entries = HashMap::new();
     let mut used_bytes = 0u64;
     let mut candidates = Vec::new();
@@ -686,7 +691,6 @@ fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<(HashMap<[u8; 32],
         entries.insert(
             idem_key,
             Arc::new(Entry {
-                idem_key,
                 meta,
                 body_path,
                 meta_path,
@@ -761,7 +765,10 @@ impl RetainPlan {
     /// Runs on the pump task, which is already detached from the request
     /// path — so this does not extend any request. The write itself happens
     /// inside `IdemStore::put`, whose IO is outside its index lock.
-    pub fn persist(&self, buffer: &crate::buffer::BufferState) {
+    /// `pub(crate)` rather than `pub`: `BufferState` is a crate-private type,
+    /// and this method has exactly one caller (`upstream.rs`). Publishing it
+    /// wider would only widen the surface for no gain.
+    pub(crate) fn persist(&self, buffer: &crate::buffer::BufferState) {
         let (status, headers, body) = {
             let inner = buffer.lock();
             let mut body = Vec::with_capacity(inner.total as usize);

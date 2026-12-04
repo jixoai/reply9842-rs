@@ -226,6 +226,7 @@ fn meta_strings_are_escaped() {
 /// 2. Timing the lock against real IO — a cached 16 KiB read finishes in
 ///    microseconds, so a mutation that moved the read *inside* the lock still
 ///    passed. The test could not tell the two cases apart.
+///
 /// Injecting the delay is what makes the two cases distinguishable.
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
