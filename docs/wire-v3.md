@@ -385,9 +385,9 @@ that bound â€” the window is requested per encoder, not derived from the body â€
 and receives `1006 FRAME_TOO_LARGE`. This is deliberate: the worst-case window
 reservation a decoder must make for one request is 32 MiB rather than the
 128 MiB the protocol maximum permits, and the floor keeps it at 8 MiB even
-when a much smaller `max_request_bytes` is negotiated. That keeps concurrent
-request decoding inside the memory envelope this profile targets; the
-reference deployment's server RSS is roughly 150 MB.
+when a much smaller `max_request_bytes` is negotiated. The rule this expresses
+is: **one request must never be able to ask a decoder to reserve more memory
+than the decoder process itself is expected to use.**
 
 Compatibility note: the Go v1/v2 reference implementation writes an empty-body
 dcz2 frame without CRC and can produce a header-only payload. v3 implementations
