@@ -121,6 +121,9 @@ pub(crate) struct Connection {
     dictionary: Option<Arc<Dictionary>>,
     /// Per-request log and counters.
     stats: Arc<Stats>,
+    /// Disk idempotency region. `None` when the deployment has no idem dir,
+    /// in which case retention stays memory-only.
+    idem: Option<Arc<crate::idem::IdemStore>>,
     active: Option<Active>,
     /// Set when the peer must not be written to again.
     peer_gone: bool,
@@ -136,6 +139,7 @@ impl Connection {
         pumps: Arc<PumpRegistry>,
         dictionary: Option<Arc<Dictionary>>,
         stats: Arc<Stats>,
+        idem: Option<Arc<crate::idem::IdemStore>>,
     ) -> ServeOutcome {
         let (reader, writer) = split_stream(stream, options.decode_limits(), WRITE_TIMEOUT);
         let mut connection = Self {
@@ -147,6 +151,7 @@ impl Connection {
             pumps,
             dictionary,
             stats,
+            idem,
             active: None,
             peer_gone: false,
         };
@@ -584,8 +589,23 @@ impl Connection {
             return FrameAction::Stop;
         }
 
+        // A retained response is written to the disk region when the upstream
+        // finishes — that is the only moment the whole plaintext exists. A
+        // missing region degrades to memory-only retention, which is the
+        // behaviour before P0-1.
+        let retain_plan = match (retains, self.idem.as_ref()) {
+            (true, Some(store)) => Some(crate::idem::RetainPlan::new(
+                Arc::clone(store),
+                request.idem_key,
+            )),
+            _ => None,
+        };
         let pump =
-            tokio::spawn(response.pump(Arc::clone(&buffer), self.options.upstream_idle_timeout));
+            tokio::spawn(response.pump(
+                Arc::clone(&buffer),
+                self.options.upstream_idle_timeout,
+                retain_plan,
+            ));
         let retained_entry = self.store.get_live(&request.idem_key, Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let writer = tokio::spawn(stream_frames(

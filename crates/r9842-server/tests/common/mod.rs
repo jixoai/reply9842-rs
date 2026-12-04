@@ -133,6 +133,7 @@ where
             options,
             dictionary,
             stats: std::sync::Arc::new(r9842_server::Stats::null()),
+            idem: None,
         },
     )
     .await
@@ -523,6 +524,7 @@ pub async fn start_slow_fixture(
             options,
             dictionary: None,
             stats: std::sync::Arc::new(r9842_server::Stats::null()),
+            idem: None,
         },
     )
     .await

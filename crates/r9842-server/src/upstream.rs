@@ -192,7 +192,12 @@ impl UpstreamResponse {
     ///
     /// Returns after the body ended and the buffer is marked complete, or
     /// after a failure was recorded in the buffer.
-    pub(crate) async fn pump(self, buffer: Arc<BufferState>, idle_timeout: Duration) {
+    pub(crate) async fn pump(
+        self,
+        buffer: Arc<BufferState>,
+        idle_timeout: Duration,
+        retain: Option<crate::idem::RetainPlan>,
+    ) {
         let Self {
             connection,
             mut body,
@@ -215,6 +220,12 @@ impl UpstreamResponse {
                 }
                 Ok(None) => {
                     buffer.finish();
+                    // The body is now complete: this is the only moment the
+                    // whole plaintext exists at once, so it is where a
+                    // retained response is written to the idempotency region.
+                    if let Some(plan) = retain.as_ref() {
+                        plan.persist(&buffer);
+                    }
                     break;
                 }
                 Err(_) => {

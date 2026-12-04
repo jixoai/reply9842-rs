@@ -15,6 +15,8 @@ use crate::{RelayServer, ServerConfig};
 
 /// Default dictionary budget, matching the Go server's `-cache-mb`.
 pub const DEFAULT_DICT_MB: u64 = 256;
+/// Default idempotency-region budget, matching the Go server's `-idem-mb`.
+pub const DEFAULT_IDEM_MB: u64 = 512;
 /// Default listen address (all interfaces on the tunnel port).
 const DEFAULT_LISTEN: &str = "0.0.0.0:28443";
 
@@ -39,6 +41,10 @@ pub struct Options {
     pub log_path: Option<PathBuf>,
     /// Periodic stats snapshot path; `None` disables it.
     pub stats_path: Option<PathBuf>,
+    /// Disk idempotency region; `None` keeps retention memory-only.
+    pub idem_dir: Option<PathBuf>,
+    /// Idempotency region budget in bytes.
+    pub idem_bytes: u64,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
@@ -98,6 +104,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             .map_err(|error| format!("-dict-mb must be a number: {error}"))?,
         None => DEFAULT_DICT_MB,
     };
+    let idem_dir = flags.remove("idem-dir").map(PathBuf::from);
+    let idem_mb = match flags.remove("idem-mb") {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|error| format!("-idem-mb must be a number: {error}"))?,
+        None => DEFAULT_IDEM_MB,
+    };
     let log_path = flags.remove("log").map(PathBuf::from);
     let stats_path = flags.remove("stats").map(PathBuf::from);
     let max_conns = match flags.remove("max-conns") {
@@ -126,6 +139,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         max_conns,
         log_path,
         stats_path,
+        idem_dir,
+        idem_bytes: idem_mb.saturating_mul(1024 * 1024),
     })
 }
 
@@ -140,6 +155,8 @@ fn usage() -> String {
     out.push_str("  -max-conns N     concurrent connection cap (default 64)\n");
     out.push_str("  -log PATH        per-request JSONL log (default off)\n");
     out.push_str("  -stats PATH      periodic stats snapshot (default off)\n");
+    out.push_str("  -idem-dir DIR    disk idempotency region (default off: memory only)\n");
+    out.push_str("  -idem-mb N       idempotency region budget (default 512)\n");
     out
 }
 
@@ -177,6 +194,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map_err(|error| format!("cannot open the request log: {error}"))?,
     );
 
+    let idem = match options.idem_dir.as_ref() {
+        Some(dir) => {
+            let store = crate::IdemStore::open(dir.clone(), options.idem_bytes).map_err(|error| {
+                format!("cannot open the idempotency region at {}: {error}", dir.display())
+            })?;
+            // Report what the startup rebuild recovered: on a blue-green
+            // handover this number is the difference between "the new process
+            // can resume the old one's work" and "everything was lost".
+            println!(
+                "  idem region  {} entries, {} bytes at {}",
+                store.len(),
+                store.bytes(),
+                dir.display()
+            );
+            Some(Arc::new(store))
+        }
+        None => {
+            println!("  idem region  memory only (no -idem-dir)");
+            None
+        }
+    };
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -196,6 +235,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 options: server_options,
                 dictionary: Some(Arc::new(dictionary)),
                 stats,
+                idem,
             },
         )
         .await

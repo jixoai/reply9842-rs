@@ -685,3 +685,58 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn ttl_deadline(ttl: Duration) -> u64 {
     unix_now().saturating_add(ttl.as_secs())
 }
+
+/// What to persist once an upstream response completes.
+///
+/// Handed to the pump task when the request carried `RESUME_ENABLED` and the
+/// server has a disk region. The pump calls [`RetainPlan::persist`] exactly
+/// when the body ends — the one moment the full plaintext exists in memory.
+#[derive(Debug, Clone)]
+pub struct RetainPlan {
+    store: Arc<IdemStore>,
+    idem_key: [u8; 32],
+}
+
+impl RetainPlan {
+    /// Builds a plan for `idem_key` with the response status already known.
+    #[must_use]
+    pub fn new(store: Arc<IdemStore>, idem_key: [u8; 32]) -> Self {
+        Self { store, idem_key }
+    }
+
+    /// Copies the finished buffer into the region.
+    ///
+    /// Runs on the pump task, which is already detached from the request
+    /// path — so this does not extend any request. The write itself happens
+    /// inside `IdemStore::put`, whose IO is outside its index lock.
+    pub fn persist(&self, buffer: &crate::buffer::BufferState) {
+        let (status, headers, body) = {
+            let inner = buffer.lock();
+            let mut body = Vec::with_capacity(inner.total as usize);
+            for chunk in &inner.chunks {
+                body.extend_from_slice(chunk);
+            }
+            (inner.status.unwrap_or(0), inner.headers.clone(), body)
+        };
+        let meta = Meta {
+            idem_key: hex(&self.idem_key),
+            status,
+            headers: headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect(),
+            body_len: body.len() as u64,
+            final_: true,
+            created_at: unix_now(),
+        };
+        // A failed persist only costs one resume; the response was already
+        // delivered, so this must not surface as a request error.
+        let _ = self.store.put(meta, &body);
+    }
+
+    /// The key this plan writes under.
+    #[must_use]
+    pub fn idem_key(&self) -> &[u8; 32] {
+        &self.idem_key
+    }
+}

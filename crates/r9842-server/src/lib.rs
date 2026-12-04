@@ -148,6 +148,8 @@ struct ServerState {
     dictionary: Option<Arc<Dictionary>>,
     /// Per-request log and counters. Always present; a null sink in tests.
     stats: Arc<Stats>,
+    /// Disk idempotency region. `None` keeps retention memory-only.
+    idem: Option<Arc<crate::idem::IdemStore>>,
 }
 
 /// How to start a server: TLS material, upstream and the delta dictionary.
@@ -164,6 +166,10 @@ pub struct ServerConfig {
     pub dictionary: Option<Arc<Dictionary>>,
     /// Request log and counters. Use [`Stats::null`] to discard both.
     pub stats: Arc<Stats>,
+    /// Disk idempotency region. `None` keeps retention memory-only (the
+    /// behaviour before P0-1); `Some` makes a restart preserve in-flight
+    /// exchanges.
+    pub idem: Option<Arc<crate::idem::IdemStore>>,
 }
 
 /// A running relay server.
@@ -202,6 +208,7 @@ impl RelayServer {
             pumps: Arc::clone(&pumps),
             dictionary: config.dictionary,
             stats: Arc::clone(&config.stats),
+            idem: config.idem,
         });
         let (shutdown, receiver) = watch::channel(false);
         // Periodic stats snapshot, the same shape the Go server rewrites for
@@ -343,6 +350,7 @@ async fn accept_loop(
                         Arc::clone(&state.pumps),
                         state.dictionary.clone(),
                         Arc::clone(&state.stats),
+                        state.idem.clone(),
                     )
                     .await;
                 });
