@@ -45,6 +45,8 @@ pub struct Options {
     pub idem_dir: Option<PathBuf>,
     /// Idempotency region budget in bytes.
     pub idem_bytes: u64,
+    /// Consume a PROXY protocol v1 line before TLS.
+    pub proxy_protocol: bool,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
@@ -69,8 +71,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             Some((name, value)) => (name, Some(value.to_owned())),
             None => (name, None),
         };
+        // Boolean flags take no value. Without this, `-proxy-protocol -cert x`
+        // would consume `-cert` as the value of `-proxy-protocol` and then
+        // report that `-cert` is missing.
+        let boolean = matches!(name, "proxy-protocol");
         let value = match inline {
             Some(value) => value,
+            None if boolean => "true".to_owned(),
             None => {
                 let Some(value) = args.get(index) else {
                     return Err(format!("-{name} needs a value"));
@@ -111,6 +118,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             .map_err(|error| format!("-idem-mb must be a number: {error}"))?,
         None => DEFAULT_IDEM_MB,
     };
+    let proxy_protocol = flags
+        .remove("proxy-protocol")
+        .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
     let log_path = flags.remove("log").map(PathBuf::from);
     let stats_path = flags.remove("stats").map(PathBuf::from);
     let max_conns = match flags.remove("max-conns") {
@@ -141,6 +151,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         stats_path,
         idem_dir,
         idem_bytes: idem_mb.saturating_mul(1024 * 1024),
+        proxy_protocol,
     })
 }
 
@@ -157,6 +168,7 @@ fn usage() -> String {
     out.push_str("  -stats PATH      periodic stats snapshot (default off)\n");
     out.push_str("  -idem-dir DIR    disk idempotency region (default off: memory only)\n");
     out.push_str("  -idem-mb N       idempotency region budget (default 512)\n");
+    out.push_str("  -proxy-protocol  consume a PROXY protocol v1 line before TLS (default off)\n");
     out
 }
 
@@ -224,6 +236,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     runtime.block_on(async move {
         let server_options = ServerOptions {
             max_conns: options.max_conns,
+            proxy_protocol: options.proxy_protocol,
             ..ServerOptions::default()
         };
         let handle = RelayServer::start(

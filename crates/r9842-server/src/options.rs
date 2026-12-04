@@ -55,6 +55,12 @@ pub struct ServerOptions {
     pub upstream_idle_timeout: Duration,
     /// Value of `HELLO_ACK.server`.
     pub server_name: String,
+    /// Consume a PROXY protocol v1 line before the TLS handshake.
+    ///
+    /// Enable only when a load balancer in front injects the header; the sniff
+    /// is a no-op for a direct client, but a misdetection on the LB side is a
+    /// deployment error, not something to paper over.
+    pub proxy_protocol: bool,
 }
 
 impl Default for ServerOptions {
@@ -70,6 +76,7 @@ impl Default for ServerOptions {
             upstream_connect_timeout: Duration::from_secs(5),
             upstream_idle_timeout: Duration::from_secs(120),
             server_name: DEFAULT_SERVER_NAME.to_owned(),
+            proxy_protocol: false,
         }
     }
 }

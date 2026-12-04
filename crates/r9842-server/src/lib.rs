@@ -47,6 +47,7 @@ mod error;
 mod framing;
 pub mod idem;
 mod options;
+pub mod proxyproto;
 mod session;
 pub mod stats;
 mod upstream;
@@ -56,6 +57,8 @@ mod wirecodes;
 mod dictionary_tests;
 #[cfg(test)]
 mod idem_tests;
+#[cfg(test)]
+mod proxyproto_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -339,6 +342,15 @@ async fn accept_loop(
                 let state = Arc::clone(&state);
                 connections.spawn(async move {
                     let _permit = permit;
+                    // A load balancer in front injects a PROXY line before the
+                    // TLS ClientHello. Peek first: a direct client's bytes stay
+                    // untouched, so this is a no-op unless the header is
+                    // actually present.
+                    if state.options.proxy_protocol {
+                        if let Err(_error) = proxyproto::strip(&tcp).await {
+                            return;
+                        }
+                    }
                     let stream = match acceptor.accept_stream(tcp).await {
                         Ok(stream) => stream,
                         Err(_) => return,
