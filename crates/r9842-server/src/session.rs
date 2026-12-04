@@ -30,6 +30,7 @@ use r9842_wire::{
 use tokio::task::JoinHandle;
 
 use crate::Dictionary;
+use crate::UpstreamSet;
 use crate::stats::{RequestRecord, Stats};
 use crate::PumpRegistry;
 use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice};
@@ -114,7 +115,7 @@ pub(crate) struct Connection {
     writer: Arc<SharedWriter>,
     options: Arc<ServerOptions>,
     store: Arc<Store>,
-    upstream: Arc<UpstreamBase>,
+    upstream: Arc<UpstreamSet>,
     pumps: Arc<PumpRegistry>,
     /// Delta bases. `None` disables the delta layer: every dcz2 request is
     /// answered with `DELTA_MISS`.
@@ -135,7 +136,7 @@ impl Connection {
         stream: ServerTlsStream,
         options: Arc<ServerOptions>,
         store: Arc<Store>,
-        upstream: Arc<UpstreamBase>,
+        upstream: Arc<UpstreamSet>,
         pumps: Arc<PumpRegistry>,
         dictionary: Option<Arc<Dictionary>>,
         stats: Arc<Stats>,

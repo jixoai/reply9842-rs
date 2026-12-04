@@ -43,6 +43,74 @@ pub struct UpstreamBase {
     authority: String,
 }
 
+/// A list of upstream bases with failover on connect.
+///
+/// The Go server takes `-upstream http://a,http://b` and tries each candidate
+/// when dialling, which is what keeps the tunnel up when one upstream is
+/// restarting. Without it a single-upstream deployment is one outage away from
+/// total unavailability — the production config already lists two.
+///
+/// The `Host` header comes from the **first** base for every candidate: the
+/// candidates are alternate addresses of the same logical upstream, so the
+/// authority must not change with the address (that is exactly what Go's
+/// `-uphost` does).
+#[derive(Debug, Clone)]
+pub struct UpstreamSet {
+    bases: Vec<UpstreamBase>,
+}
+
+impl UpstreamSet {
+    /// Parses a comma-separated list of `http://host[:port]` bases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidUpstream`] when the list is empty or any entry
+    /// is malformed.
+    pub fn parse(spec: &str) -> crate::error::Result<Self> {
+        let mut bases = Vec::new();
+        for entry in spec.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            bases.push(UpstreamBase::parse(entry)?);
+        }
+        if bases.is_empty() {
+            return Err(Error::InvalidUpstream {
+                value: spec.to_owned(),
+                reason: "at least one upstream is required",
+            });
+        }
+        Ok(Self { bases })
+    }
+
+    /// The authority used for the `Host` header (from the first base).
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        self.bases
+            .first()
+            .map_or("", |base| base.authority())
+    }
+
+    /// Candidate count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bases.len()
+    }
+
+    /// Returns `true` when there are no candidates (never, after `parse`).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bases.is_empty()
+    }
+
+    /// All candidate addresses, in order.
+    #[must_use]
+    pub fn candidates(&self) -> &[UpstreamBase] {
+        &self.bases
+    }
+}
+
 impl UpstreamBase {
     /// Parses an `http://host[:port]` base URL.
     ///
@@ -247,31 +315,49 @@ impl UpstreamResponse {
 /// Returns an [`UpstreamFailure`] describing why no usable exchange was
 /// established. The buffer is untouched in that case.
 pub(crate) async fn execute(
-    base: &UpstreamBase,
+    upstreams: &UpstreamSet,
     request: UpstreamRequest,
     settings: UpstreamSettings,
     buffer: &BufferState,
 ) -> std::result::Result<UpstreamResponse, UpstreamFailure> {
-    let connect = timeout(
-        settings.connect_timeout,
-        TcpStream::connect((base.host(), base.port())),
-    )
-    .await;
-    let tcp = match connect {
-        Err(_) | Ok(Err(_)) => return Err(UpstreamFailure::Connect),
-        Ok(Ok(tcp)) => tcp,
+    // Failover happens **only while dialling**: once a connection is
+    // established the request goes out on it, because the body may already be
+    // partially written and replaying it on another candidate is not safe.
+    // That matches the Go server's `upstreamSet.dial`, which retries the
+    // candidates inside `DialContext` and nothing else.
+    let mut last_error = UpstreamFailure::Connect;
+    let mut dialed = None;
+    for candidate in upstreams.candidates() {
+        let connect = timeout(
+            settings.connect_timeout,
+            TcpStream::connect((candidate.host(), candidate.port())),
+        )
+        .await;
+        let tcp = match connect {
+            Err(_) | Ok(Err(_)) => continue,
+            Ok(Ok(tcp)) => tcp,
+        };
+        // Best effort: an error here costs latency, never correctness.
+        let _ = tcp.set_nodelay(true);
+        let io = TokioIo::new(tcp);
+        let handshake = hyper::client::conn::http1::handshake(io);
+        match timeout(settings.connect_timeout, handshake).await {
+            Err(_) | Ok(Err(_)) => {
+                last_error = UpstreamFailure::Connect;
+                continue;
+            }
+            Ok(Ok(pair)) => {
+                dialed = Some(pair);
+                break;
+            }
+        }
+    }
+    let Some((mut sender, connection)) = dialed else {
+        return Err(last_error);
     };
-    // Best effort: an error here costs latency, never correctness.
-    let _ = tcp.set_nodelay(true);
 
-    let io = TokioIo::new(tcp);
-    let handshake = hyper::client::conn::http1::handshake(io);
-    let (mut sender, connection) = match timeout(settings.connect_timeout, handshake).await {
-        Err(_) | Ok(Err(_)) => return Err(UpstreamFailure::Connect),
-        Ok(Ok(pair)) => pair,
-    };
-
-    let request = build_http_request(base, request).map_err(UpstreamFailure::Invalid)?;
+    let request =
+        build_http_request(upstreams.authority(), request).map_err(UpstreamFailure::Invalid)?;
 
     // `send_request` only queues the request; the connection future must run
     // concurrently for it to be written and for the response to come back.
@@ -336,8 +422,14 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Builds the forwarded request.
+///
+/// `authority` is the `Host` value. It is passed in rather than taken from a
+/// `UpstreamBase` because with failover the address varies per candidate while
+/// the authority must stay fixed (the candidates are alternate addresses of
+/// one logical upstream).
 fn build_http_request(
-    base: &UpstreamBase,
+    authority: &str,
     request: UpstreamRequest,
 ) -> Result<HttpRequest<ClientBody>> {
     let mut builder = HttpRequest::builder()
@@ -362,7 +454,7 @@ fn build_http_request(
         })?;
         builder = builder.header(name, value);
     }
-    builder = builder.header(hyper::header::HOST, base.authority());
+    builder = builder.header(hyper::header::HOST, authority);
     builder
         .body(ClientBody::new(request.body))
         .map_err(|_| Error::InvalidUpstream {
@@ -453,6 +545,48 @@ mod tests {
         let headers = convert_headers(&map);
         let names: Vec<&str> = headers.iter().map(|header| header.name.as_str()).collect();
         assert_eq!(names, ["content-type"]);
+    }
+
+    #[test]
+    fn a_comma_separated_list_parses_into_candidates() {
+        let set = UpstreamSet::parse("http://127.0.0.1:9001,http://127.0.0.1:9002")
+            .expect("parse");
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.candidates()[0].port(), 9001);
+        assert_eq!(set.candidates()[1].port(), 9002);
+        // The Host header comes from the first candidate and does not change
+        // with the address.
+        assert_eq!(set.authority(), "127.0.0.1:9001");
+    }
+
+    #[test]
+    fn whitespace_and_trailing_commas_are_tolerated() {
+        // Deployment scripts concatenate flags; a stray space must not become
+        // a candidate.
+        let set = UpstreamSet::parse(" http://127.0.0.1:9001 , ,http://127.0.0.1:9002 ")
+            .expect("parse");
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn an_empty_list_is_rejected() {
+        let error = UpstreamSet::parse("  ,  ,  ").expect_err("empty");
+        assert!(format!("{error}").contains("at least one upstream"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_entry_rejects_the_whole_list() {
+        // A typo must fail at startup, not silently reduce the candidate set.
+        let error = UpstreamSet::parse("http://127.0.0.1:9001,https://x")
+            .expect_err("bad entry");
+        assert!(format!("{error}").contains("http://"), "{error}");
+    }
+
+    #[test]
+    fn a_single_base_still_works() {
+        let set = UpstreamSet::parse("http://127.0.0.1:9001").expect("parse");
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.authority(), "127.0.0.1:9001");
     }
 
     #[test]

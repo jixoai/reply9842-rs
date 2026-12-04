@@ -72,7 +72,7 @@ pub use idem::{IdemStore, Meta};
 pub use error::{Error, Result};
 pub use options::{DEFAULT_MAX_CONNS, DEFAULT_SERVER_NAME, ServerOptions, parse_feature_list};
 pub use stats::{RequestRecord, Snapshot, Stats};
-pub use upstream::UpstreamBase;
+pub use upstream::{UpstreamBase, UpstreamSet};
 
 use buffer::Store;
 
@@ -141,7 +141,7 @@ impl PumpRegistry {
 struct ServerState {
     options: Arc<ServerOptions>,
     store: Arc<Store>,
-    upstream: Arc<UpstreamBase>,
+    upstream: Arc<UpstreamSet>,
     pumps: Arc<PumpRegistry>,
     /// Delta bases. `None` disables the delta layer entirely (every dcz2
     /// request is answered with `DELTA_MISS`).
@@ -158,7 +158,8 @@ pub struct ServerConfig {
     pub cert_pem: Vec<u8>,
     /// PEM private key.
     pub key_pem: Vec<u8>,
-    /// `http://host[:port]` base every request is forwarded to.
+    /// `http://host[:port]` bases, comma-separated for failover. Dialling
+    /// tries each in order; the `Host` header always comes from the first.
     pub upstream_base: String,
     /// Behaviour switches (timeouts, caps, advertised features).
     pub options: ServerOptions,
@@ -191,7 +192,7 @@ impl RelayServer {
         config.options.validate()?;
         let acceptor =
             TlsAcceptor::from_pem(&config.cert_pem, &config.key_pem).map_err(Error::Tls)?;
-        let upstream = Arc::new(UpstreamBase::parse(&config.upstream_base)?);
+        let upstream = Arc::new(UpstreamSet::parse(&config.upstream_base)?);
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|source| Error::Bind { source })?;

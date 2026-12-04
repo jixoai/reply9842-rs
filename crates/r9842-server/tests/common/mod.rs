@@ -139,6 +139,21 @@ pub async fn start_fixture_full<F>(
 where
     F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
 {
+    start_fixture_with_upstreams(handler, options, dictionary, idem, None).await
+}
+
+/// Same as [`start_fixture_full`], but `upstream_spec` overrides the upstream
+/// list. Used by the failover test, which needs a dead first candidate.
+pub async fn start_fixture_with_upstreams<F>(
+    handler: F,
+    options: ServerOptions,
+    dictionary: Option<std::sync::Arc<Dictionary>>,
+    idem: Option<std::sync::Arc<r9842_server::IdemStore>>,
+    upstream_spec: Option<String>,
+) -> Fixture
+where
+    F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
+{
     let cert = self_signed();
     let upstream = start_upstream(handler).await;
     let server = RelayServer::start(
@@ -146,7 +161,9 @@ where
         ServerConfig {
             cert_pem: cert.cert_pem.as_bytes().to_vec(),
             key_pem: cert.key_pem.as_bytes().to_vec(),
-            upstream_base: format!("http://{}", upstream.addr),
+            upstream_base: upstream_spec
+                .clone()
+                .unwrap_or_else(|| format!("http://{}", upstream.addr)),
             options,
             dictionary,
             stats: std::sync::Arc::new(r9842_server::Stats::null()),
