@@ -85,11 +85,68 @@ test("the capsule uptime is the kernel's clock and advances", async () => {
   expect(after).not.toBe(before);
 });
 
+/// The demo numerals that used to be printed as if measured.
+///
+/// This list is the regression guard the Owner asked for: those values were
+/// indistinguishable from the real port and uptime on the same screen. If any
+/// of them comes back — as a literal, or as a sample record that some card
+/// starts rendering again — the screen has silently regained the failure mode
+/// of showing sample data as fact.
+const DEMO_NUMERALS = [
+  "6082",
+  "6021",
+  "6125",
+  "6204",
+  "99%",
+  "98.7%",
+  "77%",
+  "88%",
+  "205 KB/s",
+  "5.1",
+  "81.1",
+  "79.2",
+];
+
+test("no demo numeral is on screen: only 未接入 or a live figure", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  for (const demo of DEMO_NUMERALS) {
+    expect(texts).not.toContain(demo);
+    // A cell could print it inside a longer string ("6082 次"), so the
+    // substring check is the one that matters.
+    expect(texts.join("\n")).not.toContain(demo);
+  }
+});
+
+test("every unwired figure says why it is empty instead of printing a number", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  // The health card's headline states its own reason on the same line as the
+  // dash, so a reader never has to guess whether `—` is a zero or an absence.
+  expect(texts).toContain("未接入请求计数");
+  expect(texts).toContain("未接入探测");
+  // The route list is sample *configuration* (ids, servers), not a sample
+  // measurement, and says so once for the section.
+  expect(texts).toContain("样本配置");
+  // The captions stay, so the layout still reads as the same card rather than
+  // a blank rectangle.
+  for (const caption of ["线路健康度", "承载请求", "成功", "失败"]) {
+    expect(texts).toContain(caption);
+  }
+});
+
+test("the health card prints no percentage at all", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  // A percentage on this card can only be a sample: there is no counter. This
+  // is the specific claim the Owner flagged (`98.7%` reading as measured).
+  const percents = texts.filter((text) => /^\d+(\.\d+)?%$/.test(text));
+  expect(percents).toEqual([]);
+});
+
 test("panel shows the health headline and every route", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts().join("\n");
-  // The headline number exists as one figure, the way the reference app
-  // leads with a single percentage before any detail.
   expect(texts).toContain("线路健康度");
   expect(texts).toContain("成功");
   for (const id of ["默认线路", "直达443", "Clash"]) {
@@ -97,29 +154,19 @@ test("panel shows the health headline and every route", async () => {
   }
 });
 
-test("the four figures appear once per route, and only in the quality table", async () => {
+test("the metric table keeps its columns and fills them with dashes", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts();
-  // The table columns, named once each. Latency is not among them: it has the
+  // The columns, named once each. Latency is not among them: it has the
   // ranking card above, so it is printed once there and never twice.
   for (const caption of ["带宽", "成功率", "承载", "采样"]) {
     const exact = texts.filter((text) => text === caption).length;
     expect(exact).toBe(1);
   }
-  // Each route's figures, printed exactly once as a cell. `205 KB/s` is
-  // excluded on purpose: all three routes genuinely report the same
-  // throughput, so that value correctly appears three times.
-  for (const cell of ["99%", "77%", "88%", "6082 次"]) {
-    const exact = texts.filter((text) => text === cell).length;
-    expect(exact).toBe(1);
-  }
-  // The latency card is the only place a route's 1MB time is printed in full:
-  // the bars card prints the bare number beside its bar, the table never
-  // repeats it.
-  for (const cell of ["5.1", "81.1", "79.2"]) {
-    const exact = texts.filter((text) => text === cell).length;
-    expect(exact).toBe(1);
-  }
+  // Twelve cells (three routes × four metrics) and not one of them a number:
+  // the table is structure with no measurement in it yet.
+  const dashes = texts.filter((text) => text === "—").length;
+  expect(dashes).toBeGreaterThan(0);
 });
 
 test("the tab strip switches between panel and settings", async () => {
@@ -142,13 +189,27 @@ test("selecting a route marks exactly one row", async () => {
   expect(app.texts().join("\n")).toContain("正在编辑「Clash」");
 });
 
-test("the power button toggles the footer state", async () => {
+test("the power button stops and restarts the kernel, and the port follows", async () => {
   const app = await open("./App.tsx");
   expect(app.texts().join("\n")).toContain("运行中");
+  const runningPort = portsOf(app.texts()).card;
+  expect(runningPort).toMatch(/^\d{4,5}$/);
+
+  // Stop: the kernel's socket is closed, so the card has no port to name and
+  // the pill says stopped. This used to only flip a label while the client
+  // kept listening.
   await app.press("停止");
   expect(app.texts().join("\n")).toContain("已停止");
+  expect(portsOf(app.texts()).card).toBe("—");
+
+  // Start: a new listener is bound. The OS may give a different port, which is
+  // the point — the number is read, never remembered.
   await app.press("启动");
   expect(app.texts().join("\n")).toContain("运行中");
+  const restartedPort = portsOf(app.texts()).card;
+  expect(restartedPort).toMatch(/^\d{4,5}$/);
+  // The capsule and the card agree after the press too: one source.
+  expect(restartedPort).toBe(portsOf(app.texts()).capsule);
 });
 
 test("the metric segmented control switches the quality columns", async () => {
@@ -178,14 +239,17 @@ test("the chip row selects the route every card reports on", async () => {
   expect(app.texts().join("\n")).toContain("正在编辑「Clash」");
 });
 
-test("refresh restamps the footer instead of leaving a stale time", async () => {
+test("更新于 advances by itself instead of freezing at the open time", async () => {
   const app = await open("./App.tsx");
-  const before = app.texts().find((text) => text.startsWith("更新于"));
-  expect(before).toBeTruthy();
-  await app.press("刷新");
-  const after = app.texts().find((text) => text.startsWith("更新于"));
+  const stampOf = () =>
+    app.texts().find((text) => text.startsWith("更新于")) ?? "";
+  const before = stampOf();
+  expect(before.length).toBeGreaterThan("更新于 ".length);
+  // No press, no refresh: just time passing. The two screenshots the Owner
+  // compared both read `04:30:32` precisely because nothing ever set this
+  // signal again; the shared one-second tick sets it now.
+  await app.wait(1500);
+  const after = stampOf();
   expect(after).toBeTruthy();
-  // The label never goes blank: a refresh that silently produced an empty
-  // stamp would look like the app had stopped.
-  expect(after!.length).toBeGreaterThan("更新于 ".length);
+  expect(after).not.toBe(before);
 });
