@@ -33,7 +33,6 @@
 
 use std::net::IpAddr;
 
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 /// The 6-byte prefix that identifies a v1 header.
