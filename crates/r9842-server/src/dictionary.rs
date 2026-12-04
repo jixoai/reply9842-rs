@@ -23,10 +23,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 #[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use r9842_codec::BaseId;
 
