@@ -23,8 +23,39 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+#[cfg(test)]
+use std::time::Instant;
 
 use r9842_codec::BaseId;
+
+/// A stand-in for slow IO, in milliseconds, for the lock-discipline test.
+///
+/// Timing real disk reads cannot separate "lock held across IO" from "the
+/// disk was busy": a cached 8 KiB read is too fast to measure, and a busy
+/// volume produces false reds. The `idem` sibling test learned this the hard
+/// way (a false 62 ms red, then a mutation that still passed). Injecting a
+/// delay of known length at the real IO sites makes the two cases
+/// distinguishable: the delay is either inside the lock or outside it.
+#[cfg(test)]
+static IO_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn set_io_delay(ms: u64) {
+    IO_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Waits out the injected IO delay, if the test set one. A no-op otherwise.
+fn io_delay() {
+    #[cfg(test)]
+    {
+        let ms = IO_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+}
 
 /// The format marker written into a fresh dictionary directory.
 const FORMAT_MARKER: &[u8] = b"r9842-server-dict/1";
@@ -111,6 +142,7 @@ impl Dictionary {
             let guard = self.inner();
             Arc::clone(guard.by_id.get(id)?)
         };
+        io_delay();
         let Ok(body) = fs::read(&entry.path) else {
             self.forget(id);
             return None;
@@ -189,6 +221,7 @@ impl Dictionary {
             guard.used_bytes = guard.used_bytes.saturating_sub(entry.size as u64);
             entry
         };
+        io_delay();
         let _ = fs::remove_file(&removed.path);
     }
 
@@ -243,6 +276,22 @@ impl Dictionary {
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long acquiring the index lock takes, reading nothing.
+    ///
+    /// `get()` is the wrong thing to time: it takes the lock, drops it, then
+    /// does a `fs::read` outside the lock. Its elapsed time therefore includes
+    /// a disk read, so one slow read on a busy volume looks exactly like a
+    /// lock held across IO. `idem.rs` had this same test with this same
+    /// defect; it produced a false 62 ms red once and was fixed. This accessor
+    /// takes and releases the lock and nothing else, so the assertion
+    /// measures what it claims to.
+    #[cfg(test)]
+    pub fn lock_wait(&self) -> Duration {
+        let start = Instant::now();
+        drop(self.inner());
+        start.elapsed()
     }
 }
 

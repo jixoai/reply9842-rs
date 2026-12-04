@@ -177,12 +177,25 @@ fn a_truncated_body_is_treated_as_a_miss_and_dropped() {
 ///
 /// `get` and `forget` are on the `DELTA_MISS` request path, so a read or unlink
 /// inside the critical section would serialise every request behind one slow
-/// syscall. This test proves the lock is not held during IO by measuring that
-/// the critical section stays fast while a large number of bodies are read.
+/// syscall.
+///
+/// This injects a known 8 ms delay at the real IO sites and then measures only
+/// the lock (`lock_wait()`, which takes and releases it and reads nothing).
+/// With the invariant holding, the lock stays in the microsecond range because
+/// the delay runs outside it; if any IO moved inside the lock, every
+/// `lock_wait()` would have to wait out the delay.
+///
+/// The earlier version timed `store.get()` end to end. That includes the
+/// `fs::read` which deliberately runs **outside** the lock (see
+/// `Dictionary::get`'s own doc comment), so a single slow read on a busy
+/// volume presented as a "lock held across IO" red. It was observed flaking on
+/// this machine — `worst get() took 57.14ms` over 7680 reads, 1 run in 6, with
+/// no code change behind it. `idem_tests` had the identical defect and was
+/// fixed first; this is the same fix for the same reason.
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
     use std::sync::atomic::AtomicU64;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = temp_dir("dict-lock");
     let store = Arc::new(Dictionary::open(dir.path().to_path_buf(), 8 << 20).expect("open"));
@@ -193,11 +206,14 @@ fn the_index_lock_is_not_held_across_file_io() {
         ids.push(store.insert(&body(seed, 8 * 1024)));
     }
 
+    // Every real IO in the store now costs 8 ms.
+    crate::dictionary::set_io_delay(8);
+
     let max_wait_ns = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
 
-    // Contend: readers call `get` (which reads a file) while another thread
-    // measures how long acquiring the index lock takes.
+    // Contend: readers call `get` (which reads a file) and sample the lock
+    // right after, so the IO path keeps running and stays contended.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -209,33 +225,33 @@ fn the_index_lock_is_not_held_across_file_io() {
         handles.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 for id in &ids {
-                    let start = Instant::now();
                     let _ = store.get(id);
-                    let elapsed = start.elapsed();
-                    max_wait_ns.fetch_max(elapsed.as_nanos() as u64, Ordering::Relaxed);
                     reads.fetch_add(1, Ordering::Relaxed);
+                    let wait = store.lock_wait();
+                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         }));
     }
 
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
     for handle in handles {
         handle.join().expect("reader thread");
     }
+    crate::dictionary::set_io_delay(0);
 
     let total = reads.load(Ordering::Relaxed);
     assert!(total > 0, "the readers must have run");
-    // A lock held across an 8 KiB read plus an unlink would show multi-ms
-    // waits under 4-way contention. A pure in-memory critical section stays in
-    // the microsecond range. This bound is deliberately loose — it only has to
-    // separate "memory-only" from "blocking syscall in the lock", not to
-    // measure a tight latency.
+    // Each get does one 8 ms read outside the lock. The bound sits well below
+    // that: it cannot be met if the delay ever runs while the lock is held,
+    // and it is loose enough for scheduler noise on the microseconds that
+    // remain.
     let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
     assert!(
-        worst < Duration::from_millis(50),
-        "index lock was held across file IO: worst get() took {worst:?} over {total} reads"
+        worst < Duration::from_millis(4),
+        "the index lock was held across file IO: worst lock wait {worst:?} \
+         approached the injected 8 ms IO delay, over {total} gets"
     );
 }
 
