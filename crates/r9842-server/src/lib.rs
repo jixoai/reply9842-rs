@@ -181,9 +181,10 @@ impl RelayServer {
             .map_err(|source| Error::Bind { source })?;
 
         let pumps = Arc::new(PumpRegistry::default());
+        let resume_budget_bytes = config.options.resume_budget_bytes;
         let state = Arc::new(ServerState {
             options: Arc::new(config.options),
-            store: Arc::new(Store::default()),
+            store: Arc::new(Store::with_budget(resume_budget_bytes)),
             upstream,
             pumps: Arc::clone(&pumps),
             dictionary: config.dictionary,

@@ -176,24 +176,79 @@ impl Retained {
         };
         now >= deadline
     }
+
+    /// Plaintext bytes this entry keeps resident.
+    ///
+    /// Read under the buffer's own lock; the store's budget accounting uses
+    /// this. A short-lived read of `total` is fine — chunk appends only grow
+    /// the value, so the budget can only be underestimated by the bytes added
+    /// between this read and the next accounting pass.
+    pub(crate) fn plaintext_bytes(&self) -> u64 {
+        let inner = self.buffer.lock();
+        inner.total
+    }
 }
 
 /// Key-addressed store of retained responses.
+///
+/// A retained response keeps its **entire plaintext body in memory** until the
+/// `RESUME` TTL expires (600 s by default). Retained entries are not counted
+/// against the connection cap, so without a budget a client could stream
+/// large bodies with `RESUME_ENABLED` and grow this map without bound for the
+/// whole TTL window.
+///
+/// The budget mirrors the Go server's spool accounting (`TmpBudget`, 512 MiB
+/// by default): `used_bytes` tracks the plaintext bytes of every live entry,
+/// and inserting past the budget evicts the **oldest** entry (FIFO, ordered by
+/// insertion) until the store fits again. Evicted entries lose only resumability
+/// — a client that tries to resume one gets a miss and re-issues, which is
+/// already a supported path.
 #[derive(Debug, Default)]
 pub(crate) struct Store {
-    entries: Mutex<HashMap<[u8; 32], std::sync::Arc<Retained>>>,
+    entries: Mutex<StoreInner>,
+    /// Plaintext bytes admitted before eviction starts. 0 means unbounded.
+    budget_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct StoreInner {
+    entries: HashMap<[u8; 32], std::sync::Arc<Retained>>,
+    /// Insertion order, oldest first, for FIFO eviction.
+    order: Vec<[u8; 32]>,
+    /// Sum of the plaintext bytes of every entry in `entries`.
+    used_bytes: u64,
 }
 
 impl Store {
+    /// Creates a store with a byte budget (`0` = unbounded).
+    pub(crate) fn with_budget(budget_bytes: u64) -> Self {
+        Self {
+            entries: Mutex::new(StoreInner::default()),
+            budget_bytes,
+        }
+    }
+
     /// Inserts or replaces the entry for `key` and drops expired entries.
+    ///
+    /// Replacing a key releases the bytes its predecessor accounted, so a
+    /// repeated idempotency key does not leak budget.
     pub(crate) fn insert(&self, key: [u8; 32], retained: std::sync::Arc<Retained>) {
         let now = Instant::now();
-        let mut entries = match self.entries.lock() {
+        let mut inner = match self.entries.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        entries.retain(|_, entry| !entry.is_expired(now));
-        entries.insert(key, retained);
+        Self::drop_expired(&mut inner, now);
+        if let Some(previous) = inner.entries.get(&key) {
+            let previous_bytes = previous.plaintext_bytes();
+            inner.used_bytes = inner.used_bytes.saturating_sub(previous_bytes);
+        }
+        let bytes = retained.plaintext_bytes();
+        if inner.entries.insert(key, std::sync::Arc::clone(&retained)).is_none() {
+            inner.order.push(key);
+        }
+        inner.used_bytes = inner.used_bytes.saturating_add(bytes);
+        Self::evict_to_budget(&mut inner, self.budget_bytes);
     }
 
     /// Returns a live entry, dropping it when it has expired.
@@ -202,16 +257,16 @@ impl Store {
         key: &[u8; 32],
         now: Instant,
     ) -> Option<std::sync::Arc<Retained>> {
-        let mut entries = match self.entries.lock() {
+        let mut inner = match self.entries.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let retained = entries.get(key).cloned();
+        let retained = inner.entries.get(key).cloned();
         if retained
             .as_ref()
             .is_some_and(|retained| retained.is_expired(now))
         {
-            entries.remove(key);
+            Self::remove_entry(&mut inner, key);
             return None;
         }
         retained
@@ -219,11 +274,67 @@ impl Store {
 
     /// Removes the entry for `key`.
     pub(crate) fn remove(&self, key: &[u8; 32]) {
-        let mut entries = match self.entries.lock() {
+        let mut inner = match self.entries.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        entries.remove(key);
+        Self::remove_entry(&mut inner, key);
+    }
+
+    /// Plaintext bytes currently retained.
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        let inner = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.used_bytes
+    }
+
+    /// Number of live entries.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        let inner = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.entries.len()
+    }
+
+    fn remove_entry(inner: &mut StoreInner, key: &[u8; 32]) {
+        if let Some(removed) = inner.entries.remove(key) {
+            inner.used_bytes = inner.used_bytes.saturating_sub(removed.plaintext_bytes());
+            inner.order.retain(|candidate| candidate != key);
+        }
+    }
+
+    fn drop_expired(inner: &mut StoreInner, now: Instant) {
+        let expired: Vec<[u8; 32]> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.is_expired(now))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            Self::remove_entry(inner, &key);
+        }
+    }
+
+    /// Evicts oldest entries until the store fits the budget.
+    ///
+    /// `order` is append-only except for removal, so popping from the front
+    /// gives FIFO. The loop is bounded by `order.len()`, so a single oversized
+    /// entry cannot make it spin.
+    fn evict_to_budget(inner: &mut StoreInner, budget_bytes: u64) {
+        if budget_bytes == 0 {
+            return;
+        }
+        while inner.used_bytes > budget_bytes {
+            let Some(oldest) = inner.order.first().copied() else {
+                break;
+            };
+            Self::remove_entry(inner, &oldest);
+        }
     }
 }
 
@@ -356,6 +467,109 @@ mod tests {
             store
                 .get_live(&[1; 32], Instant::now() + Duration::from_millis(10))
                 .is_none()
+        );
+    }
+
+    /// Appends `bytes` of plaintext to a fresh buffer.
+    fn retained_with(bytes: usize) -> std::sync::Arc<Retained> {
+        let buffer = std::sync::Arc::new(BufferState::new());
+        buffer.push(Bytes::from(vec![7u8; bytes]));
+        std::sync::Arc::new(Retained::new(buffer, Duration::from_secs(600)))
+    }
+
+    #[test]
+    fn a_long_lived_entry_still_counts_against_the_budget() {
+        // The regression this budget exists for: retained entries are not
+        // counted against `max_conns`, and each keeps its whole body resident
+        // for the full TTL. Without a budget, `used_bytes` would grow without
+        // bound.
+        let store = Store::with_budget(64);
+        for key in 0..16u8 {
+            let mut k = [0u8; 32];
+            k[0] = key;
+            store.insert(k, retained_with(8));
+        }
+        assert!(
+            store.used_bytes() <= 64,
+            "budget must hold, got {}",
+            store.used_bytes()
+        );
+        assert_eq!(store.len(), 8, "each entry is 8 bytes in a 64-byte budget");
+    }
+
+    #[test]
+    fn eviction_is_fifo_so_the_oldest_entry_goes_first() {
+        let store = Store::with_budget(16);
+        let mut keys = Vec::new();
+        for index in 0..3u8 {
+            let mut k = [0u8; 32];
+            k[0] = index;
+            keys.push(k);
+            store.insert(k, retained_with(8));
+        }
+        // Two 8-byte entries fit; the third pushes the first out.
+        assert!(
+            store.get_live(&keys[0], Instant::now()).is_none(),
+            "the oldest entry must be evicted"
+        );
+        assert!(store.get_live(&keys[1], Instant::now()).is_some());
+        assert!(store.get_live(&keys[2], Instant::now()).is_some());
+    }
+
+    #[test]
+    fn reinserting_a_key_releases_the_previous_bytes() {
+        // A repeated idempotency key must not leak budget: the old body's
+        // bytes are subtracted before the new body is accounted.
+        let store = Store::with_budget(64);
+        store.insert([1; 32], retained_with(32));
+        assert_eq!(store.used_bytes(), 32);
+        store.insert([1; 32], retained_with(16));
+        assert_eq!(
+            store.used_bytes(),
+            16,
+            "replacing a key must release its predecessor's bytes"
+        );
+        assert_eq!(store.len(), 1, "replacing must not add a second entry");
+    }
+
+    #[test]
+    fn removing_an_entry_releases_its_bytes() {
+        let store = Store::with_budget(64);
+        store.insert([1; 32], retained_with(32));
+        store.remove(&[1; 32]);
+        assert_eq!(store.used_bytes(), 0);
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn a_zero_budget_means_unbounded() {
+        // `0` is the explicit "no limit" value; the default is a real budget.
+        let store = Store::with_budget(0);
+        for index in 0..4u8 {
+            let mut k = [0u8; 32];
+            k[0] = index;
+            store.insert(k, retained_with(1024));
+        }
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.used_bytes(), 4096);
+    }
+
+    #[test]
+    fn an_oversized_entry_does_not_make_eviction_spin() {
+        // One entry larger than the whole budget must leave the store empty
+        // and return, not loop forever looking for something that fits.
+        let store = Store::with_budget(8);
+        store.insert([1; 32], retained_with(64));
+        assert_eq!(store.len(), 0, "an entry over budget cannot be kept");
+        assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn the_default_budget_matches_the_go_server() {
+        assert_eq!(
+            crate::options::DEFAULT_RESUME_BUDGET_BYTES,
+            512 << 20,
+            "default must mirror the Go server's -tmp-mb 512"
         );
     }
 }

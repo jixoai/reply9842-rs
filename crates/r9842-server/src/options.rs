@@ -15,6 +15,10 @@ pub const DEFAULT_SERVER_NAME: &str = "r9842-testserver";
 /// Default concurrent connection cap.
 pub const DEFAULT_MAX_CONNS: usize = 64;
 
+/// Default budget for in-memory retained responses, matching the Go server's
+/// `-tmp-mb 512`.
+pub const DEFAULT_RESUME_BUDGET_BYTES: u64 = 512 << 20;
+
 /// Settings for [`TestServer::start`](crate::TestServer::start).
 ///
 /// Every default matches `docs/wire-v3.md` §9. The advertised feature set is
@@ -33,6 +37,16 @@ pub struct ServerOptions {
     pub max_request_bytes: u64,
     /// How long a retained response stays available for `RESUME`.
     pub resume_ttl: Duration,
+    /// Plaintext bytes of retained responses held in memory before FIFO
+    /// eviction starts. `0` means unbounded (never configure that).
+    ///
+    /// Retained entries are not counted against [`max_conns`], and each keeps
+    /// its whole body resident until `resume_ttl` expires, so without a budget
+    /// a client could stream large bodies with `RESUME_ENABLED` and grow RSS
+    /// for the entire TTL window. Defaults to the Go server's `-tmp-mb`.
+    ///
+    /// [`max_conns`]: ServerOptions::max_conns
+    pub resume_budget_bytes: u64,
     /// Deadline for the upstream to produce a response head.
     pub head_timeout: Duration,
     /// Deadline for the TCP connect and HTTP/1 handshake to the upstream.
@@ -51,6 +65,7 @@ impl Default for ServerOptions {
             max_frame: DEFAULT_MAX_FRAME,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             resume_ttl: Duration::from_secs(u64::from(DEFAULT_RESUME_TTL_SECS)),
+            resume_budget_bytes: DEFAULT_RESUME_BUDGET_BYTES,
             head_timeout: Duration::from_secs(120),
             upstream_connect_timeout: Duration::from_secs(5),
             upstream_idle_timeout: Duration::from_secs(120),
