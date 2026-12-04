@@ -372,9 +372,15 @@ fn build_http_request(
 }
 
 /// Copies upstream response headers, dropping hop-by-hop and framing fields.
+/// Converts an upstream [`HeaderMap`] into the wire header list.
+///
+/// **Iterates every value of every name**, not `HeaderMap::iter()`: that
+/// iterator yields one entry per name, so a response with two `set-cookie`
+/// headers would reach the client with only one of them. The Go server keeps
+/// both, and a dropped `set-cookie` is a silently broken login.
 fn convert_headers(headers: &HeaderMap) -> Headers {
     let mut out = Headers::with_capacity(headers.len());
-    for (name, value) in headers.iter() {
+    for name in headers.keys() {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -390,8 +396,11 @@ fn convert_headers(headers: &HeaderMap) -> Headers {
         ) {
             continue;
         }
-        if let Ok(text) = value.to_str() {
-            out.push_header(Header::new(name.as_str(), text));
+        // Every value under this name, in arrival order.
+        for value in headers.get_all(name).iter() {
+            if let Ok(text) = value.to_str() {
+                out.push_header(Header::new(name.as_str(), text));
+            }
         }
     }
     out
@@ -444,5 +453,24 @@ mod tests {
         let headers = convert_headers(&map);
         let names: Vec<&str> = headers.iter().map(|header| header.name.as_str()).collect();
         assert_eq!(names, ["content-type"]);
+    }
+
+    #[test]
+    fn every_value_of_a_repeated_header_survives() {
+        // `HeaderMap::iter()` yields one entry per name, so a naive conversion
+        // silently drops the second `set-cookie` — a broken login that looks
+        // like a working response.
+        let mut map = HeaderMap::new();
+        map.append("set-cookie", "a=1".parse().unwrap());
+        map.append("set-cookie", "b=2".parse().unwrap());
+        map.insert("content-type", "text/plain".parse().unwrap());
+
+        let headers = convert_headers(&map);
+        let cookies: Vec<&str> = headers
+            .iter()
+            .filter(|header| header.name == "set-cookie")
+            .map(|header| header.value.as_str())
+            .collect();
+        assert_eq!(cookies, ["a=1", "b=2"], "both cookies must reach the client");
     }
 }

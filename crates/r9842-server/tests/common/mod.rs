@@ -19,7 +19,8 @@ use r9842_server::{Dictionary, RelayServer, ServerConfig, ServerOptions};
 use r9842_transport::tls::{ClientTlsStream, TlsConnector};
 use r9842_wire::{
     DecodeLimits, DecodePayload, EncodePayload, ErrorCode, ErrorFrame, Feature, Frame, FrameType,
-    Headers, Hello, PROTOCOL_VERSION, Request, RequestEncoding, RequestFlags, ResponseChunk,
+    Headers, Hello, PROTOCOL_VERSION, Request, RequestEncoding, RequestFlags, Resume,
+    ResumeFlags, ResponseChunk,
     ResponseEnd,
 };
 use rustls::RootCertStore;
@@ -122,6 +123,22 @@ pub async fn start_fixture_with_dictionary<F>(
 where
     F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
 {
+    start_fixture_full(handler, options, dictionary, None).await
+}
+
+/// Starts a server with both a dictionary and a disk idempotency region.
+///
+/// The region is what makes a `RESUME` survive a restart; the resume tests
+/// pass the same directory to two consecutive servers to prove it.
+pub async fn start_fixture_full<F>(
+    handler: F,
+    options: ServerOptions,
+    dictionary: Option<std::sync::Arc<Dictionary>>,
+    idem: Option<std::sync::Arc<r9842_server::IdemStore>>,
+) -> Fixture
+where
+    F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
+{
     let cert = self_signed();
     let upstream = start_upstream(handler).await;
     let server = RelayServer::start(
@@ -133,7 +150,7 @@ where
             options,
             dictionary,
             stats: std::sync::Arc::new(r9842_server::Stats::null()),
-            idem: None,
+            idem,
         },
     )
     .await
@@ -355,6 +372,24 @@ impl Client {
             body: Bytes::from(payload),
         };
         self.write_payload(&request).await;
+    }
+
+    /// Sends a `RESUME` asking the server to continue at `from`.
+    pub async fn send_resume(
+        &mut self,
+        request_id: u64,
+        idem_key: [u8; 32],
+        from: u64,
+        flags: ResumeFlags,
+    ) {
+        let resume = Resume {
+            request_id,
+            idem_key,
+            from,
+            event_id: String::new(),
+            flags,
+        };
+        self.write_payload(&resume).await;
     }
 
     /// Reads the next frame, returning its type and — for a `RESPONSE_HEAD` —

@@ -228,6 +228,33 @@ impl Connection {
         }
     }
 
+    /// Rebuilds a retained entry from the disk idempotency region.
+    ///
+    /// Called when a `RESUME` misses in memory — the usual case after a restart.
+    /// The body is read from disk and pushed back into a fresh
+    /// [`BufferState`], which then behaves exactly like a live entry: replay
+    /// from `from`, `COMPLETE` set because the persisted body was final.
+    ///
+    /// Returns `None` when no region is configured or the key is absent.
+    fn rehydrate_from_disk(&self, idem_key: &[u8; 32]) -> Option<Arc<Retained>> {
+        let store = self.idem.as_ref()?;
+        let (meta, body) = store.get(idem_key)?;
+        let buffer = Arc::new(BufferState::new());
+        let mut headers = Headers::new();
+        for (name, value) in &meta.headers {
+            headers.push(name, value);
+        }
+        buffer.set_head(meta.status, headers);
+        buffer.push(Bytes::from(body));
+        // The persisted entry is only written once the upstream finished, so
+        // it is complete by construction.
+        buffer.finish();
+        let retained = Arc::new(Retained::new(Arc::clone(&buffer), self.options.resume_ttl));
+        // Put it back in memory so a second resume on this process is cheap.
+        self.store.insert(*idem_key, Arc::clone(&retained));
+        Some(retained)
+    }
+
     /// Reads `HELLO`, validates it and answers `HELLO_ACK`.
     async fn handshake(&mut self) -> HandshakeResult {
         let frame = match self.reader.read_frame().await {
@@ -694,8 +721,16 @@ impl Connection {
             }
         }
 
-        let Some(retained) = self.store.get_live(&resume.idem_key, Instant::now()) else {
-            return self.send_delta_miss(resume.request_id).await;
+        // Memory first: an entry still retained by this process is the
+        // cheapest hit. A restart empties memory, so fall back to the disk
+        // region — that is what makes a blue-green handover resumable.
+        let memory_hit = self.store.get_live(&resume.idem_key, Instant::now());
+        let retained = match memory_hit {
+            Some(retained) => retained,
+            None => match self.rehydrate_from_disk(&resume.idem_key) {
+                Some(retained) => retained,
+                None => return self.send_delta_miss(resume.request_id).await,
+            },
         };
 
         let state = Arc::clone(&retained.buffer);
