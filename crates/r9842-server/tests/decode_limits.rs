@@ -558,6 +558,142 @@ async fn a_frame_declaring_an_absurd_window_is_rejected_before_allocating() {
     fixture.shutdown().await;
 }
 
+/// A legitimate delta declaring window log 23 must survive a *small*
+/// `max_request_bytes`.
+///
+/// This is the only regression guard for `MIN_REQUEST_WINDOW_LOG`, and it needs
+/// a small limit to work at all. At the 32 MiB default the derived window log is
+/// 25 (`needed_log(32 MiB) = 25`), which is above the floor, so the constant
+/// never binds and `delta.rs` — which uses the default — cannot notice a change
+/// to it. Only a limit whose derived log falls *below* the floor makes the floor
+/// observable, and here `needed_log(64 KiB) = 16`.
+///
+/// The frame is built to declare exactly 23, which is what forces the floor.
+/// zstd picks the window from a table keyed by compression level, so level 19
+/// plus a dictionary of at least 256 KiB is the smallest combination that
+/// reaches 23 (measured: 314 wire bytes for a 48 KiB body). A smaller
+/// dictionary or level would declare less and the test would pass on a lowered
+/// floor, i.e. guard nothing.
+///
+/// The dictionary is seeded directly rather than grown through a request: a
+/// 256 KiB base cannot fit a 64 KiB `max_request_bytes`, and a server whose
+/// dictionary was populated by earlier traffic — or reloaded from disk at
+/// startup — is the normal production shape anyway.
+#[tokio::test]
+async fn a_delta_declaring_window_log_23_survives_a_small_max_request_bytes() {
+    const LIMIT: u64 = 64 * 1024;
+    /// Window log implied by [`LIMIT`] alone, with no floor applied.
+    const OUTPUT_DERIVED_LOG: u32 = 16;
+    /// The floor this suite pins.
+    const FLOOR: u32 = 23;
+
+    let dir = tempfile::tempdir().expect("dict dir");
+    let dictionary = std::sync::Arc::new(
+        Dictionary::open(dir.path().to_path_buf(), 8 << 20).expect("dictionary"),
+    );
+
+    // 1) Seed a 256 KiB base. This is the smallest dictionary that makes the
+    //    level-19 encoder declare window log 23.
+    let base = delta_base(256 * 1024);
+    let base_id = dictionary.insert(&base);
+    assert!(!base_id.is_zero(), "the base must be retained");
+
+    let fixture = start_fixture_with_dictionary(
+        constant(200, Bytes::from_static(b"ok")),
+        ServerOptions {
+            max_request_bytes: LIMIT,
+            ..ServerOptions::default()
+        },
+        Some(std::sync::Arc::clone(&dictionary)),
+    )
+    .await;
+    let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::DELTA).await;
+
+    // 2) A 48 KiB delta body: under the limit, and far smaller on the wire
+    //    because it is a prefix of the base with one edited byte.
+    let mut body = base[..48 * 1024].to_vec();
+    body[0] = body[0].wrapping_add(1);
+    let payload = r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Best)
+        .expect("dcz2 encode");
+
+    // 3) Prove the frame really reaches the floor. Without these the test could
+    //    pass vacuously (a frame declaring less than the floor cannot detect a
+    //    lowered floor).
+    let declared_log = dcz2_window_log(&payload);
+    assert_eq!(
+        declared_log, FLOOR,
+        "this test only pins the floor if the frame declares exactly log {FLOOR}; \
+         the encoder declared {declared_log}"
+    );
+    assert!(
+        declared_log > OUTPUT_DERIVED_LOG,
+        "the frame must ask for more than the output-derived log {OUTPUT_DERIVED_LOG}"
+    );
+    assert!(
+        (payload.len() as u64) < LIMIT,
+        "the delta payload ({} bytes) must fit the frame limit",
+        payload.len()
+    );
+
+    // 4) It must be served. Lowering the floor below 23 makes the decoder
+    //    reject a frame this project's own encoder produced, which is the
+    //    regression this test exists for.
+    send_encoded_request(
+        &mut client,
+        1,
+        RequestEncoding::Dcz2,
+        *base_id.as_array(),
+        Bytes::from(payload),
+    )
+    .await;
+    let frame = client.read_frame().await.expect("a frame must arrive");
+    if frame.frame_type == FrameType::Error {
+        let error = r9842_wire::ErrorFrame::from_frame(&frame).expect("ERROR must decode");
+        panic!(
+            "a delta declaring window log {declared_log} was refused under a \
+             {LIMIT}-byte max_request_bytes: ERROR {} {} — the window floor must be \
+             at least {FLOOR}",
+            error.code.as_u16(),
+            error.message
+        );
+    }
+    assert_eq!(
+        frame.frame_type,
+        FrameType::ResponseHead,
+        "expected the delta to resolve and be forwarded"
+    );
+    let head = r9842_wire::ResponseHead::from_frame(&frame).expect("the head must decode");
+    assert_eq!(head.status, 200);
+    client.read_to_end().await;
+    fixture.shutdown().await;
+}
+
+/// Declared zstd window log of a dcz2 payload's single frame.
+fn dcz2_window_log(payload: &[u8]) -> u32 {
+    let frame = &payload[r9842_codec::DCZ2_HEADER_LEN..];
+    assert_eq!(
+        &frame[..4],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        "expected a zstd frame after the dcz2 header"
+    );
+    let descriptor = frame[4];
+    if descriptor & 0b0010_0000 != 0 {
+        // Single-segment: the content size doubles as the window.
+        let fcs_len = [1usize, 2, 4, 8][(descriptor >> 6) as usize];
+        let mut fcs = 0u64;
+        for index in 0..fcs_len {
+            fcs |= (frame[5 + index] as u64) << (8 * index);
+        }
+        if fcs_len == 2 {
+            fcs += 256;
+        }
+        return u64::BITS - fcs.leading_zeros();
+    }
+    // Window_Descriptor: exponent in the high five bits, mantissa in the low
+    // three. A zero mantissa gives exactly 2^(10 + exponent).
+    10 + u32::from(frame[5] >> 3)
+}
+
 /// The wire code `FRAME_TOO_LARGE` (`docs/wire-v3.md` §8), spelled out so a
 /// renumbering in the spec has to touch this test too.
 const FRAME_TOO_LARGE_CODE: u16 = 1006;

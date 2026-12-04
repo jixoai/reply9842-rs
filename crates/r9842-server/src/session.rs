@@ -57,19 +57,20 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The declared window is a **per-level encoder parameter**, not a function of
 /// the input size: `zstd` reads it from a table keyed by compression level and
-/// only grows it when it would not cover the data. For the levels this project
-/// uses it settles on 23 whatever the body is — a 1 KiB body compressed against
-/// a 32 MiB dictionary at level 19 declares the same 8 MiB window as a 32 MiB
-/// body at level 19 does.
+/// only grows it when it would not cover the data. Level 19 against a dictionary
+/// of 256 KiB or more reaches 23 regardless of how small the body is — measured
+/// as a 314-byte payload for a 48 KiB delta.
 ///
-/// It therefore cannot be derived from `max_request_bytes` alone: doing that
-/// rejects legitimate deltas. Measured here with `max_request_bytes = 64 KiB`
-/// (which implies window log 16), a cap derived from the output alone fails
-/// every delta built against a 16 KiB or larger dictionary with
-/// `WindowTooLarge` — the decoder is rejecting a frame its own encoder produced,
-/// and this crate's `delta` tests (32 KiB base) go red. Only the plain-zstd
-/// path, where the encoder emits a single-segment frame whose window *is* the
-/// content size, tolerates an output-derived cap.
+/// It therefore cannot be derived from `max_request_bytes` alone. With
+/// `max_request_bytes = 64 KiB` the output-derived log is 16, and a cap pinned
+/// there rejects every delta whose encoder chose log 17 or more — the decoder
+/// refuses a frame this project's own encoder produced.
+///
+/// Only a limit that computes a log *below* the floor makes this constant
+/// observable: at the 32 MiB default `needed_log` is 25, so the floor never
+/// binds and the `delta` tests run above it. The regression guard is
+/// `tests/decode_limits.rs::a_delta_declaring_window_log_23_survives_a_small_max_request_bytes`,
+/// which uses a 64 KiB limit and a frame that declares exactly 23.
 ///
 /// 23 is the tightest value that still accepts everything a conforming peer of
 /// ours sends, and it is 16× tighter than the protocol maximum: the worst-case
