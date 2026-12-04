@@ -45,6 +45,39 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use std::sync::atomic::Ordering as AtomicOrdering;
+#[cfg(test)]
+use std::time::Instant;
+
+/// A stand-in for slow IO, in milliseconds, for the lock-discipline test.
+///
+/// Timing real disk reads cannot separate "lock held across IO" from "the
+/// disk was busy": a cached 16 KiB read is far too fast to measure, and a
+/// busy volume produces false reds. The first version of the test did exactly
+/// that, and a deliberate mutation that moved the read *inside* the lock
+/// still passed — so it proved nothing either way. This lets the test inject
+/// a delay of a known length where real IO happens; the delay is then either
+/// inside the lock or outside it, and the assertion can tell which.
+#[cfg(test)]
+static IO_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn set_io_delay(ms: u64) {
+    IO_DELAY_MS.store(ms, AtomicOrdering::Relaxed);
+}
+
+/// Waits out the injected IO delay, if the test set one. A no-op otherwise.
+fn io_delay() {
+    #[cfg(test)]
+    {
+        let ms = IO_DELAY_MS.load(AtomicOrdering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+}
+
 /// Marker file identifying a directory this module owns.
 const FORMAT_FILE: &str = "format";
 const FORMAT_MARKER: &[u8] = b"r9842-server-idem/1";
@@ -371,6 +404,7 @@ impl IdemStore {
             let _ = old;
         }
 
+        io_delay();
         if let Err(error) = write_atomic(&entry.body_path, body)
             .and_then(|()| write_atomic(&entry.meta_path, entry.meta.encode().as_bytes()))
         {
@@ -398,6 +432,7 @@ impl IdemStore {
             let guard = self.inner();
             Arc::clone(guard.entries.get(idem_key)?)
         };
+        io_delay();
         let Ok(body) = fs::read(&entry.body_path) else {
             self.remove(idem_key);
             return None;
@@ -427,6 +462,7 @@ impl IdemStore {
             entry
         };
         let _ = fs::remove_file(&removed.body_path);
+        io_delay();
         let _ = fs::remove_file(&removed.meta_path);
     }
 
@@ -456,6 +492,7 @@ impl IdemStore {
             victims
         };
         for victim in victims {
+            io_delay();
             let _ = fs::remove_file(&victim.body_path);
             let _ = fs::remove_file(&victim.meta_path);
         }
@@ -463,6 +500,21 @@ impl IdemStore {
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long acquiring the index lock takes, reading nothing.
+    ///
+    /// `get()` cannot measure lock contention: it takes the lock, releases
+    /// it, then does a `fs::read` outside the lock. Its elapsed time includes
+    /// that read, so one slow read on a busy or network-mounted disk looks
+    /// exactly like a lock held across IO — which is how this bound produced
+    /// a false 62 ms red once. This accessor takes and releases the lock and
+    /// does nothing else, so the assertion measures what it claims to.
+    #[cfg(test)]
+    pub fn lock_wait(&self) -> Duration {
+        let start = Instant::now();
+        drop(self.inner());
+        start.elapsed()
     }
 
     /// Path of `idem_key`'s body, for tests and diagnostics.

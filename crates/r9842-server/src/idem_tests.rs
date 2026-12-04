@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::idem::{IdemStore, Meta, unix_now};
+use crate::idem::{IdemStore, Meta, set_io_delay, unix_now};
 
 fn temp_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -209,10 +209,24 @@ fn meta_strings_are_escaped() {
 
 /// The invariant that cost the Go server three production incidents.
 ///
-/// `get` and `remove` sit on the resume path, so a read or unlink under the
-/// index lock would serialise every resume behind one slow syscall. This
-/// asserts the lock is not held during IO by measuring that the critical
-/// section stays in the microsecond range under contention.
+/// `get`, `put` and `remove` sit on the resume path, so a syscall under the
+/// index lock would serialise every resume behind one slow IO.
+///
+/// This test injects a known 20 ms delay at the real IO sites and then
+/// measures only the lock (`lock_wait()`, which takes and releases it and
+/// reads nothing). With the invariant holding, the lock stays in the
+/// microsecond range because the delay runs outside it. If any IO moved
+/// inside the lock, every `lock_wait()` would have to wait out the delay and
+/// the worst wait would reach 20 ms.
+///
+/// Two earlier versions are worth recording, both of which looked fine:
+/// 1. Timing `get()` end to end — that includes the `fs::read` that
+///    deliberately runs outside the lock, so a busy disk read presented as a
+///    62 ms "lock held across IO" red with no regression behind it.
+/// 2. Timing the lock against real IO — a cached 16 KiB read finishes in
+///    microseconds, so a mutation that moved the read *inside* the lock still
+///    passed. The test could not tell the two cases apart.
+/// Injecting the delay is what makes the two cases distinguishable.
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
     let dir = temp_dir("idem-lock");
@@ -227,44 +241,52 @@ fn the_index_lock_is_not_held_across_file_io() {
         keys.push(key(seed));
     }
 
+    // Every real IO in the store now costs 20 ms. Nothing about the store
+    // changes but the duration of those calls.
+    set_io_delay(20);
+
     let max_wait_ns = Arc::new(AtomicU64::new(0));
-    let reads = Arc::new(AtomicUsize::new(0));
+    let ops = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let mut handles = Vec::new();
+    // Four workers do real gets so the IO path keeps running and contends;
+    // each samples the lock right after.
     for _ in 0..4 {
         let store = Arc::clone(&store);
         let keys = keys.clone();
         let stop = Arc::clone(&stop);
-        let reads = Arc::clone(&reads);
+        let ops = Arc::clone(&ops);
         let max_wait_ns = Arc::clone(&max_wait_ns);
         handles.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 for idem_key in &keys {
-                    let start = Instant::now();
                     let _ = store.get(idem_key);
-                    max_wait_ns.fetch_max(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    reads.fetch_add(1, Ordering::Relaxed);
+                    ops.fetch_add(1, Ordering::Relaxed);
+                    let wait = store.lock_wait();
+                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         }));
     }
 
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
     for handle in handles {
-        handle.join().expect("reader");
+        handle.join().expect("worker");
     }
+    set_io_delay(0);
 
-    let total = reads.load(Ordering::Relaxed);
-    assert!(total > 0, "the readers must have run");
-    // A lock held across a 16 KiB read would show millisecond waits under
-    // 4-way contention; an in-memory critical section stays in microseconds.
-    // The bound is loose on purpose: it separates "memory only" from "syscall
-    // inside the lock", it does not measure tight latency.
+    let total = ops.load(Ordering::Relaxed);
+    assert!(total > 0, "the workers must have run");
+    // Each get does one 20 ms read outside the lock. The bound sits well
+    // below that: it cannot be met if the delay ever runs while the lock is
+    // held, and it is loose enough for scheduler noise on the microseconds
+    // that remain.
     let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
     assert!(
-        worst < Duration::from_millis(50),
-        "index lock was held across file IO: worst get() took {worst:?} over {total} reads"
+        worst < Duration::from_millis(10),
+        "the index lock was held across file IO: worst lock wait {worst:?} \
+         approached the injected 20 ms IO delay, over {total} gets"
     );
 }
