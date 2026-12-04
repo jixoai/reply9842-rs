@@ -2,5 +2,7 @@
   "name": "reply9842",
   "id": "com.example.reply9842",
   "version": "1.0.0",
-  "build": 1
+  "build": 1,
+  "theme": "theme.json",
+  "appearance": "dark"
 }

@@ -61,44 +61,44 @@ function kindLabel(kind: Route["kind"]): string {
 
 /// Dot colour by health, the way the Go pane colours its status dot.
 function healthClass(success: number): string {
-  if (success >= 0.95) return "bg-emerald-400";
-  if (success >= 0.8) return "bg-amber-400";
-  return "bg-rose-400";
+  if (success >= 0.95) return "bg-success";
+  if (success >= 0.8) return "bg-warning";
+  return "bg-danger";
 }
 
 function RouteRow(props: { route: Route }) {
   const route = props.route;
   return (
-    <View class="flex-row items-center gap-3 rounded-xl bg-zinc-900 px-3 py-3">
+    <View class="flex-row items-center gap-3 rounded-(--radius-card) bg-card border border-glass-edge px-3 py-3">
       <View class={`h-2 w-2 rounded-full ${healthClass(route.success)}`} />
-      <Text class="w-24 shrink-0 text-sm font-medium text-zinc-100">
+      <Text class="w-24 shrink-0 text-sm font-medium text-card-foreground">
         {route.id}
       </Text>
-      <Text class="w-12 shrink-0 text-xs text-zinc-500">
+      <Text class="w-12 shrink-0 text-xs text-muted-foreground">
         {kindLabel(route.kind)}
       </Text>
-      <Text class="flex-1 text-xs text-zinc-400">
+      <Text class="flex-1 text-xs text-muted-foreground">
         1MB 的 {route.latency} · {route.throughput} · 成功{" "}
         {Math.round(route.success * 100)}% · 承载 {route.carried} 次
       </Text>
       <View class="flex-row gap-2">
         <View
           role="button"
-          class="h-7 w-7 items-center justify-center rounded-md bg-zinc-800"
+          class="h-7 w-7 items-center justify-center rounded-(--radius-control) bg-glass-control"
         >
-          <Text class="text-xs text-zinc-300">⏻</Text>
+          <Text class="text-xs text-foreground">⏻</Text>
         </View>
         <View
           role="button"
-          class="h-7 w-7 items-center justify-center rounded-md bg-zinc-800"
+          class="h-7 w-7 items-center justify-center rounded-(--radius-control) bg-glass-control"
         >
-          <Text class="text-xs text-zinc-300">✎</Text>
+          <Text class="text-xs text-foreground">✎</Text>
         </View>
         <View
           role="button"
-          class="h-7 w-7 items-center justify-center rounded-md bg-zinc-800"
+          class="h-7 w-7 items-center justify-center rounded-(--radius-control) bg-glass-control"
         >
-          <Text class="text-xs text-zinc-300">🗑</Text>
+          <Text class="text-xs text-foreground">🗑</Text>
         </View>
       </View>
     </View>
@@ -111,64 +111,64 @@ function App() {
   const selected = signal<string>("默认线路");
 
   return (
-    <View class="flex-1 bg-zinc-950">
+    <View class="flex-1 bg-background">
       {/* Title bar: name, tab switch, listen address, power.
           The Go pane keeps start/stop on the title bar and does not repeat
           it in the panel — same choice here. */}
-      <View class="flex-row items-center gap-3 border-b border-zinc-800 px-4 py-3">
-        <Text class="text-base font-semibold text-zinc-100">reply9842</Text>
-        <View class="ml-2 flex-row gap-1 rounded-lg bg-zinc-900 p-1">
+      <View class="flex-row items-center gap-3 border-b border-border px-4 py-3">
+        <Text class="text-base font-semibold text-foreground">reply9842</Text>
+        <View class="ml-2 flex-row gap-1 rounded-(--radius-control) bg-muted p-1">
           <View
             onPress={() => activeTab.set("panel")}
             role="button"
             class={
               activeTab() === "panel"
-                ? "rounded-md bg-zinc-700 px-3 py-1"
-                : "rounded-md px-3 py-1"
+                ? "rounded-(--radius-control) bg-accent px-3 py-1"
+                : "rounded-(--radius-control) px-3 py-1"
             }
           >
-            <Text class="text-xs text-zinc-100">面板</Text>
+            <Text class="text-xs text-accent-foreground">面板</Text>
           </View>
           <View
             onPress={() => activeTab.set("settings")}
             role="button"
             class={
               activeTab() === "settings"
-                ? "rounded-md bg-zinc-700 px-3 py-1"
-                : "rounded-md px-3 py-1"
+                ? "rounded-(--radius-control) bg-accent px-3 py-1"
+                : "rounded-(--radius-control) px-3 py-1"
             }
           >
-            <Text class="text-xs text-zinc-100">设置</Text>
+            <Text class="text-xs text-accent-foreground">设置</Text>
           </View>
         </View>
         <View class="flex-1" />
-        <View class="flex-row items-center gap-2 rounded-lg bg-zinc-900 px-2 py-1">
-          <Text class="text-xs text-zinc-300">127.0.0.1:18899</Text>
-          <Text class="text-xs text-zinc-600">⧉</Text>
+        <View class="flex-row items-center gap-2 rounded-(--radius-control) bg-field px-2 py-1">
+          <Text class="text-xs text-foreground">127.0.0.1:18899</Text>
+          <Text class="text-xs text-muted-foreground">⧉</Text>
         </View>
         <View
           onPress={() => running.update((v) => !v)}
           role="button"
           class={
             running()
-              ? "h-8 w-8 items-center justify-center rounded-lg bg-emerald-600"
-              : "h-8 w-8 items-center justify-center rounded-lg bg-zinc-800"
+              ? "h-8 w-8 items-center justify-center rounded-(--radius-control) bg-primary"
+              : "h-8 w-8 items-center justify-center rounded-(--radius-control) bg-glass-control"
           }
         >
-          <Text class="text-sm text-white">⏻</Text>
+          <Text class="text-sm text-primary-foreground">⏻</Text>
         </View>
       </View>
 
       {activeTab() === "panel" ? (
         <View class="flex-1 gap-3 p-4">
-          <Text class="text-xs text-zinc-500">
+          <Text class="text-xs text-muted-foreground">
             监听地址需停止后才能修改。线路修改完成点「立即应用」即可。
           </Text>
 
-          <Text class="text-sm text-zinc-300">
+          <Text class="text-sm text-foreground">
             线路　{ROUTES.length} 条线路（{ROUTES.filter((r) => r.enabled).length} 启用）
           </Text>
-          <Text class="text-xs text-zinc-500">
+          <Text class="text-xs text-muted-foreground">
             这些线路指向 2 台不同的服务器。delta
             基线不共享，跨服务器切换时会偶发一次全量重发。
           </Text>
@@ -179,15 +179,15 @@ function App() {
         </View>
       ) : (
         <View class="flex-1 gap-3 p-4">
-          <Text class="text-sm text-zinc-300">正在编辑「{selected()}」</Text>
+          <Text class="text-sm text-foreground">正在编辑「{selected()}」</Text>
           <View class="gap-2">
-            <Text class="text-xs text-zinc-500">名称</Text>
-            <View class="rounded-lg bg-zinc-900 px-3 py-2">
-              <Text class="text-sm text-zinc-200">{selected()}</Text>
+            <Text class="text-xs text-muted-foreground">名称</Text>
+            <View class="rounded-(--radius-control) bg-field px-3 py-2">
+              <Text class="text-sm text-foreground">{selected()}</Text>
             </View>
-            <Text class="text-xs text-zinc-500">服务器</Text>
-            <View class="rounded-lg bg-zinc-900 px-3 py-2">
-              <Text class="text-sm text-zinc-200">
+            <Text class="text-xs text-muted-foreground">服务器</Text>
+            <View class="rounded-(--radius-control) bg-field px-3 py-2">
+              <Text class="text-sm text-foreground">
                 {ROUTES.find((r) => r.id === selected())?.server ?? ""}
               </Text>
             </View>
@@ -197,12 +197,12 @@ function App() {
 
       {/* Footer: uptime, transport, throughput, version. Each fact appears
           once — the Go pane follows the same rule. */}
-      <View class="flex-row items-center border-t border-zinc-800 px-4 py-2">
-        <Text class="text-xs text-zinc-500">
+      <View class="flex-row items-center border-t border-border px-4 py-2">
+        <Text class="text-xs text-muted-foreground">
           {running() ? "运行中" : "已停止"} 21:23:59 · TCP ↑0 B/s · ↓0 B/s
         </Text>
         <View class="flex-1" />
-        <Text class="text-xs text-zinc-600">v0.1.0</Text>
+        <Text class="text-xs text-muted-foreground">v0.1.0</Text>
       </View>
     </View>
   );
