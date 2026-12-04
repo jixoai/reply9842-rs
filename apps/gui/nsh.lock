@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "reply9842-native",
+      "version": "0.1.0",
+      "path": "ext/reply9842-native",
+      "module": "reply9842-native"
+    }
+  ]
+}

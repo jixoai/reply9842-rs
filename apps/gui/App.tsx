@@ -1,6 +1,50 @@
-import { mount, Scroll, signal, Text, token, View } from "nsh";
+import { effect, mount, Scroll, signal, Text, token, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Tab, Tabs } from "nsh/base";
+import { Listener } from "reply9842-native";
+
+/// # The one live value
+///
+/// `Listener` is the app's Rust (`ext/reply9842-native`): `new Listener()`
+/// starts the real `r9842-client` kernel, which binds the local listener on a
+/// runtime thread of its own and reports the socket it bound. The numbers the
+/// 监听 card and the floating capsule used to hardcode (`127.0.0.1`,
+/// `18899`) were exactly what that handle knows for certain, so those are what
+/// this app now reads from it.
+///
+/// It lives at module scope, once, for the app's whole life: a client started
+/// inside `App` would rebind a socket on every re-render, since components run
+/// again. The module's own lifetime is the app's, so the client lives exactly
+/// as long as the app does, and the kernel's `Drop` closes the socket then.
+export const listener = new Listener();
+
+/// The live socket the kernel bound, read through the bridge on every call:
+/// `host`, `port`, `address`, `uptime`, `running` and `error` are `Listener`'s
+/// own getters, never a literal in this file.
+///
+/// A function rather than a snapshot: uptime advances, so a value read once at
+/// mount would go stale, and a failed start shows as a failure (empty
+/// `host`/`port`, `error` set) instead of silently reading as the old demo
+/// constant.
+function bound(): {
+  host: string;
+  port: number;
+  address: string;
+  uptime: number;
+  running: boolean;
+  failures: number;
+  error: string;
+} {
+  return {
+    host: listener.host,
+    port: listener.port,
+    address: listener.address,
+    uptime: listener.uptime,
+    running: listener.running,
+    failures: listener.failures,
+    error: listener.error,
+  };
+}
 
 /// # What this screen is copying, and what it is not
 ///
@@ -31,9 +75,11 @@ import { Tab, Tabs } from "nsh/base";
 ///
 /// Shape mirrors the Go GUI's `route.Snapshot` entry (`internal/route/pick.go`)
 /// field by field, so the two screens can be compared without a translation
-/// table. **These rows are demo values** standing in for a live snapshot until
-/// the IPC link to `r9842-server` lands: every number below is the same kind
-/// of quantity the server really reports, nothing is a time series.
+/// table. **These rows are still demo values**: the per-route model (latency,
+/// success, carried) has no source in this client yet, because `r9842-client`
+/// reports per-request events, not per-route probes. The *socket* is no longer
+/// demo: `ListenCard` reads the bound address from the Rust bridge
+/// (`ext/reply9842-native`), which is the one fact the client kernel owns.
 type Route = {
   id: string;
   kind: "direct" | "proxy" | "relay";
@@ -675,20 +721,23 @@ function HealthCard() {
 /// plan name, the balance and the reset count, stacked with a hairline
 /// between the top and bottom halves — dense, no void.
 ///
-/// Ours holds the endpoint the app listens on plus the transport and probe
+/// Ours holds the socket the kernel actually bound plus the transport and probe
 /// count, laid out the same way: two facts up top, a divider, one tile and
-/// one figure below.
+/// one figure below. The host and the port are `Listener`'s own getters
+/// (`ClientHandle::local_addr`), not the `127.0.0.1` / `18899` demo constants
+/// this card used to print.
 function ListenCard() {
   const { samples } = totals();
+  const live = bound();
   return (
     <Card style={{ width: 240 }}>
       <View class="flex-row items-center">
         <Caption>监听</Caption>
         <View class="flex-1" />
-        <Caption>本机</Caption>
+        <Caption>{live.running ? "本机" : "未运行"}</Caption>
       </View>
       <View style={{ marginTop: 4 }}>
-        <BigNumber value="127.0.0.1" size={27} />
+        <BigNumber value={live.host || "—"} size={27} />
       </View>
 
       <Divider style={{ marginTop: 12 }} />
@@ -696,7 +745,7 @@ function ListenCard() {
       <View class="flex-row items-center" style={{ marginTop: 12 }}>
         <Caption>端口</Caption>
         <View class="flex-1" />
-        <BigNumber value="18899" size={27} />
+        <BigNumber value={live.port ? String(live.port) : "—"} size={27} />
       </View>
 
       {/* The reference's white vendor tile: the transport actually in use,
@@ -1025,6 +1074,18 @@ function clock(stamp: number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/// A duration the way the Go footer prints it (`humanDuration`): `02:14:08`
+/// with hours, `14:08` without. Seconds only arrive at the caller as the
+/// kernel's own `uptime`, so this is formatting, never a clock.
+function duration(seconds: number): string {
+  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = seconds % 60;
+  if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(rest)}`;
+  return `${pad(minutes)}:${pad(rest)}`;
+}
+
 function App() {
   const running = signal(true);
   const tab = signal<"panel" | "settings">("panel");
@@ -1033,6 +1094,16 @@ function App() {
   const selected = signal<string>("默认线路");
   const metricSet = signal<string>("quality");
   const updated = signal<number>(Date.now());
+  // The kernel's uptime, re-read once a second. The value itself is
+  // `listener.uptime` (Rust); this signal only says "look again", because a
+  // getter behind the bridge is not reactive on its own. The interval is
+  // cleared by the effect's cleanup when the component goes away, so a
+  // remount does not stack timers.
+  const uptime = signal(bound().uptime);
+  effect(() => {
+    const timer = setInterval(() => uptime.set(bound().uptime), 1000);
+    return () => clearInterval(timer);
+  });
 
   const { okShare } = totals();
 
@@ -1161,7 +1232,17 @@ function App() {
               {running() ? "运行中" : "已停止"}
             </Text>
             <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-              · 18899
+              · {bound().port || "—"}
+            </Text>
+            {/* The kernel's own uptime, the way the Go footer adds
+                `humanDuration` to the state line — and the one figure here
+                that visibly advances, so the bridge can be seen working
+                rather than argued to work from a still picture. */}
+            <Text
+              class="text-muted-foreground"
+              style={{ fontSize: 11, fontVariant: ["tabular-nums"] }}
+            >
+              · {duration(uptime())}
             </Text>
             <Text
               class="text-muted-foreground"

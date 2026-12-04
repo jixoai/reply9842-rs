@@ -1,0 +1,16 @@
+[package]
+name = "reply9842-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.8.1"
+
+# The real client kernel, by path: the same crate `r9842-cli` and the Go
+# replacement run, not a reimplementation. It is a member of the repository
+# workspace; here it is built as an ordinary path dependency.
+r9842-client = { path = "../../../../crates/r9842-client" }
