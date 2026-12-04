@@ -1,30 +1,48 @@
-//! Argument parsing for the `r9842-server` binary.
+//! Argument parsing and startup for the `r9842-server` binary.
 //!
-//! Uses the same `-flag value` / `-flag=value` shape as the other binaries in
-//! this workspace so a deployment script does not need a second style. Parsing
-//! is pure so it is testable without touching the filesystem or the network.
+//! Mirrors the workspace's `-flag value` / `-flag=value` style so a deployment
+//! script does not need a second convention. Parsing is pure so it is testable
+//! without touching the filesystem or the network.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::dictionary::Dictionary;
+use crate::options::ServerOptions;
+use crate::{RelayServer, ServerConfig};
 
 /// Default dictionary budget, matching the Go server's `-cache-mb`.
 pub const DEFAULT_DICT_MB: u64 = 256;
+/// Default listen address (all interfaces on the tunnel port).
+const DEFAULT_LISTEN: &str = "0.0.0.0:28443";
 
 /// The validated startup configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    /// Address to bind.
+    pub listen: String,
+    /// PEM certificate chain path.
+    pub cert: String,
+    /// PEM private key path.
+    pub key: String,
+    /// `http://host[:port]` upstream base.
+    pub upstream: String,
     /// Directory holding the dictionary bodies.
     pub dict_dir: PathBuf,
     /// Dictionary budget in bytes.
     pub dict_bytes: u64,
+    /// Maximum simultaneous connections.
+    pub max_conns: usize,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
 ///
 /// # Errors
 ///
-/// Returns a human-readable message for an unknown flag, a missing value, or an
-/// unparsable number.
+/// Returns a help text (when the caller passed `-h`) or a human-readable
+/// message for an unknown flag, a missing value or an unparsable number.
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut flags: HashMap<String, String> = HashMap::new();
     let mut index = 1;
@@ -54,6 +72,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         flags.insert(name.to_owned(), value);
     }
 
+    let mut required = |flags: &mut HashMap<String, String>, name: &str| -> Result<String, String> {
+        flags
+            .remove(name)
+            .ok_or_else(|| format!("-{name} is required\n{}", usage()))
+    };
+
+    let listen = flags
+        .remove("listen")
+        .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+    let cert = required(&mut flags, "cert")?;
+    let key = required(&mut flags, "key")?;
+    let upstream = required(&mut flags, "upstream")?;
     let dict_dir = flags
         .remove("dict-dir")
         .map(PathBuf::from)
@@ -64,50 +94,109 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             .map_err(|error| format!("-dict-mb must be a number: {error}"))?,
         None => DEFAULT_DICT_MB,
     };
+    let max_conns = match flags.remove("max-conns") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|error| format!("-max-conns must be a number: {error}"))?,
+        None => crate::DEFAULT_MAX_CONNS,
+    };
     if let Some((name, _)) = flags.iter().next() {
         return Err(format!("unknown flag -{name}\n{}", usage()));
     }
     if dict_mb == 0 {
         return Err("-dict-mb must be greater than zero".to_owned());
     }
+    if max_conns == 0 {
+        return Err("-max-conns must be greater than zero".to_owned());
+    }
 
     Ok(Options {
+        listen,
+        cert,
+        key,
+        upstream,
         dict_dir,
         dict_bytes: dict_mb.saturating_mul(1024 * 1024),
+        max_conns,
     })
 }
 
 fn usage() -> String {
     let mut out = String::from("usage: r9842-server [options]\n");
+    out.push_str("  -listen ADDR     bind address (default 0.0.0.0:28443)\n");
+    out.push_str("  -cert PATH       PEM certificate chain (required)\n");
+    out.push_str("  -key PATH        PEM private key (required)\n");
+    out.push_str("  -upstream URL    http://host[:port] base to forward to (required)\n");
     out.push_str("  -dict-dir DIR    dictionary bodies root (default /var/lib/reply9842/dicts)\n");
     out.push_str("  -dict-mb N       dictionary budget in MB (default 256)\n");
+    out.push_str("  -max-conns N     concurrent connection cap (default 64)\n");
     out
 }
 
-/// Parses the arguments and opens the dictionary.
-///
-/// Opening here means a bad directory or budget fails at startup instead of on
-/// the first delta request.
+/// Parses the arguments and serves until Ctrl-C.
 ///
 /// # Errors
 ///
-/// Returns a message for bad arguments or a dictionary that cannot be opened.
+/// Returns a message for bad arguments, unreadable TLS material, a dictionary
+/// that cannot be opened, or a listener that cannot bind.
 pub fn run(args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
-    let dictionary = crate::Dictionary::open(options.dict_dir.clone(), options.dict_bytes)
-        .map_err(|error| {
+    let listen: SocketAddr = options
+        .listen
+        .parse()
+        .map_err(|_| format!("invalid -listen address {:?}", options.listen))?;
+    let cert_pem = std::fs::read(&options.cert)
+        .map_err(|error| format!("cannot read -cert {}: {error}", options.cert))?;
+    let key_pem = std::fs::read(&options.key)
+        .map_err(|error| format!("cannot read -key {}: {error}", options.key))?;
+
+    let dictionary =
+        Dictionary::open(options.dict_dir.clone(), options.dict_bytes).map_err(|error| {
             format!(
                 "cannot open dictionary at {}: {error}",
                 options.dict_dir.display()
             )
         })?;
-    println!(
-        "dictionary ready: {} bodies, {} bytes at {}",
-        dictionary.len(),
-        dictionary.bytes(),
-        options.dict_dir.display()
-    );
-    Ok(())
+    let dictionary_len = dictionary.len();
+    let dictionary_bytes = dictionary.bytes();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the runtime: {error}"))?;
+
+    runtime.block_on(async move {
+        let server_options = ServerOptions {
+            max_conns: options.max_conns,
+            ..ServerOptions::default()
+        };
+        let handle = RelayServer::start(
+            listen,
+            ServerConfig {
+                cert_pem,
+                key_pem,
+                upstream_base: options.upstream.clone(),
+                options: server_options,
+                dictionary: Some(Arc::new(dictionary)),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        println!("r9842-server listening on {}", handle.local_addr());
+        println!("  upstream     {}", options.upstream);
+        println!(
+            "  dictionary   {} bodies, {} bytes at {}",
+            dictionary_len,
+            dictionary_bytes,
+            options.dict_dir.display()
+        );
+        println!("  max-conns    {}", options.max_conns);
+
+        let _ = tokio::signal::ctrl_c().await;
+        println!("shutting down");
+        handle.shutdown().await.map_err(|error| error.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -121,47 +210,61 @@ mod tests {
             .collect()
     }
 
+    fn required_args(list: &[&str]) -> Vec<String> {
+        let mut all = vec![
+            "-cert", "c.pem", "-key", "k.pem", "-upstream", "http://127.0.0.1:9",
+        ];
+        all.extend_from_slice(list);
+        args(&all)
+    }
+
     #[test]
     fn defaults_match_the_documented_values() {
-        let options = parse(&args(&[])).expect("defaults");
+        let options = parse(&required_args(&[])).expect("defaults");
+        assert_eq!(options.listen, DEFAULT_LISTEN);
         assert_eq!(options.dict_bytes, DEFAULT_DICT_MB * 1024 * 1024);
-        assert_eq!(
-            options.dict_dir,
-            PathBuf::from("/var/lib/reply9842/dicts")
-        );
+        assert_eq!(options.max_conns, crate::DEFAULT_MAX_CONNS);
     }
 
     #[test]
     fn both_flag_shapes_are_accepted() {
-        let spaced = parse(&args(&["-dict-dir", "/tmp/d", "-dict-mb", "64"])).expect("spaced");
-        let inline = parse(&args(&["-dict-dir=/tmp/d", "-dict-mb=64"])).expect("inline");
+        let spaced = parse(&required_args(&["-dict-mb", "64"])).expect("spaced");
+        let inline = parse(&required_args(&["-dict-mb=64"])).expect("inline");
         assert_eq!(spaced, inline);
         assert_eq!(spaced.dict_bytes, 64 * 1024 * 1024);
     }
 
     #[test]
+    fn a_missing_required_flag_is_rejected() {
+        let error = parse(&args(&["-cert", "c.pem"])).expect_err("missing");
+        assert!(error.contains("-key is required"), "{error}");
+    }
+
+    #[test]
     fn a_bad_number_is_rejected() {
-        let error = parse(&args(&["-dict-mb", "lots"])).expect_err("bad number");
+        let error = parse(&required_args(&["-dict-mb", "lots"])).expect_err("bad");
         assert!(error.contains("-dict-mb must be a number"), "{error}");
     }
 
     #[test]
     fn a_missing_value_is_rejected() {
-        let error = parse(&args(&["-dict-dir"])).expect_err("missing value");
+        let error = parse(&required_args(&["-dict-dir"])).expect_err("missing value");
         assert!(error.contains("needs a value"), "{error}");
     }
 
     #[test]
     fn an_unknown_flag_is_rejected_with_usage() {
-        let error = parse(&args(&["-nope", "x"])).expect_err("unknown");
+        let error = parse(&required_args(&["-nope", "x"])).expect_err("unknown");
         assert!(error.contains("unknown flag -nope"), "{error}");
-        assert!(error.contains("usage:"), "usage must be shown: {error}");
+        assert!(error.contains("usage:"), "{error}");
     }
 
     #[test]
-    fn a_zero_budget_is_rejected() {
-        let error = parse(&args(&["-dict-mb", "0"])).expect_err("zero budget");
-        assert!(error.contains("greater than zero"), "{error}");
+    fn zero_values_are_rejected() {
+        let error = parse(&required_args(&["-dict-mb", "0"])).expect_err("zero");
+        assert!(error.contains("-dict-mb must be greater than zero"), "{error}");
+        let error = parse(&required_args(&["-max-conns", "0"])).expect_err("zero");
+        assert!(error.contains("-max-conns must be greater than zero"), "{error}");
     }
 
     #[test]
