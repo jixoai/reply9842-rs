@@ -68,9 +68,17 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Only a limit that computes a log *below* the floor makes this constant
 /// observable: at the 32 MiB default `needed_log` is 25, so the floor never
-/// binds and the `delta` tests run above it. The regression guard is
-/// `tests/decode_limits.rs::a_delta_declaring_window_log_23_survives_a_small_max_request_bytes`,
-/// which uses a 64 KiB limit and a frame that declares exactly 23.
+/// binds and the `delta` tests run above it. The value is pinned from **both**
+/// sides by `tests/decode_limits.rs`:
+///
+/// - below, by `a_delta_declaring_window_log_23_survives_a_small_max_request_bytes`
+///   (64 KiB limit, a frame declaring exactly 23): lowering the floor makes the
+///   server reject a frame its own encoder produced;
+/// - above, by `a_frame_declaring_an_absurd_window_is_rejected_before_allocating`.
+///   Raising this to 27 makes it equal [`MAX_REQUEST_WINDOW_LOG`], so
+///   `clamp(16, 27, 27)` no longer tightens a 64 KiB limit and the forged 2^27
+///   frame stops being a window violation at all — the test then sees the
+///   plaintext-size error instead and fails.
 ///
 /// 23 is the tightest value that still accepts everything a conforming peer of
 /// ours sends, and it is 16× tighter than the protocol maximum: the worst-case
