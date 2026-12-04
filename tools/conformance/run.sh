@@ -45,11 +45,23 @@ is_go_checkout() {
   [[ -d "$dir/internal/codec" ]] || return 1
 }
 
-# Prints the first usable checkout among the candidates, or fails.
+# Resolves the Go checkout and sets two globals for the caller:
+#
+#   RESOLVED_GO_REPO   the checkout that will be used (absolute, symlinks resolved)
+#   OTHER_GO_REPOS     other valid checkouts found but not used, one per line
 #
 # An explicit GO_REPO is validated on its own: if the user named a path we do not
 # silently fall back, because "I pointed it here and it was ignored" is its own
 # kind of confusing.
+#
+# Several checkouts existing at once is not an error — on the machine where this
+# was written the two obvious paths turned out to be one tree behind a symlink,
+# but distinct clones are a normal state too. It IS a risk: if someone updates
+# only the unused one, the gate keeps testing the old code and reports a
+# credible PASS against it. So every run names the checkout it used and lists
+# the ones it did not, which makes that situation visible instead of invisible.
+# Making it a hard error was rejected: it would turn a normal working tree red
+# for no actionable reason.
 resolve_go_repo() {
   local candidates=()
   if [[ -n "${GO_REPO:-}" ]]; then
@@ -63,15 +75,36 @@ resolve_go_repo() {
     )
   fi
 
-  local candidate resolved
+  RESOLVED_GO_REPO=""
+  OTHER_GO_REPOS=""
+
+  local candidate resolved seen
+  seen=""
   for candidate in "${candidates[@]}"; do
-    if is_go_checkout "$candidate"; then
-      # Normalise so error messages and the replace directive show a real path.
-      resolved="$(cd "$candidate" && pwd -P)"
-      printf '%s\n' "$resolved"
-      return 0
+    if ! is_go_checkout "$candidate"; then
+      continue
+    fi
+    # Normalise so the report and the replace directive show a real path.
+    resolved="$(cd "$candidate" && pwd -P)"
+
+    # The same checkout can be reachable through several candidates (for
+    # example ../reply9842 and the $HOME path when they are the same tree).
+    # Compare resolved paths so an alias is not reported as a second clone.
+    case "$seen" in
+      *"|$resolved|"*) continue ;;
+    esac
+    seen="$seen|$resolved|"
+
+    if [[ -z "$RESOLVED_GO_REPO" ]]; then
+      RESOLVED_GO_REPO="$resolved"
+    else
+      OTHER_GO_REPOS="${OTHER_GO_REPOS}${resolved}"$'\n'
     fi
   done
+
+  if [[ -n "$RESOLVED_GO_REPO" ]]; then
+    return 0
+  fi
 
   {
     echo "ERROR: cannot locate the Go checkout."
@@ -128,10 +161,19 @@ echo "==> mode: $mode"
 
 go_repo=""
 if [[ "$mode" != "rust-only" ]]; then
-  if ! go_repo="$(resolve_go_repo)"; then
+  if ! resolve_go_repo; then
     exit 2
   fi
+  go_repo="$RESOLVED_GO_REPO"
   echo "==> go repo: $go_repo"
+  # Name any other checkout on this machine. Not a warning and not a failure:
+  # just the fact that a second clone exists, so an update to the unused one
+  # cannot silently leave the gate testing stale code.
+  if [[ -n "$OTHER_GO_REPOS" ]]; then
+    while IFS= read -r other; do
+      [[ -n "$other" ]] && echo "    (also present, not used: $other)"
+    done <<< "$OTHER_GO_REPOS"
+  fi
 fi
 echo
 

@@ -32,6 +32,29 @@ somewhere else:
 GO_REPO=/path/to/reply9842 tools/conformance/run.sh
 ```
 
+### Multiple checkouts on one machine
+
+When more than one valid checkout exists, `run.sh` uses the first candidate and
+prints the rest:
+
+```
+==> go repo: /Volumes/bnqkl - Data/dev/GitHub/reply9842
+    (also present, not used: /Users/kzf/dev/GitHub/reply9842)
+```
+
+This is not a warning and not a failure — several clones are a normal working
+state, and `run.sh` exits 0 exactly as it would with one. The line exists
+because a second checkout is a silent-staleness risk: if someone updates only the
+unused one, the gate keeps testing the old tree and reports a credible PASS
+against it. Naming both paths makes that visible on every run.
+
+Symlinks are resolved before comparison, so one tree reachable through two paths
+is not reported as two checkouts. The machine where this suite was written had
+exactly that shape: `/Users/kzf/dev/GitHub/reply9842` was a symlink to
+`/Volumes/bnqkl - Data/dev/GitHub/reply9842`, same inode, one checkout — and the
+prompt stays silent, as it should. The notice only appears for genuinely distinct
+trees.
+
 ### Exit codes
 
 | code | meaning |
