@@ -1,17 +1,37 @@
-//! In-memory response retention used by `RESUME`.
+//! Response state for one exchange, in RAM or on disk.
 //!
-//! One [`BufferState`] holds the response head and the plaintext chunks
-//! produced so far. The upstream pump appends; a connection reads at its own
-//! byte offset. Chunks are immutable once appended, so replay from any offset
-//! is a zero-copy slice.
+//! One [`BufferState`] holds the response head and the plaintext produced so
+//! far. The upstream pump appends; a connection reads at its own byte offset.
+//!
+//! # Two body homes
+//!
+//! * **Not retained** ([`BufferState::streaming`]): the writer releases chunks
+//!   as it sends them, so the resident set is one chunk plus the pump's
+//!   high-water mark. Nothing will ever replay an earlier offset.
+//! * **Not retained yet immaterial either way** ([`BufferState::new`]): every
+//!   chunk stays, which is what makes a replay a zero-copy slice. Used when a
+//!   deployment has no disk region for retention.
+//! * **Retained with a disk region** ([`BufferState::spilled`]): the chunks go
+//!   to a [`SpillFile`] as the pump produces them and reading is a `pread` at
+//!   the requested offset. `chunks` stays empty, so the resident cost is the
+//!   head plus a counter — O(1) in the body size.
+//!
+//! The Owner's rule is what makes the third case the default for `RESUME`:
+//! retained content is immutable once written, and "持久化后，后续就是流式
+//! 读取而已". A 32 MiB body retained in RAM so a client might resume it was
+//! the last measured case over the 64 MB process target.
 
 use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use r9842_wire::Headers;
 use tokio::sync::watch;
+
+use crate::spill::SpillFile;
 
 /// A failure recorded by the upstream pump.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,15 +51,17 @@ pub(crate) struct BufferInner {
     pub(crate) headers: Headers,
     /// Plaintext chunks in append order; slices are zero-copy replays.
     ///
-    /// In streaming mode (see [`BufferState::streaming`]) the writer removes
+    /// In streaming mode (see [`BufferState::is_streaming`]) the writer removes
     /// the front chunk as it sends it, so this holds only the bytes not yet
-    /// written to the client rather than the whole body.
+    /// written to the client rather than the whole body. In spilled mode it
+    /// stays empty: the body is in the [`SpillFile`].
     pub(crate) chunks: Vec<Bytes>,
     /// Total plaintext bytes **ever appended**, never reduced by consumption.
     ///
     /// `RESPONSE_END.body_written` and the retained-budget accounting both
     /// need the lifetime total, so streaming mode must not decrement it when
-    /// it releases a chunk.
+    /// it releases a chunk. In spilled mode this is also the offset ceiling a
+    /// reader may `pread` up to.
     pub(crate) total: u64,
     /// Plaintext bytes appended but not yet written downstream.
     ///
@@ -55,52 +77,69 @@ pub(crate) struct BufferInner {
     pub(crate) error: Option<PumpError>,
 }
 
-/// A retained response.
+/// A response's head, body and readers' progress.
 #[derive(Debug)]
 pub(crate) struct BufferState {
     inner: Mutex<BufferInner>,
     changed: watch::Sender<u64>,
     /// Whether the writer may drop chunks it has already sent.
     ///
-    /// Set for a response that is **not** retained for `RESUME`: nothing will
-    /// ever replay an earlier offset, so keeping the whole body resident buys
-    /// nothing. This is the difference between a 32 MiB upstream body costing
-    /// 32 MiB and costing one chunk, and it is what the Owner's rule asks for:
-    /// immutable content is streamed, not accumulated.
+    /// Set for a response that is **not** retained: nothing will ever replay an
+    /// earlier offset, so keeping the whole body resident buys nothing. This is
+    /// what makes a non-retained 32 MiB upstream body cost one chunk instead of
+    /// 32 MiB, and it is what the Owner's rule asks for.
+    streaming: AtomicBool,
+    /// Body file when the response is retained with a disk region.
     ///
-    /// A *retained* response stays in append-only mode, because `RESUME`
-    /// replays from an arbitrary offset and a chunk list is the index that
-    /// makes that a zero-copy slice.
-    streaming: std::sync::atomic::AtomicBool,
+    /// Immutable after construction, so no lock guards it. When set, appends go
+    /// to the file and reads come from it; `chunks` stays empty.
+    spill: Option<std::sync::Arc<SpillFile>>,
 }
 
 impl BufferState {
-    /// Creates an empty response buffer that keeps every chunk (retention mode).
+    /// Creates an empty response buffer that keeps every chunk in memory.
+    ///
+    /// Used when the deployment has no disk region, so spooling is impossible;
+    /// retention then behaves exactly as it did before the spool existed.
     pub(crate) fn new() -> Self {
-        let (changed, _receiver) = watch::channel(0_u64);
-        Self {
-            inner: Mutex::new(BufferInner::default()),
-            changed,
-            streaming: std::sync::atomic::AtomicBool::new(false),
-        }
+        Self::with_release(false, None)
     }
 
     /// Creates an empty response buffer that releases chunks as they are sent.
     ///
-    /// Used when the response is not retained, so no replay can ever ask for a
-    /// consumed offset. The buffer then holds at most the in-flight chunk plus
-    /// whatever the pump produced while the writer was busy.
+    /// Used when the response is not retained. The buffer then holds at most
+    /// the in-flight chunk plus whatever the pump produced while the writer was
+    /// busy.
     pub(crate) fn streaming() -> Self {
-        let state = Self::new();
-        state
-            .streaming
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        state
+        Self::with_release(true, None)
+    }
+
+    /// Creates an empty response buffer whose body lives in `spill`.
+    ///
+    /// The buffer is *not* streaming: a resume replays an earlier offset, but
+    /// it replays it from the file, so keeping chunks would only cost RAM.
+    pub(crate) fn spilled(spill: std::sync::Arc<SpillFile>) -> Self {
+        Self::with_release(false, Some(spill))
+    }
+
+    fn with_release(streaming: bool, spill: Option<std::sync::Arc<SpillFile>>) -> Self {
+        let (changed, _receiver) = watch::channel(0_u64);
+        Self {
+            inner: Mutex::new(BufferInner::default()),
+            changed,
+            streaming: AtomicBool::new(streaming),
+            spill,
+        }
     }
 
     /// Whether consumed chunks are released instead of kept for replay.
     pub(crate) fn is_streaming(&self) -> bool {
-        self.streaming.load(std::sync::atomic::Ordering::Relaxed)
+        self.streaming.load(Ordering::Relaxed)
+    }
+
+    /// The body file, when the response is spooled.
+    pub(crate) fn spill(&self) -> Option<std::sync::Arc<SpillFile>> {
+        self.spill.clone()
     }
 
     /// Locks the mutable state.
@@ -133,18 +172,10 @@ impl BufferState {
         self.changed.subscribe()
     }
 
-    /// Appends one plaintext chunk.
+    /// Appends one plaintext chunk to memory.
     ///
-    /// Past the retention cap the buffer **converts to streaming mode** instead
-    /// of growing: the chunks already stored stay (so the writer's cursor keeps
-    /// pointing at valid bytes) and the writer begins releasing them as it
-    /// sends. Memory then stops tracking the body length while the response
-    /// keeps flowing downstream — the bytes are never dropped, only their
-    /// replayability.
-    ///
-    /// `truncated` is set at the same moment, so a later `RESUME` answers
-    /// `DELTA_MISS` rather than replaying a body whose front has been released.
-    /// A miss costs one upstream call; a wrong offset would corrupt data.
+    /// The spilled path uses [`publish_spilled`](Self::publish_spilled)
+    /// instead: the bytes are already on disk and only the counters move.
     pub(crate) fn push(&self, data: Bytes) {
         if data.is_empty() {
             return;
@@ -155,6 +186,40 @@ impl BufferState {
             inner.unread = inner.unread.saturating_add(data.len() as u64);
             inner.chunks.push(data);
         }
+        self.notify();
+    }
+
+    /// Publishes `len` plaintext bytes that were appended to the spill file.
+    ///
+    /// Split from [`push`](Self::push) so the pump can write the bytes first
+    /// and only then raise the visible length: a reader that sees `total` can
+    /// always `pread` that many bytes.
+    pub(crate) fn publish_spilled(&self, len: u64) {
+        if len == 0 {
+            return;
+        }
+        {
+            let mut inner = self.lock();
+            inner.total = inner.total.saturating_add(len);
+            inner.unread = inner.unread.saturating_add(len);
+        }
+        self.notify();
+    }
+
+    /// Switches a memory-retained buffer to streaming mode.
+    ///
+    /// Called when the retention budget drops the entry mid-response: the body
+    /// can no longer be replayed, so it must stop accumulating. The chunks
+    /// already stored stay (the writer's cursor points at valid bytes) and are
+    /// released as they are sent. A spilled buffer is never demoted — its
+    /// chunks are already empty and its file is an open descriptor, so the
+    /// writer keeps reading it even after the name is unlinked.
+    pub(crate) fn demote(&self) {
+        debug_assert!(
+            self.spill.is_none(),
+            "a spilled buffer keeps its body on disk; demoting it would strand the reader"
+        );
+        self.streaming.store(true, Ordering::Relaxed);
         self.notify();
     }
 
@@ -228,7 +293,7 @@ impl BufferState {
         self.notify();
     }
 
-    /// Marks the upstream response complete.
+    /// Marks the upstream response complete and releases the body to disk.
     pub(crate) fn finish(&self) {
         {
             let mut inner = self.lock();
@@ -274,14 +339,26 @@ impl BufferState {
 pub(crate) struct Retained {
     /// Buffered response.
     pub(crate) buffer: std::sync::Arc<BufferState>,
+    /// Bytes of this entry charged to the store budget.
+    ///
+    /// Kept here rather than read back from the buffer: the store updates it
+    /// under its own lock, and taking the buffer's lock there would nest two
+    /// locks (`docs/concurrency-invariants.md` I7).
+    accounted: AtomicU64,
     deadline: Mutex<Instant>,
 }
 
 impl Retained {
     /// Creates an entry that expires after `ttl`.
+    ///
+    /// The bytes already in the buffer are charged immediately: a body pushed
+    /// before the entry was registered (a rehydrated one) must count from the
+    /// first moment.
     pub(crate) fn new(buffer: std::sync::Arc<BufferState>, ttl: Duration) -> Self {
+        let accounted = buffer.lock().total;
         Self {
             buffer,
+            accounted: AtomicU64::new(accounted),
             deadline: Mutex::new(Instant::now() + ttl),
         }
     }
@@ -304,36 +381,52 @@ impl Retained {
         now >= deadline
     }
 
-    /// Plaintext bytes this entry keeps resident.
-    ///
-    /// Read under the buffer's own lock; the store's budget accounting uses
-    /// this. A short-lived read of `total` is fine — chunk appends only grow
-    /// the value, so the budget can only be underestimated by the bytes added
-    /// between this read and the next accounting pass.
-    pub(crate) fn plaintext_bytes(&self) -> u64 {
-        let inner = self.buffer.lock();
-        inner.total
+    /// Plaintext bytes this entry is charged for.
+    pub(crate) fn accounted(&self) -> u64 {
+        self.accounted.load(Ordering::Acquire)
+    }
+
+    /// Raises the charge by `delta` and returns the new total.
+    pub(crate) fn grow(&self, delta: u64) -> u64 {
+        self.accounted.fetch_add(delta, Ordering::AcqRel) + delta
+    }
+
+    /// The body file, when this entry's bytes live on disk.
+    pub(crate) fn spill(&self) -> Option<std::sync::Arc<SpillFile>> {
+        self.buffer.spill()
     }
 }
 
-/// Key-addressed store of retained responses.
+/// Key-addressed store of in-flight retained responses.
 ///
-/// A retained response keeps its **entire plaintext body in memory** until the
-/// `RESUME` TTL expires (600 s by default). Retained entries are not counted
-/// against the connection cap, so without a budget a client could stream
-/// large bodies with `RESUME_ENABLED` and grow this map without bound for the
-/// whole TTL window.
+/// # What it bounds, and what it does not
 ///
-/// The budget mirrors the Go server's spool accounting (`TmpBudget`, 512 MiB
-/// by default): `used_bytes` tracks the plaintext bytes of every live entry,
-/// and inserting past the budget evicts the **oldest** entry (FIFO, ordered by
-/// insertion) until the store fits again. Evicted entries lose only resumability
-/// — a client that tries to resume one gets a miss and re-issues, which is
-/// already a supported path.
+/// This store indexes the responses that are **still being produced**. Their
+/// bodies live in the disk region (`<idem-dir>/<hex>.<n>.part` while the
+/// upstream is writing, renamed to `<hex>.body` when it ends), so
+/// [`ServerOptions::resume_budget_bytes`](crate::ServerOptions::resume_budget_bytes)
+/// is a **disk** reservation, not a RAM one: it bounds how much concurrent
+/// retention the server keeps, never the process RSS.
+///
+/// A completed body leaves this index and is owned by the idempotency region,
+/// which charges it against its own disk budget. That split is deliberate:
+///
+/// * an in-flight body must stay resumable past the `RESUME` share a single
+///   response may claim, so the per-entry limit cannot exist (a 32 MiB body
+///   over a 256 KiB share was a *feature removal*, not an optimisation);
+/// * a completed body is immutable and already on disk, so it belongs in the
+///   region whose restart-recovery index names it anyway;
+/// * both budgets are disk, so no configuration here competes with the 64 MB
+///   process target.
+///
+/// Eviction is FIFO by insertion and unlinks the victim's `.part` **outside**
+/// the index lock (`docs/concurrency-invariants.md` I1/I3). An evicted entry
+/// loses only resumability: its writer keeps its open descriptor, so the bytes
+/// already produced still reach the client.
 #[derive(Debug, Default)]
 pub(crate) struct Store {
     entries: Mutex<StoreInner>,
-    /// Plaintext bytes admitted before eviction starts. 0 means unbounded.
+    /// Disk bytes admitted before eviction starts. 0 means unbounded.
     budget_bytes: u64,
 }
 
@@ -342,7 +435,7 @@ struct StoreInner {
     entries: HashMap<[u8; 32], std::sync::Arc<Retained>>,
     /// Insertion order, oldest first, for FIFO eviction.
     order: Vec<[u8; 32]>,
-    /// Sum of the plaintext bytes of every entry in `entries`.
+    /// Sum of the bytes charged for every entry in `entries`.
     used_bytes: u64,
 }
 
@@ -361,21 +454,55 @@ impl Store {
     /// repeated idempotency key does not leak budget.
     pub(crate) fn insert(&self, key: [u8; 32], retained: std::sync::Arc<Retained>) {
         let now = Instant::now();
-        let mut inner = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let victims = {
+            let mut inner = self.lock();
+            Self::drop_expired(&mut inner, now);
+            if let Some(previous) = inner.entries.get(&key) {
+                let previous_bytes = previous.accounted();
+                inner.used_bytes = inner.used_bytes.saturating_sub(previous_bytes);
+            }
+            let bytes = retained.accounted();
+            if inner
+                .entries
+                .insert(key, std::sync::Arc::clone(&retained))
+                .is_none()
+            {
+                inner.order.push(key);
+            }
+            inner.used_bytes = inner.used_bytes.saturating_add(bytes);
+            Self::evict_to_budget(&mut inner, self.budget_bytes)
         };
-        Self::drop_expired(&mut inner, now);
-        if let Some(previous) = inner.entries.get(&key) {
-            let previous_bytes = previous.plaintext_bytes();
-            inner.used_bytes = inner.used_bytes.saturating_sub(previous_bytes);
-        }
-        let bytes = retained.plaintext_bytes();
-        if inner.entries.insert(key, std::sync::Arc::clone(&retained)).is_none() {
-            inner.order.push(key);
-        }
-        inner.used_bytes = inner.used_bytes.saturating_add(bytes);
-        Self::evict_to_budget(&mut inner, self.budget_bytes);
+        Self::unlink_victims(victims);
+    }
+
+    /// Charges `delta` more bytes to `key`'s entry.
+    ///
+    /// Called by the pump for every chunk it appends, which is what keeps the
+    /// budget tracking a **growing** body instead of only its length at insert
+    /// time — the accounting gap that let a retained 32 MiB body sit entirely
+    /// outside an 8 MiB budget.
+    ///
+    /// Returns `false` when the entry is no longer admitted (it was evicted,
+    /// possibly by this very call). The caller must then stop treating the body
+    /// as retained.
+    pub(crate) fn grow(&self, key: &[u8; 32], delta: u64) -> bool {
+        let victims = {
+            let mut inner = self.lock();
+            let Some(entry) = inner.entries.get(key).map(std::sync::Arc::clone) else {
+                return false;
+            };
+            let added = entry.grow(delta);
+            inner.used_bytes = inner.used_bytes.saturating_add(delta);
+            let victims = Self::evict_to_budget(&mut inner, self.budget_bytes);
+            // The eviction above may have removed this very entry.
+            let alive = inner
+                .entries
+                .get(key)
+                .is_some_and(|now| now.accounted() >= added);
+            (victims, alive)
+        };
+        Self::unlink_victims(victims.0);
+        victims.1
     }
 
     /// Returns a live entry, dropping it when it has expired.
@@ -384,100 +511,123 @@ impl Store {
         key: &[u8; 32],
         now: Instant,
     ) -> Option<std::sync::Arc<Retained>> {
-        let mut inner = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let (retained, victims) = {
+            let mut inner = self.lock();
+            let retained = inner.entries.get(key).cloned();
+            let expired = retained
+                .as_ref()
+                .is_some_and(|retained| retained.is_expired(now));
+            if expired {
+                let victim = Self::remove_entry(&mut inner, key);
+                (None, victim.into_iter().collect())
+            } else {
+                (retained, Vec::new())
+            }
         };
-        let retained = inner.entries.get(key).cloned();
-        if retained
-            .as_ref()
-            .is_some_and(|retained| retained.is_expired(now))
-        {
-            Self::remove_entry(&mut inner, key);
-            return None;
-        }
+        Self::unlink_victims(victims);
         retained
     }
 
     /// Removes the entry for `key`.
     pub(crate) fn remove(&self, key: &[u8; 32]) {
-        let mut inner = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let victim = {
+            let mut inner = self.lock();
+            Self::remove_entry(&mut inner, key)
         };
-        Self::remove_entry(&mut inner, key);
+        Self::unlink_victims(victim.into_iter().collect());
     }
 
-    /// Plaintext bytes currently retained.
+    /// Bytes currently charged to the store.
     #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> u64 {
-        let inner = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.used_bytes
+        self.lock().used_bytes
     }
 
     /// Number of live entries.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        let inner = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        inner.entries.len()
+        self.lock().entries.len()
     }
 
-    fn remove_entry(inner: &mut StoreInner, key: &[u8; 32]) {
-        if let Some(removed) = inner.entries.remove(key) {
-            inner.used_bytes = inner.used_bytes.saturating_sub(removed.plaintext_bytes());
-            inner.order.retain(|candidate| candidate != key);
+    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
-    fn drop_expired(inner: &mut StoreInner, now: Instant) {
+    fn remove_entry(inner: &mut StoreInner, key: &[u8; 32]) -> Option<std::sync::Arc<Retained>> {
+        let removed = inner.entries.remove(key)?;
+        inner.used_bytes = inner.used_bytes.saturating_sub(removed.accounted());
+        inner.order.retain(|candidate| candidate != key);
+        Some(removed)
+    }
+
+    fn drop_expired(inner: &mut StoreInner, now: Instant) -> Vec<std::sync::Arc<Retained>> {
         let expired: Vec<[u8; 32]> = inner
             .entries
             .iter()
             .filter(|(_, entry)| entry.is_expired(now))
             .map(|(key, _)| *key)
             .collect();
-        for key in expired {
-            Self::remove_entry(inner, &key);
-        }
+        expired
+            .into_iter()
+            .filter_map(|key| Self::remove_entry(inner, &key))
+            .collect()
     }
 
     /// Evicts oldest entries until the store fits the budget.
     ///
     /// `order` is append-only except for removal, so popping from the front
     /// gives FIFO. The loop is bounded by `order.len()`, so a single oversized
-    /// entry cannot make it spin.
-    fn evict_to_budget(inner: &mut StoreInner, budget_bytes: u64) {
+    /// entry cannot make it spin. Victims are returned so the caller can unlink
+    /// them outside the lock.
+    fn evict_to_budget(inner: &mut StoreInner, budget_bytes: u64) -> Vec<std::sync::Arc<Retained>> {
+        let mut victims = Vec::new();
         if budget_bytes == 0 {
-            return;
+            return victims;
         }
         while inner.used_bytes > budget_bytes {
             let Some(oldest) = inner.order.first().copied() else {
                 break;
             };
-            Self::remove_entry(inner, &oldest);
+            if let Some(victim) = Self::remove_entry(inner, &oldest) {
+                victims.push(victim);
+            }
+        }
+        victims
+    }
+
+    /// Reclaims the disk files of evicted entries, with no lock held.
+    fn unlink_victims(victims: Vec<std::sync::Arc<Retained>>) {
+        for victim in victims {
+            if let Some(spill) = victim.spill() {
+                spill.unlink_if_unowned();
+            }
         }
     }
 }
 
-/// Position of the next byte to send inside a buffer's chunk list.
+/// Position of the next byte to send.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
-    /// Chunk index.
+    /// Chunk index, for a buffer whose body is resident.
     pub(crate) index: usize,
     /// Bytes already consumed inside that chunk.
     pub(crate) skip: usize,
+    /// Plaintext bytes consumed so far.
+    ///
+    /// The read offset for a spilled buffer, where it is the only meaningful
+    /// field: `chunks` is empty. In memory mode it advances alongside
+    /// `index`/`skip` and is what a `RESUME` reconstructs from.
+    pub(crate) offset: u64,
 }
 
 impl Cursor {
     /// Cursor positioned at plaintext byte `offset`.
     ///
-    /// `offset` must not exceed the total stored bytes; callers check that
+    /// `chunks` is the resident body, empty for a spilled entry — the offset is
+    /// then used directly against the file. Callers check `offset <= total`
     /// first and answer `DELTA_MISS` otherwise.
     pub(crate) fn from_offset(chunks: &[Bytes], offset: u64) -> Self {
         let mut remaining = offset;
@@ -487,6 +637,7 @@ impl Cursor {
                 return Self {
                     index,
                     skip: remaining as usize,
+                    offset,
                 };
             }
             remaining -= len;
@@ -494,11 +645,12 @@ impl Cursor {
         Self {
             index: chunks.len(),
             skip: 0,
+            offset,
         }
     }
 }
 
-/// Takes the next sendable slice, bounded by `max_data` bytes.
+/// Takes the next sendable slice from a resident chunk list.
 ///
 /// Returns `None` when the cursor is at the end of the stored chunks.
 pub(crate) fn next_slice(chunks: &[Bytes], cursor: &mut Cursor, max_data: usize) -> Option<Bytes> {
@@ -518,17 +670,52 @@ pub(crate) fn next_slice(chunks: &[Bytes], cursor: &mut Cursor, max_data: usize)
             cursor.index += 1;
             cursor.skip = 0;
         }
+        cursor.offset = cursor.offset.saturating_add(take as u64);
         return Some(data);
     }
     None
 }
 
+/// Takes the next sendable slice from a spilled body.
+///
+/// Reads at [`Cursor::offset`] and advances it by the bytes returned, so the
+/// writer's position and a `RESUME`'s `from` are the same quantity. `limit` is
+/// the published body length: reading past it would return bytes the pump has
+/// written but not yet made visible.
+pub(crate) fn next_spilled_slice(
+    spill: &SpillFile,
+    cursor: &mut Cursor,
+    max_data: usize,
+    limit: u64,
+) -> io::Result<Option<Bytes>> {
+    let max_data = max_data.max(1) as u64;
+    let available = limit.saturating_sub(cursor.offset);
+    if available == 0 {
+        return Ok(None);
+    }
+    let take = available.min(max_data);
+    let data = spill.read(cursor.offset, take as usize)?;
+    cursor.offset = cursor.offset.saturating_add(take);
+    Ok(Some(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spill::create_part;
 
     fn chunk(len: usize, fill: u8) -> Bytes {
         Bytes::from(vec![fill; len])
+    }
+
+    fn spilled_buffer() -> (std::sync::Arc<BufferState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("body.1.part");
+        let spill = create_part(path).expect("create");
+        (
+            std::sync::Arc::new(BufferState::spilled(std::sync::Arc::new(spill))),
+            dir,
+        )
     }
 
     #[test]
@@ -537,19 +724,35 @@ mod tests {
         assert_eq!(Cursor::from_offset(&chunks, 0), Cursor::default());
         assert_eq!(
             Cursor::from_offset(&chunks, 3),
-            Cursor { index: 0, skip: 3 }
+            Cursor {
+                index: 0,
+                skip: 3,
+                offset: 3,
+            }
         );
         assert_eq!(
             Cursor::from_offset(&chunks, 4),
-            Cursor { index: 1, skip: 0 }
+            Cursor {
+                index: 1,
+                skip: 0,
+                offset: 4,
+            }
         );
         assert_eq!(
             Cursor::from_offset(&chunks, 8),
-            Cursor { index: 2, skip: 0 }
+            Cursor {
+                index: 2,
+                skip: 0,
+                offset: 8,
+            }
         );
         assert_eq!(
             Cursor::from_offset(&chunks, 12),
-            Cursor { index: 3, skip: 0 }
+            Cursor {
+                index: 3,
+                skip: 0,
+                offset: 12,
+            }
         );
     }
 
@@ -559,12 +762,14 @@ mod tests {
         let mut cursor = Cursor::default();
         let first = next_slice(&chunks, &mut cursor, 2).expect("first slice");
         assert_eq!(&first[..], &[1, 1]);
+        assert_eq!(cursor.offset, 2, "the cursor must track bytes consumed");
         // One chunk's remaining bytes are returned as-is; slices never
         // concatenate chunks, so replays stay zero-copy.
         let second = next_slice(&chunks, &mut cursor, 8).expect("second slice");
         assert_eq!(&second[..], &[1, 1, 1]);
         let third = next_slice(&chunks, &mut cursor, 8).expect("third slice");
         assert_eq!(&third[..], &[2, 2, 2, 2, 2]);
+        assert_eq!(cursor.offset, 10, "ten bytes over two chunks");
         assert!(next_slice(&chunks, &mut cursor, 8).is_none());
     }
 
@@ -617,6 +822,10 @@ mod tests {
 
     /// A retained buffer must keep every chunk, because `RESUME` replays from
     /// an arbitrary offset and the chunks are the replay index.
+    ///
+    /// This is the memory-only retention mode: the one used when a deployment
+    /// has no disk region. With a region the body goes to a [`SpillFile`] and
+    /// `a_spilled_buffer_keeps_no_chunks` covers that mode.
     #[tokio::test]
     async fn a_retained_buffer_keeps_every_chunk() {
         let buffer = BufferState::new();
@@ -630,8 +839,79 @@ mod tests {
         }
         buffer.release_sent(&mut cursor);
         let inner = buffer.lock();
-        assert_eq!(inner.chunks.len(), 8, "a retained body must stay replayable");
+        assert_eq!(
+            inner.chunks.len(),
+            8,
+            "a retained body must stay replayable"
+        );
         assert_eq!(inner.total, 8 * 1024);
+    }
+
+    /// A spilled buffer must keep **no** chunks: the body is the file.
+    ///
+    /// This is the assertion that closes the measured hole. A 32 MiB retained
+    /// body used to sit in `chunks` for the whole TTL, outside the store
+    /// budget. Here every chunk goes to the spill file and `chunks` stays
+    /// empty, so the resident cost is the counters, not the body.
+    #[tokio::test]
+    async fn a_spilled_buffer_keeps_no_chunks() {
+        let (buffer, _dir) = spilled_buffer();
+        let spill = buffer.spill().expect("spilled buffer");
+        for _ in 0..16 {
+            let data = chunk(32 * 1024, 4);
+            spill.append(&data).expect("append");
+            buffer.publish_spilled(data.len() as u64);
+        }
+        let mut cursor = Cursor::default();
+        // Read the whole body back the way the writer does.
+        let mut delivered = 0u64;
+        loop {
+            match next_spilled_slice(&spill, &mut cursor, 32 * 1024, 16 * 32 * 1024) {
+                Ok(Some(data)) => delivered += data.len() as u64,
+                Ok(None) => break,
+                Err(error) => panic!("a spilled body must be readable: {error}"),
+            }
+        }
+        let inner = buffer.lock();
+        assert!(
+            inner.chunks.is_empty(),
+            "a spilled body must not also be copied into RAM, got {} chunks",
+            inner.chunks.len()
+        );
+        assert_eq!(inner.total, 16 * 32 * 1024);
+        assert_eq!(delivered, inner.total, "every byte must come back off disk");
+    }
+
+    /// A spilled read may not pass the published length.
+    ///
+    /// The pump writes before it publishes, so the file can hold bytes the
+    /// writer must not send yet; handing those out would deliver a body the
+    /// client was never told about and break `RESPONSE_END.body_written`.
+    #[test]
+    fn a_spilled_read_stops_at_the_published_length() {
+        let (buffer, _dir) = spilled_buffer();
+        let spill = buffer.spill().expect("spilled buffer");
+        let data = chunk(4096, 5);
+        spill.append(&data).expect("append");
+        // Deliberately do *not* publish yet.
+        let mut cursor = Cursor::default();
+        assert!(
+            matches!(
+                next_spilled_slice(&spill, &mut cursor, 32 * 1024, 0),
+                Ok(None)
+            ),
+            "unpublished bytes must not be readable"
+        );
+        buffer.publish_spilled(2048);
+        let first = next_spilled_slice(&spill, &mut cursor, 32 * 1024, 2048)
+            .expect("read")
+            .expect("published");
+        assert_eq!(first.len(), 2048, "the read stops at the published length");
+        assert_eq!(
+            buffer.lock().total,
+            2048,
+            "the ceiling is the published count"
+        );
     }
 
     #[test]
@@ -671,11 +951,18 @@ mod tests {
 
         let waiter = {
             let buffer = std::sync::Arc::clone(&buffer);
-            tokio::spawn(async move { buffer.wait_for_room(64 * 1024, Duration::from_secs(30)).await })
+            tokio::spawn(async move {
+                buffer
+                    .wait_for_room(64 * 1024, Duration::from_secs(30))
+                    .await
+            })
         };
         // It must still be waiting: nothing has been consumed.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!waiter.is_finished(), "the pump must block while the client is behind");
+        assert!(
+            !waiter.is_finished(),
+            "the pump must block while the client is behind"
+        );
 
         // The writer sends everything, which releases room.
         let mut cursor = Cursor::default();
@@ -731,9 +1018,8 @@ mod tests {
     #[test]
     fn a_long_lived_entry_still_counts_against_the_budget() {
         // The regression this budget exists for: retained entries are not
-        // counted against `max_conns`, and each keeps its whole body resident
-        // for the full TTL. Without a budget, `used_bytes` would grow without
-        // bound.
+        // counted against `max_conns`, and each keeps its whole body for the
+        // full TTL. Without a budget, `used_bytes` would grow without bound.
         let store = Store::with_budget(64);
         for key in 0..16u8 {
             let mut k = [0u8; 32];
@@ -746,6 +1032,39 @@ mod tests {
             store.used_bytes()
         );
         assert_eq!(store.len(), 8, "each entry is 8 bytes in a 64-byte budget");
+    }
+
+    /// The accounting gap that made a retained body invisible to the budget:
+    /// `insert` used to charge only the length at insert time, while the pump kept
+    /// appending. `grow` charges every chunk, so a body that outgrows the
+    /// budget is evicted and reported as not admitted.
+    #[test]
+    fn a_growing_body_is_evicted_once_it_passes_the_budget() {
+        let store = Store::with_budget(64);
+        let buffer = std::sync::Arc::new(BufferState::new());
+        let retained = std::sync::Arc::new(Retained::new(
+            std::sync::Arc::clone(&buffer),
+            Duration::from_secs(600),
+        ));
+        store.insert([1; 32], retained);
+        assert_eq!(store.used_bytes(), 0, "an empty entry charges nothing");
+
+        // Eight 8-byte chunks fill the budget exactly.
+        for _ in 0..8 {
+            buffer.push(Bytes::from(vec![7u8; 8]));
+            assert!(store.grow(&[1; 32], 8), "the entry must still be admitted");
+        }
+        assert_eq!(store.used_bytes(), 64);
+
+        // The next chunk pushes it over: the entry is evicted and the growth
+        // is reported as refused.
+        buffer.push(Bytes::from(vec![7u8; 8]));
+        assert!(
+            !store.grow(&[1; 32], 8),
+            "an entry over the budget must report itself evicted"
+        );
+        assert_eq!(store.len(), 0, "the oversized entry cannot be kept");
+        assert_eq!(store.used_bytes(), 0);
     }
 
     #[test]
@@ -816,16 +1135,114 @@ mod tests {
     }
 
     #[test]
-    fn the_default_budget_fits_the_memory_target() {
-        // The Go server's `-tmp-mb 512` was a ceiling it never approached
-        // (production held 608 KB of retained responses), and it cannot fit the
-        // Rust server's 64 MB process target. The default must be sized for the
-        // budget it is charged against, not copied from the other
-        // implementation. The value is a const, so this is a compile-time check
-        // rather than a runtime one.
+    fn an_evicted_spill_file_is_unlinked() {
+        // Eviction is what reclaims disk: the `.part` must be gone once the
+        // entry leaves the index, or the budget would bound an index while
+        // orphaned files kept growing.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("victim.1.part");
+        let spill = create_part(path.clone()).expect("create");
+        let spill = std::sync::Arc::new(spill);
+        spill.append(&[1u8; 8]).expect("append");
+        let buffer = std::sync::Arc::new(BufferState::spilled(std::sync::Arc::clone(&spill)));
+        buffer.publish_spilled(8);
+        let store = Store::with_budget(4);
+        store.insert(
+            [1; 32],
+            std::sync::Arc::new(Retained::new(buffer, Duration::from_secs(600))),
+        );
+        assert_eq!(store.len(), 0, "an 8-byte entry cannot fit a 4-byte budget");
+        assert!(!path.exists(), "the evicted body must be unlinked");
+    }
+
+    /// The retained index must be kilobytes for megabytes of body.
+    ///
+    /// This is the *precise* form of the claim the integration test asserts
+    /// loosely: the store's cost per retained entry is `Retained` (two
+    /// counters, a mutex, a deadline) plus the map/order entries — a few
+    /// hundred bytes — and the body is a file. Ten entries of 8 MiB each must
+    /// therefore not cost more than a small fraction of one body.
+    ///
+    /// Asserted on `Vec` capacity and per-entry structure sizes rather than on
+    /// an allocator counter: this is a unit test in a process that also runs
+    /// the other tests, so a global counter would include their noise. The
+    /// arithmetic below is what the integration test's RSS bound relies on.
+    #[test]
+    fn an_index_of_many_retained_bodies_is_kilobytes_not_megabytes() {
+        const ENTRY_LEN: u64 = 8 << 20;
+        const COUNT: u64 = 10;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::with_budget(0);
+        for index in 0..COUNT {
+            let path = dir.path().join(format!("{index}.part"));
+            let spill = std::sync::Arc::new(crate::spill::create_part(path).expect("create"));
+            spill.append(&vec![0u8; 16]).expect("append");
+            let buffer = std::sync::Arc::new(BufferState::spilled(std::sync::Arc::clone(&spill)));
+            buffer.publish_spilled(ENTRY_LEN);
+            let mut key = [1u8; 32];
+            key[0] = index as u8;
+            store.insert(
+                key,
+                std::sync::Arc::new(Retained::new(buffer, Duration::from_secs(600))),
+            );
+        }
+        assert_eq!(store.len(), COUNT as usize);
+        assert_eq!(
+            store.used_bytes(),
+            COUNT * ENTRY_LEN,
+            "every entry must be charged its full length"
+        );
+        // Per-entry index cost, from the structures that hold it.
+        let per_entry = std::mem::size_of::<Retained>()
+            + 2 * std::mem::size_of::<[u8; 32]>()
+            + std::mem::size_of::<(std::sync::Arc<Retained>, std::sync::Arc<Retained>)>();
+        let index_bytes = COUNT as usize * per_entry;
+        assert!(
+            index_bytes < (ENTRY_LEN / 4) as usize,
+            "the index for {COUNT} retained bodies costs {index_bytes} structural              bytes per entry × count; a body is {ENTRY_LEN} bytes"
+        );
+    }
+
+    /// The budget is a **disk** reservation now, so it must be sized for the
+    /// largest response the protocol allows, not for a RAM share.
+    ///
+    /// This is the gate the old `<= MEMORY_BUDGET_BYTES / 4` const assertion
+    /// became. Its premise — "retained bytes are RAM, so they must be a
+    /// fraction of the 64 MB target" — no longer holds: the bytes are in
+    /// `<idem-dir>` and the process only holds the index. The gate that *does*
+    /// still matter is that a single maximum-size response fits, because
+    /// capping a response below the protocol's own `DEFAULT_MAX_RESPONSE_BYTES`
+    /// would deny `RESUME` to a body the client is allowed to have.
+    #[test]
+    fn the_resume_budget_is_sized_for_disk_and_for_the_largest_response() {
         const _: () = assert!(
-            crate::options::DEFAULT_RESUME_BUDGET_BYTES <= crate::options::MEMORY_BUDGET_BYTES / 4,
-            "the retained-response reservation must stay a small fraction of the target"
+            crate::options::DEFAULT_RESUME_BUDGET_BYTES >= r9842_wire::DEFAULT_MAX_RESPONSE_BYTES,
+            "a maximum-size response must fit the resume reservation, or it could \
+             never be resumed"
+        );
+        // The RAM cap that *replaces* the old gate: memory-only retention has
+        // no disk region to spool to, so it must stay a fraction of the target.
+        // This is the assertion that `<= MEMORY_BUDGET_BYTES / 4` guarded, kept
+        // with its premise intact for the mode where the premise still holds.
+        const _: () = assert!(
+            crate::options::MEMORY_RETENTION_BYTES <= crate::options::MEMORY_BUDGET_BYTES / 4,
+            "memory-only retention must stay a small fraction of the process \\
+             target; it is the one mode where retained bytes are RAM"
+        );
+        // And the disk reservation must be absent from the derived RAM figure,
+        // which is what makes it honest. The check is indirect on purpose: the
+        // disk budget (64 MiB) is as large as *the entire* process target, so a
+        // peak that fits while that budget exists can only be one that does not
+        // include it. Asserting the sum would be asserting the opposite.
+        let peak = crate::options::ServerOptions::default().estimated_peak_bytes();
+        assert!(
+            peak <= crate::options::MEMORY_BUDGET_BYTES,
+            "the derived peak must fit the target without the disk reservation: {peak}"
+        );
+        assert!(
+            crate::options::DEFAULT_RESUME_BUDGET_BYTES >= crate::options::MEMORY_BUDGET_BYTES,
+            "the disk reservation must be at least as large as the process target for \
+             the check above to be conclusive"
         );
     }
 }

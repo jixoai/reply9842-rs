@@ -42,13 +42,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use std::sync::atomic::Ordering as AtomicOrdering;
 #[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A stand-in for slow IO, in milliseconds, for the lock-discipline test.
 ///
@@ -86,6 +87,8 @@ const FORMAT_MARKER: &[u8] = b"r9842-server-idem/1";
 const BODY_EXT: &str = "body";
 /// Extension of the metadata sidecar.
 const META_EXT: &str = "meta";
+/// Extension of an in-progress spool file, never indexed.
+const PART_EXT: &str = "part";
 
 /// Metadata stored beside every body.
 ///
@@ -321,6 +324,8 @@ pub struct IdemStore {
     dir: PathBuf,
     budget_bytes: u64,
     inner: Mutex<Inner>,
+    /// Distinguishes concurrently spooled bodies that share an idempotency key.
+    part_generation: std::sync::atomic::AtomicU64,
 }
 
 impl IdemStore {
@@ -343,6 +348,12 @@ impl IdemStore {
             wipe_own_files(&dir)?;
             write_private(&marker, FORMAT_MARKER)?;
         }
+        // A `.part` is a body some *previous* process was still writing. It
+        // cannot be resumed (no sidecar) and it is charged to nobody, so it is
+        // reclaimed here rather than left to occupy disk until the TTL of a
+        // process that no longer exists. This is housekeeping before the
+        // listener is open, so it is bounded by what the directory holds.
+        remove_parts(&dir)?;
         let (entries, used_bytes) = rebuild_index(&dir, budget_bytes)?;
         Ok(Self {
             dir,
@@ -351,6 +362,7 @@ impl IdemStore {
                 entries,
                 used_bytes,
             }),
+            part_generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -540,6 +552,137 @@ impl IdemStore {
     pub fn body_path(&self, idem_key: &[u8; 32]) -> PathBuf {
         self.dir.join(format!("{}.{BODY_EXT}", hex(idem_key)))
     }
+
+    /// Creates the in-progress file a spooled response is written into.
+    ///
+    /// The name carries a *generation* (`<hex>.<n>.part`) rather than being
+    /// derived from the key alone. Two requests can share one idempotency key —
+    /// a retry of an interrupted request is exactly that — and each writes its
+    /// own body while it streams. A key-only name would make the second request
+    /// truncate the first request's live file, which is a response delivered
+    /// from bytes that were never this request's.
+    ///
+    /// The generation is a counter, so the name is unique among live spools and
+    /// still recognisable as garbage after a crash (the startup scan removes
+    /// every `*.part`, since only a process that owns the file can complete it).
+    ///
+    /// # Errors
+    ///
+    /// Returns the IO error when the file cannot be created. The caller
+    /// degrades to memory retention rather than failing the request.
+    pub(crate) fn create_part(&self, idem_key: &[u8; 32]) -> io::Result<crate::spill::SpillFile> {
+        let generation = self.part_generation.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .dir
+            .join(format!("{}.{generation}.{PART_EXT}", hex(idem_key)));
+        crate::spill::create_part(path)
+    }
+
+    /// Commits a spooled body: renames it to `.body` and writes its sidecar.
+    ///
+    /// This is what makes a `RESUME` survive a restart, and it is also the
+    /// only moment a retained body is charged to the region's own budget
+    /// (`resume_budget_bytes` bounds in-flight retention; a completed body is
+    /// this store's, exactly like an idempotent replay entry).
+    ///
+    /// Order: index first (under the lock), then rename, then sidecar, then
+    /// eviction — every filesystem call outside the lock
+    /// (`docs/concurrency-invariants.md` I1). A failed rename rolls the index
+    /// entry back so a later attempt is not left pointing at a file that is
+    /// not there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the IO error when the rename or the sidecar cannot be written.
+    /// A caller may ignore it: the response was already delivered, so a failed
+    /// commit costs one resume, never correctness.
+    pub(crate) fn commit_part(
+        &self,
+        meta: Meta,
+        spill: &crate::spill::SpillFile,
+    ) -> io::Result<()> {
+        let Some(idem_key) = parse_key_hex(&meta.idem_key) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "idem_key must be 64 hex characters",
+            ));
+        };
+        let body_path = self.body_path(&idem_key);
+        let meta_path = self.meta_path(&idem_key);
+
+        let entry = Arc::new(Entry {
+            meta: Meta {
+                // The account is per key: the committed file is the whole body.
+                body_len: spill.len(),
+                ..meta
+            },
+            body_path: body_path.clone(),
+            meta_path,
+        });
+
+        io_delay();
+        let from = spill.path();
+        // Rename before the index insert: a body that cannot be renamed has
+        // nothing to index, and failing here leaves no entry behind.
+        if let Err(error) = fs::rename(&from, &body_path) {
+            let _ = fs::remove_file(&from);
+            return Err(error);
+        }
+        spill.set_path(body_path.clone());
+        spill.mark_committed();
+        if let Err(error) = write_atomic(&entry.meta_path, entry.meta.encode().as_bytes()) {
+            let _ = fs::remove_file(&body_path);
+            return Err(error);
+        }
+
+        let previous = {
+            let mut guard = self.inner();
+            let previous = guard.entries.insert(idem_key, Arc::clone(&entry));
+            if let Some(old) = previous.as_ref() {
+                guard.used_bytes = guard.used_bytes.saturating_sub(old.meta.body_len);
+            }
+            guard.used_bytes = guard.used_bytes.saturating_add(entry.meta.body_len);
+            previous
+        };
+        // The replaced entry's files are gone: the rename above already
+        // overwrote the body under the key-only name, and the sidecar has
+        // been overwritten in place.
+        if let Some(old) = previous {
+            let _ = old;
+        }
+
+        self.evict_to_budget();
+        Ok(())
+    }
+
+    /// Opens a committed body for streaming, without reading it.
+    ///
+    /// This is the difference between a restart costing 16 MiB of RAM and
+    /// costing one descriptor: `get` returns the whole body in a `Vec`, which
+    /// is right for an idempotent replay that needs the bytes, but wrong for a
+    /// `RESUME` that only needs to `pread` them a chunk at a time.
+    ///
+    /// A body whose length no longer matches the sidecar is dropped and
+    /// reported as missing — a truncated body cannot replay a response.
+    #[must_use]
+    pub(crate) fn open_body(&self, idem_key: &[u8; 32]) -> Option<(Meta, crate::spill::SpillFile)> {
+        let entry = {
+            let guard = self.inner();
+            Arc::clone(guard.entries.get(idem_key)?)
+        };
+        io_delay();
+        match crate::spill::open_body(entry.body_path.clone(), entry.meta.body_len) {
+            Ok(spill) => Some((entry.meta.clone(), spill)),
+            Err(_) => {
+                self.remove(idem_key);
+                None
+            }
+        }
+    }
+
+    fn meta_path(&self, idem_key: &[u8; 32]) -> PathBuf {
+        self.dir.join(format!("{}.{META_EXT}", hex(idem_key)))
+    }
 }
 
 impl std::fmt::Debug for IdemStore {
@@ -562,7 +705,7 @@ pub fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -636,6 +779,38 @@ fn is_own_name(name: &str) -> bool {
         return false;
     };
     (ext == BODY_EXT || ext == META_EXT) && stem.len() == 64
+}
+
+/// Removes in-progress spool files left by a previous process.
+///
+/// `<hex>.<generation>.part`: the hex prefix is 64 characters, so the shape is
+/// distinguishable from a committed `<hex>.body`. A live process never runs
+/// this (it is the startup path), so any `.part` it finds belongs to a process
+/// that is gone and cannot be resumed — there is no sidecar to describe it.
+fn remove_parts(dir: &Path) -> io::Result<()> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        if !item.file_type()?.is_file() {
+            continue;
+        }
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if ext != PART_EXT {
+            continue;
+        }
+        let Some((key, _generation)) = stem.rsplit_once('.') else {
+            continue;
+        };
+        if key.len() == 64 {
+            let _ = fs::remove_file(item.path());
+        }
+    }
+    Ok(())
 }
 
 /// `(index, bytes used)`: what a scan of the region contents yields.
@@ -787,74 +962,4 @@ fn write_chunks_atomic(path: &Path, chunks: &[bytes::Bytes]) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
-}
-
-/// Not part of the public surface; kept for the `Duration` import used by
-/// callers that build a `created_at` from a TTL.
-#[allow(dead_code)]
-fn ttl_deadline(ttl: Duration) -> u64 {
-    unix_now().saturating_add(ttl.as_secs())
-}
-
-/// What to persist once an upstream response completes.
-///
-/// Handed to the pump task when the request carried `RESUME_ENABLED` and the
-/// server has a disk region. The pump calls [`RetainPlan::persist`] when the
-/// body ends, then the chunks it has been holding are written straight to disk
-/// rather than joined into a second in-memory copy.
-#[derive(Debug, Clone)]
-pub struct RetainPlan {
-    store: Arc<IdemStore>,
-    idem_key: [u8; 32],
-}
-
-impl RetainPlan {
-    /// Builds a plan for `idem_key` with the response status already known.
-    #[must_use]
-    pub fn new(store: Arc<IdemStore>, idem_key: [u8; 32]) -> Self {
-        Self { store, idem_key }
-    }
-
-    /// Copies the finished buffer into the region.
-    ///
-    /// Runs on the pump task, which is already detached from the request
-    /// path — so this does not extend any request. The write itself happens
-    /// inside `IdemStore::put`, whose IO is outside its index lock.
-    /// `pub(crate)` rather than `pub`: `BufferState` is a crate-private type,
-    /// and this method has exactly one caller (`upstream.rs`). Publishing it
-    /// wider would only widen the surface for no gain.
-    pub(crate) fn persist(&self, buffer: &crate::buffer::BufferState) {
-        let (status, headers, chunked) = {
-            let inner = buffer.lock();
-            (inner.status.unwrap_or(0), inner.headers.clone(), inner.chunks.clone())
-        };
-        let body_len: u64 = chunked.iter().map(|chunk| chunk.len() as u64).sum();
-        let meta = Meta {
-            idem_key: hex(&self.idem_key),
-            status,
-            headers: headers
-                .iter()
-                .map(|header| (header.name.clone(), header.value.clone()))
-                .collect(),
-            body_len,
-            final_: true,
-            created_at: unix_now(),
-        };
-        // The chunks are cloned handles (`Bytes`), not copies: the bytes stay
-        // shared with the buffer while the file is written chunk by chunk, so
-        // persisting an 8 MiB body no longer creates a second 8 MiB `Vec`. The
-        // Owner's rule is that immutable content belongs on disk and streams;
-        // concatenating it in RAM first was the one place this server still
-        // copied a whole body.
-        //
-        // A failed persist only costs one resume — the response was already
-        // delivered — so this must not surface as a request error.
-        let _ = self.store.put_chunks(meta, &chunked);
-    }
-
-    /// The key this plan writes under.
-    #[must_use]
-    pub fn idem_key(&self) -> &[u8; 32] {
-        &self.idem_key
-    }
 }

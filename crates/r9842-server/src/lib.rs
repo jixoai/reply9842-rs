@@ -49,6 +49,7 @@ pub mod idem;
 mod options;
 pub mod proxyproto;
 mod session;
+mod spill;
 pub mod stats;
 mod upstream;
 mod wirecodes;
@@ -72,11 +73,12 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub use dictionary::{Dictionary, MIN_DICT_BODY};
-pub use idem::{IdemStore, Meta};
 pub use error::{Error, Result};
+pub use idem::{IdemStore, Meta};
 pub use options::{
     DEFAULT_MAX_CONNS, DEFAULT_RESUME_BUDGET_BYTES, DEFAULT_SERVER_NAME, IDLE_BASE_BYTES,
-    MEMORY_BUDGET_BYTES, PER_CONNECTION_BYTES, ServerOptions, parse_feature_list,
+    MEMORY_BUDGET_BYTES, MEMORY_RETENTION_BYTES, PER_CONNECTION_BYTES, ServerOptions,
+    parse_feature_list,
 };
 pub use stats::{RequestRecord, Snapshot, Stats};
 pub use upstream::{UpstreamBase, UpstreamSet};
@@ -221,10 +223,14 @@ impl RelayServer {
         };
 
         let pumps = Arc::new(PumpRegistry::default());
-        let resume_budget_bytes = config.options.resume_budget_bytes;
+        // Retention is bounded by disk when a region exists and by RAM when it
+        // does not: a deployment without `-idem-dir` cannot spool, so the
+        // configuration is clamped to the resident ceiling rather than
+        // pretending a disk-sized budget is available.
+        let retention_cap = config.options.retention_cap_bytes(config.idem.is_some());
         let state = Arc::new(ServerState {
             options: Arc::new(config.options),
-            store: Arc::new(Store::with_budget(resume_budget_bytes)),
+            store: Arc::new(Store::with_budget(retention_cap)),
             upstream,
             pumps: Arc::clone(&pumps),
             dictionary: config.dictionary,

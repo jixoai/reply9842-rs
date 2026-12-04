@@ -87,9 +87,7 @@ impl UpstreamSet {
     /// The authority used for the `Host` header (from the first base).
     #[must_use]
     pub fn authority(&self) -> &str {
-        self.bases
-            .first()
-            .map_or("", |base| base.authority())
+        self.bases.first().map_or("", |base| base.authority())
     }
 
     /// Candidate count.
@@ -278,11 +276,17 @@ impl UpstreamResponse {
     ///
     /// Returns after the body ended and the buffer is marked complete, or
     /// after a failure was recorded in the buffer.
+    ///
+    /// `retain` is the retention handle when the request is resumable. It
+    /// decides **where each chunk goes**: the disk spool when the deployment
+    /// has a region, the resident buffer otherwise. It also charges the store
+    /// budget as the body grows, which is what makes a growing retained body
+    /// bounded rather than only charged at its length at insert time.
     pub(crate) async fn pump(
         self,
         buffer: Arc<BufferState>,
         idle_timeout: Duration,
-        retain: Option<crate::idem::RetainPlan>,
+        retain: Option<Arc<crate::spill::Retain>>,
     ) {
         let Self {
             connection,
@@ -310,7 +314,14 @@ impl UpstreamResponse {
             match timeout(idle_timeout, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
-                        buffer.push(data.clone());
+                        let data = data.clone();
+                        match retain.as_ref() {
+                            // The retention handle writes the bytes first and
+                            // only then publishes the length, so a reader never
+                            // sees an offset the file does not hold.
+                            Some(retain) => retain.append(&buffer, data),
+                            None => buffer.push(data),
+                        }
                     }
                 }
                 Ok(Some(Err(_))) => {
@@ -319,11 +330,12 @@ impl UpstreamResponse {
                 }
                 Ok(None) => {
                     buffer.finish();
-                    // The body is now complete: this is the only moment the
-                    // whole plaintext exists at once, so it is where a
-                    // retained response is written to the idempotency region.
-                    if let Some(plan) = retain.as_ref() {
-                        plan.persist(&buffer);
+                    // The body is complete: this is the only moment a
+                    // retained response can be committed to the region, and
+                    // the commit is a rename plus a sidecar, not a copy — the
+                    // bytes have been on disk since the first chunk.
+                    if let Some(retain) = retain.as_ref() {
+                        retain.persist(&buffer);
                     }
                     break;
                 }
@@ -580,8 +592,7 @@ mod tests {
 
     #[test]
     fn a_comma_separated_list_parses_into_candidates() {
-        let set = UpstreamSet::parse("http://127.0.0.1:9001,http://127.0.0.1:9002")
-            .expect("parse");
+        let set = UpstreamSet::parse("http://127.0.0.1:9001,http://127.0.0.1:9002").expect("parse");
         assert_eq!(set.len(), 2);
         assert_eq!(set.candidates()[0].port(), 9001);
         assert_eq!(set.candidates()[1].port(), 9002);
@@ -594,22 +605,24 @@ mod tests {
     fn whitespace_and_trailing_commas_are_tolerated() {
         // Deployment scripts concatenate flags; a stray space must not become
         // a candidate.
-        let set = UpstreamSet::parse(" http://127.0.0.1:9001 , ,http://127.0.0.1:9002 ")
-            .expect("parse");
+        let set =
+            UpstreamSet::parse(" http://127.0.0.1:9001 , ,http://127.0.0.1:9002 ").expect("parse");
         assert_eq!(set.len(), 2);
     }
 
     #[test]
     fn an_empty_list_is_rejected() {
         let error = UpstreamSet::parse("  ,  ,  ").expect_err("empty");
-        assert!(format!("{error}").contains("at least one upstream"), "{error}");
+        assert!(
+            format!("{error}").contains("at least one upstream"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_malformed_entry_rejects_the_whole_list() {
         // A typo must fail at startup, not silently reduce the candidate set.
-        let error = UpstreamSet::parse("http://127.0.0.1:9001,https://x")
-            .expect_err("bad entry");
+        let error = UpstreamSet::parse("http://127.0.0.1:9001,https://x").expect_err("bad entry");
         assert!(format!("{error}").contains("http://"), "{error}");
     }
 
@@ -636,6 +649,10 @@ mod tests {
             .filter(|header| header.name == "set-cookie")
             .map(|header| header.value.as_str())
             .collect();
-        assert_eq!(cookies, ["a=1", "b=2"], "both cookies must reach the client");
+        assert_eq!(
+            cookies,
+            ["a=1", "b=2"],
+            "both cookies must reach the client"
+        );
     }
 }

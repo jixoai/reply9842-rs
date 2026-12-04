@@ -30,6 +30,19 @@ pub const DEFAULT_DICT_MB: u64 = 256;
 /// with `fs::read` when a `RESUME` asks for one. The body budget never becomes
 /// resident, so it does not compete with the 64 MB process target.
 pub const DEFAULT_IDEM_MB: u64 = 512;
+/// Default resume budget, in MB, for a deployment **without** a disk region.
+///
+/// A response retained for `RESUME` is immutable once written, so with
+/// `-idem-dir` it is spooled there and read back with `pread`; only the index
+/// is resident. This flag then bounds **disk** and defaults to
+/// [`crate::DEFAULT_RESUME_BUDGET_BYTES`] (64 MiB).
+///
+/// Without `-idem-dir` there is nothing to spool to, so retention falls back to
+/// holding the body in memory and the server clamps this value to
+/// [`crate::MEMORY_RETENTION_BYTES`] (8 MiB) — the ceiling that fits the 64 MB
+/// process target. That is the same number this flag used to mean everywhere.
+const DEFAULT_RESUME_MB: u64 = 64;
+
 /// Default listen address (all interfaces on the tunnel port).
 const DEFAULT_LISTEN: &str = "0.0.0.0:28443";
 
@@ -58,6 +71,9 @@ pub struct Options {
     pub idem_dir: Option<PathBuf>,
     /// Idempotency region budget in bytes.
     pub idem_bytes: u64,
+    /// Retained-response budget in bytes: **disk** with a region, **RAM**
+    /// without one (the server clamps it).
+    pub resume_bytes: u64,
     /// Consume a PROXY protocol v1 line before TLS.
     pub proxy_protocol: bool,
     /// Also listen for QUIC (UDP) on the same port number as `-listen`.
@@ -134,6 +150,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             .map_err(|error| format!("-idem-mb must be a number: {error}"))?,
         None => DEFAULT_IDEM_MB,
     };
+    let resume_mb = match flags.remove("resume-mb") {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|error| format!("-resume-mb must be a number: {error}"))?,
+        None => DEFAULT_RESUME_MB,
+    };
     let proxy_protocol = flags
         .remove("proxy-protocol")
         .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
@@ -154,6 +176,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if dict_mb == 0 {
         return Err("-dict-mb must be greater than zero".to_owned());
     }
+    if idem_mb == 0 {
+        return Err("-idem-mb must be greater than zero".to_owned());
+    }
+    if resume_mb == 0 {
+        return Err("-resume-mb must be greater than zero".to_owned());
+    }
     if max_conns == 0 {
         return Err("-max-conns must be greater than zero".to_owned());
     }
@@ -170,6 +198,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         stats_path,
         idem_dir,
         idem_bytes: idem_mb.saturating_mul(1024 * 1024),
+        resume_bytes: resume_mb.saturating_mul(1024 * 1024),
         proxy_protocol,
         quic,
     })
@@ -188,8 +217,12 @@ fn usage() -> String {
     out.push_str("  -stats PATH      periodic stats snapshot (default off)\n");
     out.push_str("  -idem-dir DIR    disk idempotency region (default off: memory only)\n");
     out.push_str("  -idem-mb N       idempotency region budget in MB, on disk (default 512)\n");
+    out.push_str("  -resume-mb N     retained-response budget in MB; on disk with\n");
+    out.push_str("                   -idem-dir, else clamped to RAM (default 64)\n");
     out.push_str("  -proxy-protocol  consume a PROXY protocol v1 line before TLS (default off)\n");
-    out.push_str("  -quic            also listen for QUIC on the same port, over UDP (default off)\n");
+    out.push_str(
+        "  -quic            also listen for QUIC on the same port, over UDP (default off)\n",
+    );
     out
 }
 
@@ -229,9 +262,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let idem = match options.idem_dir.as_ref() {
         Some(dir) => {
-            let store = crate::IdemStore::open(dir.clone(), options.idem_bytes).map_err(|error| {
-                format!("cannot open the idempotency region at {}: {error}", dir.display())
-            })?;
+            let store =
+                crate::IdemStore::open(dir.clone(), options.idem_bytes).map_err(|error| {
+                    format!(
+                        "cannot open the idempotency region at {}: {error}",
+                        dir.display()
+                    )
+                })?;
             // Report what the startup rebuild recovered: on a blue-green
             // handover this number is the difference between "the new process
             // can resume the old one's work" and "everything was lost".
@@ -249,6 +286,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
+    // Captured before `idem` moves into the config: the startup report needs to
+    // say whether retention is disk-backed or a RAM fallback.
+    let has_region = idem.is_some();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -259,6 +300,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             max_conns: options.max_conns,
             proxy_protocol: options.proxy_protocol,
             quic: options.quic,
+            resume_budget_bytes: options.resume_bytes,
             ..ServerOptions::default()
         };
         let handle = RelayServer::start(
@@ -286,8 +328,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         println!("  max-conns    {}", options.max_conns);
         println!(
+            "  resume       {} MB of {}",
+            options.resume_bytes / (1024 * 1024),
+            // The two modes are worth printing: an operator needs to know
+            // whether retained bodies are on disk or in RAM.
+            if has_region {
+                "disk (spooled in the idem region)"
+            } else {
+                "RAM (clamped, no -idem-dir)"
+            },
+        );
+        println!(
             "  quic         {}",
-            if options.quic { "on (same port, UDP)" } else { "off" }
+            if options.quic {
+                "on (same port, UDP)"
+            } else {
+                "off"
+            }
         );
 
         let _ = tokio::signal::ctrl_c().await;
@@ -309,7 +366,12 @@ mod tests {
 
     fn required_args(list: &[&str]) -> Vec<String> {
         let mut all = vec![
-            "-cert", "c.pem", "-key", "k.pem", "-upstream", "http://127.0.0.1:9",
+            "-cert",
+            "c.pem",
+            "-key",
+            "k.pem",
+            "-upstream",
+            "http://127.0.0.1:9",
         ];
         all.extend_from_slice(list);
         args(&all)
@@ -321,15 +383,23 @@ mod tests {
         assert_eq!(options.listen, DEFAULT_LISTEN);
         assert_eq!(options.dict_bytes, DEFAULT_DICT_MB * 1024 * 1024);
         assert_eq!(options.max_conns, crate::DEFAULT_MAX_CONNS);
+        assert_eq!(options.resume_bytes, DEFAULT_RESUME_MB * 1024 * 1024);
+        assert_eq!(
+            options.resume_bytes,
+            crate::DEFAULT_RESUME_BUDGET_BYTES,
+            "the flag default must match the constant it documents"
+        );
     }
 
     /// The flags this binary can set must not push the process past the
     /// memory target.
     ///
-    /// `-dict-mb` and `-idem-mb` are disk budgets: the stores read bodies off
-    /// disk and keep only an index, so they are deliberately absent from the
-    /// sum. `-max-conns` is the one flag here that is memory, so it is the one
-    /// the gate can catch.
+    /// `-dict-mb`, `-idem-mb` and `-resume-mb` are disk budgets: the stores
+    /// read bodies off disk and keep only an index, so they are deliberately
+    /// absent from the sum. `-max-conns` is the one flag here that is memory,
+    /// so it is the one the gate can catch — and `-resume-mb` collapses back
+    /// to a RAM cap only when no region is configured, which is asserted
+    /// separately.
     #[test]
     fn the_cli_defaults_stay_within_the_memory_target() {
         let options = parse(&required_args(&[])).expect("defaults");
@@ -400,9 +470,56 @@ mod tests {
     #[test]
     fn zero_values_are_rejected() {
         let error = parse(&required_args(&["-dict-mb", "0"])).expect_err("zero");
-        assert!(error.contains("-dict-mb must be greater than zero"), "{error}");
+        assert!(
+            error.contains("-dict-mb must be greater than zero"),
+            "{error}"
+        );
         let error = parse(&required_args(&["-max-conns", "0"])).expect_err("zero");
-        assert!(error.contains("-max-conns must be greater than zero"), "{error}");
+        assert!(
+            error.contains("-max-conns must be greater than zero"),
+            "{error}"
+        );
+        // `0` used to mean "unbounded", which for a RAM reservation meant
+        // unbounded RSS. Rejecting it keeps that from being configurable.
+        let error = parse(&required_args(&["-resume-mb", "0"])).expect_err("zero");
+        assert!(
+            error.contains("-resume-mb must be greater than zero"),
+            "{error}"
+        );
+        let error = parse(&required_args(&["-idem-mb", "0"])).expect_err("zero");
+        assert!(
+            error.contains("-idem-mb must be greater than zero"),
+            "{error}"
+        );
+    }
+
+    /// `-resume-mb` is a disk budget with a region and a RAM cap without one.
+    ///
+    /// A deployment that configures 512 MB of retention on a region-less
+    /// server must not get 512 MB of RSS: the cap is the memory ceiling there.
+    #[test]
+    fn resume_bytes_is_disk_with_a_region_and_ram_without() {
+        let options = parse(&required_args(&["-resume-mb", "512"])).expect("parse");
+        assert_eq!(options.resume_bytes, 512 * 1024 * 1024);
+        let derived = crate::ServerOptions {
+            max_conns: options.max_conns,
+            resume_budget_bytes: options.resume_bytes,
+            ..crate::ServerOptions::default()
+        };
+        assert_eq!(
+            derived.retention_cap_bytes(true),
+            512 * 1024 * 1024,
+            "with a region the configured disk budget applies"
+        );
+        assert_eq!(
+            derived.retention_cap_bytes(false),
+            crate::MEMORY_RETENTION_BYTES,
+            "without a region the cap must be the RAM ceiling"
+        );
+        assert!(
+            derived.estimated_peak_bytes() <= crate::MEMORY_BUDGET_BYTES,
+            "a disk budget must not appear in the resident estimate"
+        );
     }
 
     #[test]
@@ -427,7 +544,13 @@ mod tests {
         // An explicit value form is still accepted, and a false value keeps it
         // off rather than treating "false" as truthy.
         let options = parse(&args(&[
-            "-cert", "c.pem", "-key", "k.pem", "-upstream", "http://127.0.0.1:9", "-quic=false",
+            "-cert",
+            "c.pem",
+            "-key",
+            "k.pem",
+            "-upstream",
+            "http://127.0.0.1:9",
+            "-quic=false",
         ]))
         .expect("-quic=false");
         assert!(!options.quic, "-quic=false must stay off");

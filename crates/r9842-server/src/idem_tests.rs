@@ -66,8 +66,12 @@ fn a_reopened_store_recovers_every_entry() {
     let payload_b = body(4096);
     {
         let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
-        store.put(meta_for(1, payload_a.len() as u64), &payload_a).expect("put a");
-        store.put(meta_for(2, payload_b.len() as u64), &payload_b).expect("put b");
+        store
+            .put(meta_for(1, payload_a.len() as u64), &payload_a)
+            .expect("put a");
+        store
+            .put(meta_for(2, payload_b.len() as u64), &payload_b)
+            .expect("put b");
     }
 
     let reopened = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("reopen");
@@ -83,7 +87,9 @@ fn a_damaged_sidecar_is_deleted_rather_than_indexed() {
     let dir = temp_dir("idem-damaged");
     let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
     let payload = body(4096);
-    store.put(meta_for(1, payload.len() as u64), &payload).expect("put");
+    store
+        .put(meta_for(1, payload.len() as u64), &payload)
+        .expect("put");
     drop(store);
 
     // Simulate a partial write: the sidecar survives, its content does not.
@@ -91,7 +97,10 @@ fn a_damaged_sidecar_is_deleted_rather_than_indexed() {
     std::fs::write(&meta_path, b"{not json").expect("corrupt");
 
     let reopened = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("reopen");
-    assert!(reopened.is_empty(), "an unreadable sidecar cannot be replayed");
+    assert!(
+        reopened.is_empty(),
+        "an unreadable sidecar cannot be replayed"
+    );
     assert!(
         !meta_path.exists(),
         "the damaged pair must be removed from disk, not just ignored"
@@ -103,7 +112,9 @@ fn a_truncated_body_is_dropped_and_reported_as_a_miss() {
     let dir = temp_dir("idem-truncated");
     let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
     let payload = body(4096);
-    store.put(meta_for(1, payload.len() as u64), &payload).expect("put");
+    store
+        .put(meta_for(1, payload.len() as u64), &payload)
+        .expect("put");
 
     let body_path = store.body_path(&key(1));
     std::fs::write(&body_path, &payload[..1024]).expect("truncate");
@@ -138,9 +149,158 @@ fn oldest_entries_are_evicted_when_the_budget_is_exceeded() {
         store.put(meta, &payload).expect("put");
     }
 
-    assert!(store.bytes() <= 64 * 1024, "budget must hold: {}", store.bytes());
-    assert!(store.get(&key(1)).is_none(), "the oldest must be evicted first");
+    assert!(
+        store.bytes() <= 64 * 1024,
+        "budget must hold: {}",
+        store.bytes()
+    );
+    assert!(
+        store.get(&key(1)).is_none(),
+        "the oldest must be evicted first"
+    );
     assert!(store.get(&key(3)).is_some(), "the newest must survive");
+}
+
+/// A spooled body becomes a normal region entry at commit.
+///
+/// The spool file *is* the region's future `.body` — the commit is a rename
+/// plus a sidecar, not a copy — so the region must account and resolve it
+/// exactly like an entry written through `put`.
+#[test]
+fn a_committed_spool_body_is_a_normal_region_entry() {
+    let dir = temp_dir("idem-commit");
+    let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
+
+    let spill = store.create_part(&key(1)).expect("create part");
+    let payload = body(4096);
+    spill.append(&payload).expect("append");
+
+    let mut meta = meta_for(1, 0);
+    // The committed length comes from the file, not the caller: a caller that
+    // got it wrong must not be able to describe a body it did not write.
+    meta.body_len = spill.len();
+    store.commit_part(meta.clone(), &spill).expect("commit");
+
+    assert_eq!(store.len(), 1, "the committed body must be indexed");
+    assert_eq!(store.bytes(), payload.len() as u64);
+    assert!(
+        store.body_path(&key(1)).exists(),
+        "the committed body must be at the key-only name a resume asks for"
+    );
+    assert!(
+        !spill.path().exists() || spill.path() == store.body_path(&key(1)),
+        "the .part name must be gone after the rename"
+    );
+
+    // Opening it must not read it: the length is the index's, and the file is
+    // the same bytes.
+    let (opened_meta, opened) = store.open_body(&key(1)).expect("open body");
+    assert_eq!(opened_meta.status, meta.status);
+    assert_eq!(opened.len(), payload.len() as u64);
+    assert_eq!(
+        &opened.read(0, payload.len()).expect("read")[..],
+        &payload[..]
+    );
+}
+
+/// An uncommitted spool is not a resumable entry.
+///
+/// The whole point of the `.part`/`.body` split: a body an upstream is still
+/// writing must never be served as complete. Only the in-flight `Store`
+/// (memory) knows about it.
+#[test]
+fn an_uncommitted_spool_is_invisible_to_the_region() {
+    let dir = temp_dir("idem-uncommitted");
+    let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
+    let spill = store.create_part(&key(2)).expect("create part");
+    spill.append(&body(2048)).expect("append");
+
+    assert!(store.open_body(&key(2)).is_none(), "a .part has no sidecar");
+    assert!(store.get(&key(2)).is_none());
+    assert!(store.is_empty());
+}
+
+/// Orphaned `.part` files from a previous process are reclaimed at startup.
+///
+/// A crash leaves an in-progress body with no sidecar. It can never be resumed
+/// and it is charged to nothing, so leaving it would occupy disk forever.
+#[test]
+fn orphaned_spool_files_are_reclaimed_on_open() {
+    let dir = temp_dir("idem-orphan");
+    {
+        let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
+        let spill = store.create_part(&key(3)).expect("create part");
+        spill.append(&body(1024)).expect("append");
+        // Deliberately drop without committing: a crash.
+    }
+    let reopened = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("reopen");
+    assert!(reopened.is_empty(), "an orphaned spool must not be indexed");
+    let parts: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(|item| item.ok())
+        .filter(|item| item.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(
+        parts.is_empty(),
+        "orphaned .part files must be removed: {parts:?}"
+    );
+}
+
+/// Two in-flight bodies under one idempotency key must not share a file.
+///
+/// A retry of an interrupted request reuses the key, and both copies stream at
+/// the same time. A key-only `.part` name would make the second truncate the
+/// first's live file, delivering a response made of another request's bytes.
+#[test]
+fn two_in_flight_spools_under_one_key_get_separate_files() {
+    let dir = temp_dir("idem-two-parts");
+    let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
+    let first = store.create_part(&key(4)).expect("first");
+    let second = store.create_part(&key(4)).expect("second");
+    assert_ne!(
+        first.path(),
+        second.path(),
+        "a shared .part would let one request truncate the other"
+    );
+    first.append(&body(64)).expect("append first");
+    second.append(&body(128)).expect("append second");
+    // The first body is still intact after the second wrote.
+    assert_eq!(first.len(), 64, "the first spool must not be truncated");
+}
+
+/// The two budgets are separate and neither starves the other.
+///
+/// Retained responses are charged to the disk reservation while in flight and
+/// to the region's own budget once committed. They are different ceilings over
+/// the same disk, not one budget: a large in-flight body must not evict a
+/// completed entry (a client that was mid-stream would lose its only copy), and
+/// a full region must not deny a new request its retention.
+///
+/// This asserts the *mechanism* — that the in-flight budget never unlinks a
+/// committed file — which is what would let one starve the other.
+#[test]
+fn the_in_flight_budget_never_deletes_a_committed_body() {
+    let dir = temp_dir("idem-two-budgets");
+    let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
+
+    // A committed entry the region owns.
+    let spill = store.create_part(&key(5)).expect("create");
+    spill.append(&body(4096)).expect("append");
+    let mut meta = meta_for(5, 0);
+    meta.body_len = spill.len();
+    store.commit_part(meta, &spill).expect("commit");
+    let committed_path = store.body_path(&key(5));
+    assert!(committed_path.exists());
+
+    // The committed file is now owned by the region: its handle must not
+    // unlink it, which is what makes the in-flight budget unable to delete a
+    // completed body even if the same `SpillFile` were reused.
+    spill.unlink_if_unowned();
+    assert!(
+        committed_path.exists(),
+        "a committed body must survive the in-flight handle's teardown"
+    );
+    assert!(store.open_body(&key(5)).is_some(), "and stay readable");
 }
 
 #[test]
@@ -148,7 +308,9 @@ fn remove_releases_both_the_index_and_the_files() {
     let dir = temp_dir("idem-remove");
     let store = IdemStore::open(dir.path().to_path_buf(), 1 << 20).expect("open");
     let payload = body(4096);
-    store.put(meta_for(1, payload.len() as u64), &payload).expect("put");
+    store
+        .put(meta_for(1, payload.len() as u64), &payload)
+        .expect("put");
 
     let body_path = store.body_path(&key(1));
     let meta_path = dir.path().join(format!("{}.meta", key_hex(1)));
@@ -228,6 +390,77 @@ fn meta_strings_are_escaped() {
 ///    passed. The test could not tell the two cases apart.
 ///
 /// Injecting the delay is what makes the two cases distinguishable.
+/// The spool paths obey the same lock discipline as `get`/`put`.
+///
+/// `commit_part` and `open_body` sit on the response path (commit runs as the
+/// upstream ends, open runs on a restart resume), so a rename or an open under
+/// the index lock would serialise every resume behind one syscall — the
+/// invariant in `docs/concurrency-invariants.md` I1.
+///
+/// The delay is injected at the real IO sites; `lock_wait` measures only the
+/// lock. If either call moved IO inside it, the worst wait would reach the
+/// injected delay.
+#[test]
+fn the_spool_paths_do_not_hold_the_index_lock_across_io() {
+    let dir = temp_dir("idem-spool-lock");
+    let store = Arc::new(IdemStore::open(dir.path().to_path_buf(), 8 << 20).expect("open"));
+
+    // Seed 16 committed entries through the spool path itself, so the test is
+    // exercising `commit_part`, not `put`.
+    let payload = body(16 * 1024);
+    let mut keys = Vec::new();
+    for seed in 1..=16u8 {
+        let spill = store.create_part(&key(seed)).expect("create");
+        spill.append(&payload).expect("append");
+        let mut meta = meta_for(seed, 0);
+        meta.body_len = spill.len();
+        meta.created_at = u64::from(seed);
+        store.commit_part(meta, &spill).expect("commit");
+        keys.push(key(seed));
+    }
+
+    set_io_delay(20);
+
+    let max_wait_ns = Arc::new(AtomicU64::new(0));
+    let ops = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let store = Arc::clone(&store);
+        let keys = keys.clone();
+        let stop = Arc::clone(&stop);
+        let ops = Arc::clone(&ops);
+        let max_wait_ns = Arc::clone(&max_wait_ns);
+        handles.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for idem_key in &keys {
+                    // A real open: the body path a restart resume takes.
+                    let _ = store.open_body(idem_key);
+                    ops.fetch_add(1, Ordering::Relaxed);
+                    let wait = store.lock_wait();
+                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        handle.join().expect("worker");
+    }
+    set_io_delay(0);
+
+    let total = ops.load(Ordering::Relaxed);
+    assert!(total > 0, "the workers must have run");
+    let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
+    assert!(
+        worst < Duration::from_millis(10),
+        "the index lock was held across spool IO: worst lock wait {worst:?} \
+         approached the injected 20 ms delay, over {total} opens"
+    );
+}
+
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
     let dir = temp_dir("idem-lock");

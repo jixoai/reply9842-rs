@@ -60,20 +60,38 @@ pub const PER_CONNECTION_BYTES: u64 = 128 << 10;
 /// `max_request_bytes` and `resume_ttl` are).
 pub const DEFAULT_MAX_CONNS: usize = 32;
 
-/// Default budget for in-memory retained responses: **8 MiB, not 512 MiB**.
+/// Default budget for retained responses: **64 MiB of disk, not of RAM**.
 ///
-/// The Go server's `-tmp-mb 512` was a ceiling, not a working set: production
-/// held 608 KB of retained responses. The Rust server keeps retained bodies
-/// resident until the `RESUME` TTL expires (600 s), so this reservation is
-/// charged against the 64 MB target and must be sized for it rather than for a
-/// peak observed on the other implementation.
+/// A retained response is immutable once written, so it is spooled to
+/// `<idem-dir>` and read back with `pread` — the Owner's rule is "持久化后，后续
+/// 就是流式读取而已". This budget therefore bounds **disk**, never process
+/// memory: only the index (key, status, headers, length, path) is resident.
 ///
-/// At full occupancy the reservation is shared by all 32 connections: 8 MiB is
-/// one 8 MiB response, or 256 KiB each for a burst of 32. A response that does
-/// not fit is a FIFO miss (`DELTA_MISS`), which costs one upstream call and
-/// never correctness. Durability across a restart is the disk idempotency
-/// region's job ([`crate::IdemStore`]), not this reservation's.
-pub const DEFAULT_RESUME_BUDGET_BYTES: u64 = 8 << 20;
+/// # Why 64 MiB and not the old 8 MiB
+///
+/// The 8 MiB figure was a *RAM* reservation, sized so a burst of retained
+/// bodies could not outgrow the 64 MB process target. As a disk budget that
+/// number is actively wrong: the protocol allows a single response of
+/// [`DEFAULT_MAX_RESPONSE_BYTES`](r9842_wire::DEFAULT_MAX_RESPONSE_BYTES)
+/// (32 MiB), and a budget below that would evict the only body a client might
+/// resume. That is a **feature removal, not an optimisation** — the previous
+/// draft capped one retained response at `budget / max_conns` and was rejected
+/// for exactly that reason.
+///
+/// 64 MiB holds two maximum-size responses concurrently while staying an order
+/// of magnitude below the region's own `-idem-mb 512`. Production held 608 KB
+/// of retained responses, so this is a ceiling, not a working set.
+pub const DEFAULT_RESUME_BUDGET_BYTES: u64 = 64 << 20;
+
+/// Resident cap for retained responses when **no disk region** is configured.
+///
+/// A deployment without `-idem-dir` cannot spool, so retention falls back to
+/// holding the body in `BufferState::chunks`. That mode keeps its old 8 MiB
+/// ceiling — the value that fits the 64 MB process target — so the fallback
+/// cannot repeat the hole this change closes. It is deliberately **not**
+/// [`DEFAULT_RESUME_BUDGET_BYTES`]: the disk budget would be 64 MiB of RAM
+/// here.
+pub const MEMORY_RETENTION_BYTES: u64 = 8 << 20;
 
 /// Settings for [`TestServer::start`](crate::TestServer::start).
 ///
@@ -93,15 +111,21 @@ pub struct ServerOptions {
     pub max_request_bytes: u64,
     /// How long a retained response stays available for `RESUME`.
     pub resume_ttl: Duration,
-    /// Plaintext bytes of retained responses held in memory before FIFO
-    /// eviction starts. `0` means unbounded (never configure that).
+    /// Disk bytes of retained responses kept before FIFO eviction starts.
+    /// `0` means unbounded (never configure that).
     ///
-    /// Retained entries are not counted against [`max_conns`], and each keeps
-    /// its whole body resident until `resume_ttl` expires, so without a budget
-    /// a client could stream large bodies with `RESUME_ENABLED` and grow RSS
-    /// for the entire TTL window. Defaults to the Go server's `-tmp-mb`.
+    /// This is a **disk** budget. A retained response is spooled to
+    /// `<idem-dir>` as the upstream produces it and read back with `pread`, so
+    /// the bytes never become resident: the process holds only the index
+    /// (key, status, headers, length, path — roughly 150 B per entry). It is
+    /// deliberately absent from
+    /// [`estimated_peak_bytes`](Self::estimated_peak_bytes).
     ///
-    /// [`max_conns`]: ServerOptions::max_conns
+    /// A deployment with no `-idem-dir` cannot spool and falls back to
+    /// memory retention, where this value is charged against
+    /// [`MEMORY_RETENTION_BYTES`](MEMORY_RETENTION_BYTES) instead — the
+    /// server clamps it at startup so the fallback cannot hold a disk-sized
+    /// reservation in RAM.
     pub resume_budget_bytes: u64,
     /// Deadline for the upstream to produce a response head.
     pub head_timeout: Duration,
@@ -157,7 +181,7 @@ impl ServerOptions {
         )
     }
 
-    /// Bytes this option set can keep resident at worst.
+    /// Bytes this option set can keep **resident** at worst.
     ///
     /// Derived from the structures, not from an RSS reading, so the check is
     /// stable in CI:
@@ -166,13 +190,31 @@ impl ServerOptions {
     ///   indexes, runtime);
     /// * every connection's TLS state and reader window
     ///   ([`PER_CONNECTION_BYTES`]);
-    /// * the retained-response reservation ([`Self::resume_budget_bytes`]);
+    /// * retention's memory ceiling
+    ///   ([`MEMORY_RETENTION_BYTES`](MEMORY_RETENTION_BYTES)) — **not**
+    ///   [`Self::resume_budget_bytes`], which is disk;
     /// * the delta dictionary's **index** only. Its bodies are on disk and read
     ///   per request (`Dictionary::get` → `fs::read`), so the body budget is
     ///   deliberately absent from this sum;
     /// * one in-flight request's plaintext, bounded by
     ///   [`Self::max_request_bytes`] and shared with the upstream copy rather
     ///   than doubled.
+    ///
+    /// # Why the retained term is the memory ceiling, not the budget
+    ///
+    /// With a disk region (`-idem-dir`) a retained body is spooled as it is
+    /// produced and read back with `pread`, so its resident cost is the index
+    /// — a few hundred bytes per entry. Without one, retention falls back to
+    /// `BufferState::chunks` and the server clamps the budget to
+    /// [`MEMORY_RETENTION_BYTES`](MEMORY_RETENTION_BYTES) at startup.
+    /// Charging that ceiling here is the honest upper bound for **both**
+    /// deployments: it is what a memory-only server can hold, and a
+    /// disk-backed server holds less.
+    ///
+    /// Charging [`Self::resume_budget_bytes`] instead would be dishonest in
+    /// the other direction — it would let a *disk* setting appear to consume
+    /// the process target, which is exactly the confusion that made an 8 MiB
+    /// RAM reservation look like a ceiling on retained responses.
     ///
     /// It is a **derived** figure, matched to measurement in the module tests
     /// for the idle and per-connection terms; the in-flight term is the
@@ -182,8 +224,27 @@ impl ServerOptions {
         let connections = PER_CONNECTION_BYTES.saturating_mul(self.max_conns as u64);
         IDLE_BASE_BYTES
             .saturating_add(connections)
-            .saturating_add(self.resume_budget_bytes)
+            .saturating_add(MEMORY_RETENTION_BYTES)
             .saturating_add(self.max_request_bytes)
+    }
+
+    /// How much retention this deployment actually admits.
+    ///
+    /// The disk budget when a region is configured; the memory ceiling
+    /// otherwise. Callers pass the storage the deployment really has, so a
+    /// configuration cannot claim 64 MiB of disk retention while holding
+    /// bodies in RAM.
+    #[must_use]
+    pub fn retention_cap_bytes(&self, has_disk_region: bool) -> u64 {
+        if has_disk_region {
+            self.resume_budget_bytes
+        } else if self.resume_budget_bytes == 0 {
+            // `0` is "unbounded"; in memory-only mode that means unbounded
+            // RAM, which is not a configuration this server honours.
+            MEMORY_RETENTION_BYTES
+        } else {
+            self.resume_budget_bytes.min(MEMORY_RETENTION_BYTES)
+        }
     }
 
     /// `HELLO_ACK.resume_ttl_secs`.
@@ -282,7 +343,7 @@ mod tests {
     /// This fails on a *derived* sum rather than on a live RSS reading, so it
     /// cannot go flaky on a busy CI host, and it fails the moment a future
     /// change doubles the idle footprint, raises `max_conns`, or lets the
-    /// resume reservation creep back toward the Go server's 512 MiB.
+    /// retention reservation creep back toward a RAM budget.
     #[test]
     fn defaults_fit_the_memory_budget() {
         let opts = ServerOptions::default();
@@ -290,10 +351,10 @@ mod tests {
         assert!(
             peak <= MEMORY_BUDGET_BYTES,
             "defaults need {peak} bytes, over the {MEMORY_BUDGET_BYTES}-byte target \
-             (idle {} + {}×{PER_CONNECTION_BYTES} conns + {} retained + {} request)",
+             (idle {} + {}×{PER_CONNECTION_BYTES} conns + {} retention + {} request)",
             IDLE_BASE_BYTES,
             opts.max_conns,
-            opts.resume_budget_bytes,
+            MEMORY_RETENTION_BYTES,
             opts.max_request_bytes,
         );
     }
@@ -312,18 +373,50 @@ mod tests {
         );
     }
 
-    /// Raising either multiplier must break the gate, which is what makes the
-    /// gate meaningful rather than vacuous.
+    /// A **disk** budget must not be chargeable to RAM, and a RAM cap must
+    /// still be enforced when there is no region.
+    ///
+    /// The old shape of this test set `resume_budget_bytes = 512 MiB` and
+    /// expected the memory gate to reject it. That premise changed: 512 MiB is
+    /// a *disk* reservation now, read back with `pread`, so it legitimately
+    /// costs nothing in RSS. What must still be enforced is a deployment that
+    /// tries to hold that many bytes in RAM — which is what
+    /// `retention_cap_bytes(false)` clamps.
     #[test]
-    fn the_gate_rejects_the_go_servers_defaults() {
+    fn a_disk_budget_never_becomes_a_ram_reservation() {
         let go_shaped = ServerOptions {
             max_conns: 64,
             resume_budget_bytes: 512 << 20,
             ..ServerOptions::default()
         };
+        assert_eq!(
+            go_shaped.retention_cap_bytes(true),
+            512 << 20,
+            "with a disk region the configured disk budget is what applies"
+        );
+        assert_eq!(
+            go_shaped.retention_cap_bytes(false),
+            MEMORY_RETENTION_BYTES,
+            "without a disk region the cap must fall back to the RAM ceiling, \
+             not to the disk budget"
+        );
         assert!(
-            go_shaped.estimated_peak_bytes() > MEMORY_BUDGET_BYTES,
-            "the Go server's defaults must not pass the 64 MB gate"
+            go_shaped.estimated_peak_bytes() <= MEMORY_BUDGET_BYTES,
+            "a disk-only setting must not appear in the resident estimate"
+        );
+    }
+
+    /// Raising `max_conns` must break the gate once it goes far enough, which
+    /// is what makes the gate meaningful rather than vacuous.
+    #[test]
+    fn the_gate_rejects_an_absurd_connection_count() {
+        let absurd = ServerOptions {
+            max_conns: 4096,
+            ..ServerOptions::default()
+        };
+        assert!(
+            absurd.estimated_peak_bytes() > MEMORY_BUDGET_BYTES,
+            "4096 connections cannot fit the 64 MB target"
         );
     }
 

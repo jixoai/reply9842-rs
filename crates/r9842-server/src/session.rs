@@ -29,15 +29,15 @@ use r9842_wire::{
 use tokio::task::JoinHandle;
 
 use crate::Dictionary;
-use crate::UpstreamSet;
-use crate::stats::{RequestRecord, Stats};
 use crate::PumpRegistry;
-use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice};
+use crate::UpstreamSet;
+use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice, next_spilled_slice};
 use crate::error::WireError;
 use crate::framing::{
     BoxedStream, FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream,
 };
 use crate::options::ServerOptions;
+use crate::stats::{RequestRecord, Stats};
 use crate::upstream::{self, UpstreamRequest, UpstreamSettings};
 use crate::wirecodes;
 
@@ -270,28 +270,33 @@ impl Connection {
     /// Rebuilds a retained entry from the disk idempotency region.
     ///
     /// Called when a `RESUME` misses in memory — the usual case after a restart.
-    /// The body is read from disk and pushed back into a fresh
-    /// [`BufferState`], which then behaves exactly like a live entry: replay
-    /// from `from`, `COMPLETE` set because the persisted body was final.
+    /// The body is **not read**: only a descriptor is opened, and the writer
+    /// `pread`s it at the requested offset. Reading it into a `Vec` and pushing
+    /// it back into a `BufferState` was the other half of the memory hole this
+    /// change closes — a 16 MiB restart-resume cost 16 MiB of RSS, retained for
+    /// the whole TTL, with a comment calling it "cheap".
     ///
-    /// Returns `None` when no region is configured or the key is absent.
+    /// Returns the buffer and its retention handle so the caller can serve the
+    /// resume and track the deadline. The entry is **not** inserted into the
+    /// in-flight [`Store`]: that index bounds responses still being produced,
+    /// and this body is already complete and charged to the region's own
+    /// budget. Keeping it there would double-count the disk and, worse, invite
+    /// a later edit to put the bytes back in RAM.
     fn rehydrate_from_disk(&self, idem_key: &[u8; 32]) -> Option<Arc<Retained>> {
         let store = self.idem.as_ref()?;
-        let (meta, body) = store.get(idem_key)?;
-        let buffer = Arc::new(BufferState::new());
+        let (meta, spill) = store.open_body(idem_key)?;
+        let buffer = Arc::new(BufferState::spilled(Arc::new(spill)));
         let mut headers = Headers::new();
         for (name, value) in &meta.headers {
             headers.push(name, value);
         }
         buffer.set_head(meta.status, headers);
-        buffer.push(Bytes::from(body));
-        // The persisted entry is only written once the upstream finished, so
-        // it is complete by construction.
+        // The persisted body was complete by construction; publishing its
+        // length is what lets the writer read it (and a resume position below
+        // it) without a separate "is this complete?" flag.
+        buffer.publish_spilled(meta.body_len);
         buffer.finish();
-        let retained = Arc::new(Retained::new(Arc::clone(&buffer), self.options.resume_ttl));
-        // Put it back in memory so a second resume on this process is cheap.
-        self.store.insert(*idem_key, Arc::clone(&retained));
-        Some(retained)
+        Some(Arc::new(Retained::new(buffer, self.options.resume_ttl)))
     }
 
     /// Reads `HELLO`, validates it and answers `HELLO_ACK`.
@@ -519,19 +524,34 @@ impl Connection {
         // Retention decides the buffer's lifetime policy, so it must be known
         // before the buffer exists.
         //
-        // A retained response keeps every chunk: `RESUME` may replay any
-        // offset, and an append-only chunk list is the index that makes that a
-        // zero-copy slice. A non-retained response is a pure stream — nothing
-        // will ever ask for an earlier byte — so the writer releases chunks as
-        // it sends them and the resident set stays at one chunk, not the whole
-        // body. Without that split, a 32 MiB upstream body occupied 32 MiB of
-        // RAM even with `RESUME` off entirely.
+        // A retained response is immutable once written, so with a disk region
+        // its body is spooled as the pump produces it and read back with
+        // `pread`. That keeps the resident cost at the index instead of the
+        // body — the Owner's rule, "持久化后，后续就是流式读取而已". Without a
+        // region there is nothing to spool to, so retention falls back to
+        // keeping chunks in RAM, bounded by the clamped budget.
+        //
+        // A non-retained response is a pure stream: nothing will ever ask for
+        // an earlier byte, so the writer releases chunks as it sends them and
+        // the resident set stays at one chunk, not the whole body.
         let retains = self.options.features.contains(Feature::RESUME)
             && request.flags.contains(RequestFlags::RESUME_ENABLED);
-        let buffer = Arc::new(if retains {
-            BufferState::new()
-        } else {
-            BufferState::streaming()
+        let retention = match (retains, self.idem.as_ref()) {
+            (true, Some(region)) => Some(Arc::new(crate::spill::Retain::new(
+                Arc::clone(&self.store),
+                Arc::clone(region),
+                request.idem_key,
+            ))),
+            _ => None,
+        };
+        // Spooling can fail (a full disk, a bad directory); then the handle
+        // exists but has no file, and the body stays in RAM. `spill()` is the
+        // single source of truth for which mode this response is in.
+        let spilled = retention.as_ref().and_then(|retain| retain.spill());
+        let buffer = Arc::new(match (&retention, spilled) {
+            (_, Some(spill)) => BufferState::spilled(Arc::clone(&spill)),
+            _ if retains => BufferState::new(),
+            _ => BufferState::streaming(),
         });
         if retains {
             let retained = Arc::new(Retained::new(Arc::clone(&buffer), self.options.resume_ttl));
@@ -559,7 +579,9 @@ impl Connection {
         // request and the blocking write now share one buffer.
         if let Some(dictionary) = self.dictionary.as_ref().cloned() {
             let body = plaintext.clone();
-            drop(tokio::task::spawn_blocking(move || dictionary.insert(&body)));
+            drop(tokio::task::spawn_blocking(move || {
+                dictionary.insert(&body)
+            }));
         }
 
         let upstream_request = UpstreamRequest {
@@ -707,23 +729,14 @@ impl Connection {
             return FrameAction::Stop;
         }
 
-        // A retained response is written to the disk region when the upstream
-        // finishes — that is the only moment the whole plaintext exists. A
-        // missing region degrades to memory-only retention, which is the
-        // behaviour before P0-1.
-        let retain_plan = match (retains, self.idem.as_ref()) {
-            (true, Some(store)) => Some(crate::idem::RetainPlan::new(
-                Arc::clone(store),
-                request.idem_key,
-            )),
-            _ => None,
-        };
-        let pump =
-            tokio::spawn(response.pump(
-                Arc::clone(&buffer),
-                self.options.upstream_idle_timeout,
-                retain_plan,
-            ));
+        // The pump owns the retention handle: it decides where each chunk goes
+        // and commits the finished body. A response with no region retains in
+        // memory, which is the behaviour before the spool existed.
+        let pump = tokio::spawn(response.pump(
+            Arc::clone(&buffer),
+            self.options.upstream_idle_timeout,
+            retention,
+        ));
         let retained_entry = self.store.get_live(&request.idem_key, Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let writer = tokio::spawn(stream_frames(FrameSink {
@@ -812,11 +825,12 @@ impl Connection {
             }
         }
 
-        // Memory first: an entry still retained by this process is the
+        // Memory first: an entry still being produced by this process is the
         // cheapest hit. A restart empties memory, so fall back to the disk
-        // region — that is what makes a blue-green handover resumable.
-        let memory_hit = self.store.get_live(&resume.idem_key, Instant::now());
-        let retained = match memory_hit {
+        // region — that is what makes a blue-green handover resumable. The
+        // rehydrated entry is **not** inserted into the in-flight store: its
+        // body is already committed and charged to the region.
+        let retained = match self.store.get_live(&resume.idem_key, Instant::now()) {
             Some(retained) => retained,
             None => match self.rehydrate_from_disk(&resume.idem_key) {
                 Some(retained) => retained,
@@ -825,6 +839,7 @@ impl Connection {
         };
 
         let state = Arc::clone(&retained.buffer);
+        let spilled = state.spill();
         let (status, headers, total, done, canceled) = {
             let inner = state.lock();
             (
@@ -845,7 +860,11 @@ impl Connection {
         };
 
         retained.extend(self.options.resume_ttl);
-        self.store.insert(resume.idem_key, Arc::clone(&retained));
+        // An entry this process is still producing stays charged; a rehydrated
+        // one is already the region's.
+        if !spilled.as_ref().is_some_and(|spill| spill.is_committed()) {
+            self.store.insert(resume.idem_key, Arc::clone(&retained));
+        }
 
         let mut info_flags = ResumeInfoFlags::NONE;
         if done {
@@ -871,9 +890,19 @@ impl Connection {
             return FrameAction::Stop;
         }
 
-        let cursor = {
-            let inner = state.lock();
-            Cursor::from_offset(&inner.chunks, resume.from)
+        // The replay position. A spilled entry has an empty chunk list, so
+        // this is the **byte offset** `resume.from` and nothing else: deriving
+        // an index by walking an empty list would silently answer 0 and
+        // resend the whole body from the start.
+        let cursor = match &spilled {
+            Some(_) => Cursor {
+                offset: resume.from,
+                ..Cursor::default()
+            },
+            None => {
+                let inner = state.lock();
+                Cursor::from_offset(&inner.chunks, resume.from)
+            }
         };
         let stop = Arc::new(AtomicBool::new(false));
         let writer = tokio::spawn(stream_frames(FrameSink {
@@ -1144,6 +1173,11 @@ struct FrameSink {
 ///
 /// Ends silently when the client goes away, and reports a pump failure as a
 /// request-level `ERROR`.
+///
+/// One loop serves both body homes. A resident body is sliced from
+/// `chunks`; a spilled body is `pread` from its file at the cursor's byte
+/// offset. The two share the cursor's `offset`, which is what makes a resume
+/// position mean the same thing in both modes.
 async fn stream_frames(sink: FrameSink) {
     // Split the sink into its long-lived handles and the two pieces the loop
     // mutates; keeping them separate lets the borrow checker see that the
@@ -1159,6 +1193,7 @@ async fn stream_frames(sink: FrameSink) {
         mut record,
     } = sink;
     let mut cursor = cursor;
+    let spilled = buffer.spill();
     let mut changed = buffer.subscribe();
     loop {
         // Checked between frames only: aborting inside a write would corrupt
@@ -1166,24 +1201,8 @@ async fn stream_frames(sink: FrameSink) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let (slices, done, error, canceled, total) = {
-            let inner = buffer.lock();
-            let mut slices = Vec::new();
-            while let Some(data) = next_slice(&inner.chunks, &mut cursor, MAX_CHUNK_DATA) {
-                slices.push(data);
-                if slices.len() >= 16 {
-                    // Bound the work done under the lock.
-                    break;
-                }
-            }
-            (
-                slices,
-                inner.done,
-                inner.error.clone(),
-                inner.canceled,
-                inner.total,
-            )
-        };
+        let (slices, done, error, canceled, total) =
+            read_next(&buffer, spilled.as_ref(), &mut cursor);
 
         if !slices.is_empty() {
             ticker.tick();
@@ -1245,6 +1264,67 @@ async fn stream_frames(sink: FrameSink) {
             return;
         }
     }
+}
+
+/// Reads the next slices plus the state the writer needs.
+///
+/// Split out of [`stream_frames`] because the spilled branch cannot hold the
+/// buffer's lock across its `pread` (`docs/concurrency-invariants.md` I1): it
+/// snapshots the state, releases, reads, and reports a short read as a pump
+/// error rather than as a gap.
+///
+/// Returns `(slices, done, error, canceled, total)`. A read failure on the
+/// spilled path yields a `PumpError` and no slices, which the caller reports
+/// as one `ERROR` — a body that cannot be read must not be silently truncated.
+fn read_next(
+    buffer: &BufferState,
+    spill: Option<&std::sync::Arc<crate::spill::SpillFile>>,
+    cursor: &mut Cursor,
+) -> (
+    Vec<Bytes>,
+    bool,
+    Option<crate::buffer::PumpError>,
+    bool,
+    u64,
+) {
+    let (done, canceled, total, error) = {
+        let inner = buffer.lock();
+        (inner.done, inner.canceled, inner.total, inner.error.clone())
+    };
+    let Some(spill) = spill else {
+        let inner = buffer.lock();
+        let mut slices = Vec::new();
+        while let Some(data) = next_slice(&inner.chunks, cursor, MAX_CHUNK_DATA) {
+            slices.push(data);
+            if slices.len() >= 16 {
+                // Bound the work done under the lock.
+                break;
+            }
+        }
+        return (slices, done, error, canceled, total);
+    };
+
+    // Spilled: read at the cursor's offset with no lock held. `total` is the
+    // published length, so this can never return bytes the pump has written
+    // but not yet made visible.
+    if error.is_some() || canceled {
+        return (Vec::new(), done, error, canceled, total);
+    }
+    let mut slices = Vec::new();
+    while slices.len() < 16 {
+        match next_spilled_slice(spill, cursor, MAX_CHUNK_DATA, total) {
+            Ok(Some(data)) => slices.push(data),
+            Ok(None) => break,
+            Err(detail) => {
+                let failure = crate::buffer::PumpError {
+                    code: wirecodes::INTEGRITY_MISMATCH,
+                    message: format!("the retained body could not be read back: {detail}"),
+                };
+                return (Vec::new(), true, Some(failure), canceled, total);
+            }
+        }
+    }
+    (slices, done, error, canceled, total)
 }
 
 /// Reads the leading `u64` of a payload, used for diagnostics only.
@@ -1354,26 +1434,21 @@ fn decode_limit_error(error: &r9842_codec::Error) -> WireError {
 }
 
 /// Decodes a request body to plaintext, stopping at `limits.max_output_bytes`.
-fn decode_body(
-    request: &Request,
-    limits: &r9842_codec::DecodeLimits,
-) -> Result<Bytes, WireError> {
+fn decode_body(request: &Request, limits: &r9842_codec::DecodeLimits) -> Result<Bytes, WireError> {
     match request.encoding {
         RequestEncoding::Identity => Ok(request.body.clone()),
-        RequestEncoding::Zstd => {
-            r9842_codec::decompress_with_limits(&request.body, limits)
-                .map(Bytes::from)
-                .map_err(|error| {
-                    if is_limit_violation(&error) {
-                        decode_limit_error(&error)
-                    } else {
-                        WireError::new(
-                            wirecodes::INTEGRITY_MISMATCH,
-                            format!("invalid zstd body: {error}"),
-                        )
-                    }
-                })
-        }
+        RequestEncoding::Zstd => r9842_codec::decompress_with_limits(&request.body, limits)
+            .map(Bytes::from)
+            .map_err(|error| {
+                if is_limit_violation(&error) {
+                    decode_limit_error(&error)
+                } else {
+                    WireError::new(
+                        wirecodes::INTEGRITY_MISMATCH,
+                        format!("invalid zstd body: {error}"),
+                    )
+                }
+            }),
         // `RequestEncoding` is `#[non_exhaustive]`: a future encoding is one
         // this server cannot decode.
         _ => Err(WireError::new(
