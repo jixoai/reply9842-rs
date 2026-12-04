@@ -47,6 +47,7 @@ mod error;
 mod framing;
 mod options;
 mod session;
+pub mod stats;
 mod upstream;
 mod wirecodes;
 
@@ -66,12 +67,16 @@ use tokio::task::{JoinHandle, JoinSet};
 pub use dictionary::Dictionary;
 pub use error::{Error, Result};
 pub use options::{DEFAULT_MAX_CONNS, DEFAULT_SERVER_NAME, ServerOptions, parse_feature_list};
+pub use stats::{RequestRecord, Snapshot, Stats};
 pub use upstream::UpstreamBase;
 
 use buffer::Store;
 
 /// Deadline for the accept loop to stop after a shutdown signal.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often `server-stats.json` is rewritten.
+const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Upstream pumps that outlived their connection, so shutdown can stop them.
 ///
@@ -137,6 +142,8 @@ struct ServerState {
     /// Delta bases. `None` disables the delta layer entirely (every dcz2
     /// request is answered with `DELTA_MISS`).
     dictionary: Option<Arc<Dictionary>>,
+    /// Per-request log and counters. Always present; a null sink in tests.
+    stats: Arc<Stats>,
 }
 
 /// How to start a server: TLS material, upstream and the delta dictionary.
@@ -151,6 +158,8 @@ pub struct ServerConfig {
     pub options: ServerOptions,
     /// Content-addressed delta dictionary, or `None` to disable delta.
     pub dictionary: Option<Arc<Dictionary>>,
+    /// Request log and counters. Use [`Stats::null`] to discard both.
+    pub stats: Arc<Stats>,
 }
 
 /// A running relay server.
@@ -188,8 +197,32 @@ impl RelayServer {
             upstream,
             pumps: Arc::clone(&pumps),
             dictionary: config.dictionary,
+            stats: Arc::clone(&config.stats),
         });
         let (shutdown, receiver) = watch::channel(false);
+        // Periodic stats snapshot, the same shape the Go server rewrites for
+        // its dashboard. Written every 10 s rather than per request: a rewrite
+        // is an open+rename, which must not ride on the request path.
+        {
+            let stats = Arc::clone(&state.stats);
+            let mut ticker = shutdown.subscribe();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(STATS_FLUSH_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            let _ = stats.flush_stats();
+                        }
+                        changed = ticker.changed() => {
+                            if changed.is_err() || *ticker.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let task = tokio::spawn(accept_loop(listener, acceptor, state, receiver));
 
         Ok(ServerHandle {
@@ -305,6 +338,7 @@ async fn accept_loop(
                         Arc::clone(&state.upstream),
                         Arc::clone(&state.pumps),
                         state.dictionary.clone(),
+                        Arc::clone(&state.stats),
                     )
                     .await;
                 });

@@ -132,6 +132,7 @@ where
             upstream_base: format!("http://{}", upstream.addr),
             options,
             dictionary,
+            stats: std::sync::Arc::new(r9842_server::Stats::null()),
         },
     )
     .await
@@ -521,6 +522,7 @@ pub async fn start_slow_fixture(
             upstream_base: format!("http://{}", upstream.addr),
             options,
             dictionary: None,
+            stats: std::sync::Arc::new(r9842_server::Stats::null()),
         },
     )
     .await

@@ -35,6 +35,10 @@ pub struct Options {
     pub dict_bytes: u64,
     /// Maximum simultaneous connections.
     pub max_conns: usize,
+    /// Per-request JSONL log path; `None` disables the log.
+    pub log_path: Option<PathBuf>,
+    /// Periodic stats snapshot path; `None` disables it.
+    pub stats_path: Option<PathBuf>,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
@@ -94,6 +98,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             .map_err(|error| format!("-dict-mb must be a number: {error}"))?,
         None => DEFAULT_DICT_MB,
     };
+    let log_path = flags.remove("log").map(PathBuf::from);
+    let stats_path = flags.remove("stats").map(PathBuf::from);
     let max_conns = match flags.remove("max-conns") {
         Some(value) => value
             .parse::<usize>()
@@ -118,6 +124,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         dict_dir,
         dict_bytes: dict_mb.saturating_mul(1024 * 1024),
         max_conns,
+        log_path,
+        stats_path,
     })
 }
 
@@ -130,6 +138,8 @@ fn usage() -> String {
     out.push_str("  -dict-dir DIR    dictionary bodies root (default /var/lib/reply9842/dicts)\n");
     out.push_str("  -dict-mb N       dictionary budget in MB (default 256)\n");
     out.push_str("  -max-conns N     concurrent connection cap (default 64)\n");
+    out.push_str("  -log PATH        per-request JSONL log (default off)\n");
+    out.push_str("  -stats PATH      periodic stats snapshot (default off)\n");
     out
 }
 
@@ -160,6 +170,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let dictionary_len = dictionary.len();
     let dictionary_bytes = dictionary.bytes();
 
+    let stats_path = options.stats_path.clone();
+    let log_path = options.log_path.clone();
+    let stats = Arc::new(
+        crate::Stats::open(log_path.as_deref(), stats_path)
+            .map_err(|error| format!("cannot open the request log: {error}"))?,
+    );
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -178,6 +195,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 upstream_base: options.upstream.clone(),
                 options: server_options,
                 dictionary: Some(Arc::new(dictionary)),
+                stats,
             },
         )
         .await

@@ -1,0 +1,498 @@
+//! Per-request logging and process-level statistics.
+//!
+//! # Why this exists
+//!
+//! The Go server writes two files that every operational decision depends on:
+//!
+//! * `server.jsonl` — one line per request (`t`, `status`, `enc`, `up_raw`,
+//!   `up_wire`, `down_raw`, `down_wire`, `ms_total`, …). Every status
+//!   distribution and delta hit-rate number in the migration notes came from
+//!   this file.
+//! * `server-stats.json` — a periodically rewritten snapshot (request counts,
+//!   bytes, uptime) that a dashboard or `curl` can poll.
+//!
+//! Without an equivalent the Rust server is unobservable: there would be no way
+//! to tell a `DELTA_MISS` storm from a healthy run, or to compare against the
+//! Go deployment during a side-by-side rollout.
+//!
+//! # Field compatibility
+//!
+//! The JSON keys deliberately mirror the Go log (`t` not `ts`, `enc` not
+//! `encoding`, `ms_total`, `up_raw`/`up_wire`, `down_raw`/`down_wire`) so the
+//! existing analysis scripts and my own inspection one-liners keep working
+//! against either implementation during the rollout.
+//!
+//! # Locking
+//!
+//! One `Mutex` guards the counters and the file sink. Nothing inside the
+//! critical section does blocking IO beyond a `write_all` on an already-open
+//! file; the line is formatted (allocated) **before** taking the lock so a long
+//! body never lengthens the critical section. This follows the invariant that
+//! cost the Go server three production incidents: no unbounded work (IO, O(n)
+//! scans) under a lock that the request path also takes.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// One finished request.
+///
+/// Built by the session after the response ends (or fails), then handed to
+/// [`Stats::record`]. All sizes are bytes; all times milliseconds unless the
+/// field says otherwise.
+#[derive(Debug, Clone, Default)]
+pub struct RequestRecord {
+    /// HTTP method, e.g. `POST`.
+    pub method: String,
+    /// Request path including the query string.
+    pub path: String,
+    /// Upstream status code; `0` when the request never got a head.
+    pub status: u16,
+    /// Wire encoding of the uplink: `identity`, `zstd`, `dcz2`.
+    pub enc: &'static str,
+    /// True when the server resolved the client's delta base.
+    pub base_hit: bool,
+    /// Plaintext request bytes.
+    pub up_raw: u64,
+    /// Request bytes actually received on the wire.
+    pub up_wire: u64,
+    /// Plaintext response bytes.
+    pub down_raw: u64,
+    /// Response bytes actually sent on the wire.
+    pub down_wire: u64,
+    /// Total wall time from request start to response end.
+    pub ms_total: u64,
+    /// Time spent waiting for the upstream head.
+    pub ms_upstream: u64,
+    /// Transport label: `tcp` or `quic`.
+    pub transport: &'static str,
+    /// Failure text; empty on success.
+    pub err: String,
+}
+
+/// Append-only JSONL log plus running counters.
+///
+/// `None` for the paths disables the corresponding output, which is what the
+/// tests use to keep them quiet.
+#[derive(Debug)]
+pub struct Stats {
+    started: Instant,
+    started_unix: u64,
+    /// `None` when no log path was configured.
+    log: Option<Mutex<File>>,
+    counters: Counters,
+    stats_path: Option<PathBuf>,
+}
+
+/// Process-wide monotonically growing totals.
+///
+/// Atomics rather than the log's mutex: a poller reading `snapshot()` must not
+/// wait behind a request that is writing its log line.
+#[derive(Debug, Default)]
+struct Counters {
+    requests: AtomicU64,
+    ok: AtomicU64,
+    failed: AtomicU64,
+    delta_hits: AtomicU64,
+    delta_misses: AtomicU64,
+    up_raw: AtomicU64,
+    up_wire: AtomicU64,
+    down_raw: AtomicU64,
+    down_wire: AtomicU64,
+}
+
+/// A point-in-time view of [`Counters`], for `server-stats.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Seconds since the server started.
+    pub uptime_secs: u64,
+    /// Total finished requests.
+    pub requests: u64,
+    /// Requests whose upstream status was 2xx.
+    pub ok: u64,
+    /// Everything else, including transport failures.
+    pub failed: u64,
+    /// Requests whose delta base resolved.
+    pub delta_hits: u64,
+    /// Requests that had to be answered with `DELTA_MISS`.
+    pub delta_misses: u64,
+    /// Plaintext uplink bytes.
+    pub up_raw: u64,
+    /// Uplink bytes on the wire.
+    pub up_wire: u64,
+    /// Plaintext downlink bytes.
+    pub down_raw: u64,
+    /// Downlink bytes on the wire.
+    pub down_wire: u64,
+}
+
+impl Stats {
+    /// Opens `log_path` for appending and records the start time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the IO error when the log file cannot be created or opened.
+    pub fn open(log_path: Option<&Path>, stats_path: Option<PathBuf>) -> std::io::Result<Self> {
+        let log = match log_path {
+            Some(path) => Some(Mutex::new(
+                OpenOptions::new().create(true).append(true).open(path)?,
+            )),
+            None => None,
+        };
+        Ok(Self {
+            started: Instant::now(),
+            started_unix: unix_secs(),
+            log,
+            counters: Counters::default(),
+            stats_path,
+        })
+    }
+
+    /// A stats sink that writes nothing (tests).
+    #[must_use]
+    pub fn null() -> Self {
+        Self {
+            started: Instant::now(),
+            started_unix: unix_secs(),
+            log: None,
+            counters: Counters::default(),
+            stats_path: None,
+        }
+    }
+
+    /// Records one finished request.
+    ///
+    /// The JSON line is formatted before the lock is taken, so the critical
+    /// section is one `write_all` on an open file.
+    pub fn record(&self, record: &RequestRecord) {
+        // Counters first: they are what `snapshot()` serves, and they must be
+        // visible even when no log file is configured.
+        self.counters.requests.fetch_add(1, Ordering::Relaxed);
+        if record.status != 0 && (200..300).contains(&record.status) {
+            self.counters.ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        if record.enc == "dcz2" {
+            if record.base_hit {
+                self.counters.delta_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.counters.delta_misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.counters.up_raw.fetch_add(record.up_raw, Ordering::Relaxed);
+        self.counters.up_wire.fetch_add(record.up_wire, Ordering::Relaxed);
+        self.counters
+            .down_raw
+            .fetch_add(record.down_raw, Ordering::Relaxed);
+        self.counters
+            .down_wire
+            .fetch_add(record.down_wire, Ordering::Relaxed);
+
+        let Some(log) = self.log.as_ref() else {
+            return;
+        };
+        let line = format_line(record);
+        if let Ok(mut file) = log.lock() {
+            // A failed append must not fail the request: the response has
+            // already been sent. Losing one log line is acceptable; panicking
+            // or aborting here is not.
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// Current counters.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            uptime_secs: self.started.elapsed().as_secs(),
+            requests: self.counters.requests.load(Ordering::Relaxed),
+            ok: self.counters.ok.load(Ordering::Relaxed),
+            failed: self.counters.failed.load(Ordering::Relaxed),
+            delta_hits: self.counters.delta_hits.load(Ordering::Relaxed),
+            delta_misses: self.counters.delta_misses.load(Ordering::Relaxed),
+            up_raw: self.counters.up_raw.load(Ordering::Relaxed),
+            up_wire: self.counters.up_wire.load(Ordering::Relaxed),
+            down_raw: self.counters.down_raw.load(Ordering::Relaxed),
+            down_wire: self.counters.down_wire.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Rewrites the stats file with a fresh snapshot.
+    ///
+    /// Called periodically, not per request: rewriting a small file on every
+    /// request would be one extra `open`+`rename` per request, which is exactly
+    /// the kind of IO the request path must not do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the IO error when the file cannot be written.
+    pub fn flush_stats(&self) -> std::io::Result<()> {
+        let Some(path) = self.stats_path.as_ref() else {
+            return Ok(());
+        };
+        let snapshot = self.snapshot();
+        let body = format_snapshot(&snapshot, self.started_unix);
+        // Write through a temp file so a reader never sees a half-written
+        // snapshot.
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, body)?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// ISO-8601 UTC timestamp with millisecond precision, matching the Go log.
+fn timestamp_ms() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let millis = now.subsec_millis();
+
+    // Convert to a civil UTC date without pulling in a date library: the Go
+    // log's `t` field is only ever read by humans and `jq`, and `@epoch`
+    // arithmetic in `jq` works on this format too.
+    let days = secs / 86_400;
+    let time_secs = secs % 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        time_secs / 3600,
+        (time_secs % 3600) / 60,
+        time_secs % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`, valid for the whole proleptic calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Escapes a string for JSON.
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One JSONL line. Keys match the Go server's log exactly.
+fn format_line(record: &RequestRecord) -> String {
+    let mut line = String::with_capacity(320);
+    line.push('{');
+    line.push_str("\"t\":");
+    line.push_str(&json_string(&timestamp_ms()));
+    line.push_str(",\"method\":");
+    line.push_str(&json_string(&record.method));
+    line.push_str(",\"path\":");
+    line.push_str(&json_string(&record.path));
+    line.push_str(&format!(",\"status\":{}", record.status));
+    line.push_str(",\"enc\":");
+    line.push_str(&json_string(record.enc));
+    line.push_str(&format!(",\"base_hit\":{}", record.base_hit));
+    line.push_str(&format!(",\"up_raw\":{}", record.up_raw));
+    line.push_str(&format!(",\"up_wire\":{}", record.up_wire));
+    line.push_str(&format!(",\"down_raw\":{}", record.down_raw));
+    line.push_str(&format!(",\"down_wire\":{}", record.down_wire));
+    line.push_str(&format!(",\"ms_total\":{}", record.ms_total));
+    line.push_str(&format!(",\"ms_upstream\":{}", record.ms_upstream));
+    line.push_str(",\"transport\":");
+    line.push_str(&json_string(record.transport));
+    if !record.err.is_empty() {
+        line.push_str(",\"err\":");
+        line.push_str(&json_string(&record.err));
+    }
+    line.push_str("}\n");
+    line
+}
+
+/// The `server-stats.json` body, mirroring the Go server's shape.
+fn format_snapshot(snapshot: &Snapshot, started_unix: u64) -> String {
+    let mut body = String::with_capacity(400);
+    body.push_str("{\n");
+    body.push_str(&format!("  \"started_unix\": {started_unix},\n"));
+    body.push_str(&format!("  \"uptime_secs\": {},\n", snapshot.uptime_secs));
+    body.push_str(&format!("  \"requests\": {},\n", snapshot.requests));
+    body.push_str(&format!("  \"ok\": {},\n", snapshot.ok));
+    body.push_str(&format!("  \"failed\": {},\n", snapshot.failed));
+    body.push_str(&format!("  \"delta_hits\": {},\n", snapshot.delta_hits));
+    body.push_str(&format!(
+        "  \"delta_misses\": {},\n",
+        snapshot.delta_misses
+    ));
+    body.push_str(&format!("  \"up_raw\": {},\n", snapshot.up_raw));
+    body.push_str(&format!("  \"up_wire\": {},\n", snapshot.up_wire));
+    body.push_str(&format!("  \"down_raw\": {},\n", snapshot.down_raw));
+    body.push_str(&format!("  \"down_wire\": {}\n", snapshot.down_wire));
+    body.push_str("}\n");
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(status: u16, enc: &'static str, base_hit: bool) -> RequestRecord {
+        RequestRecord {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            status,
+            enc,
+            base_hit,
+            up_raw: 100,
+            up_wire: 40,
+            down_raw: 200,
+            down_wire: 200,
+            ms_total: 5,
+            ms_upstream: 4,
+            transport: "tcp",
+            err: String::new(),
+        }
+    }
+
+    #[test]
+    fn counters_split_ok_and_failed_on_status() {
+        let stats = Stats::null();
+        stats.record(&record(200, "identity", false));
+        stats.record(&record(404, "identity", false));
+        stats.record(&record(0, "identity", false));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 3);
+        assert_eq!(snapshot.ok, 1, "only 2xx counts as ok");
+        assert_eq!(snapshot.failed, 2, "4xx and a transport failure are failed");
+    }
+
+    #[test]
+    fn delta_hits_and_misses_only_count_dcz2() {
+        let stats = Stats::null();
+        stats.record(&record(200, "dcz2", true));
+        stats.record(&record(200, "dcz2", false));
+        // An identity request is neither a hit nor a miss, even though
+        // `base_hit` is false.
+        stats.record(&record(200, "identity", false));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.delta_hits, 1);
+        assert_eq!(snapshot.delta_misses, 1);
+    }
+
+    #[test]
+    fn byte_totals_accumulate() {
+        let stats = Stats::null();
+        stats.record(&record(200, "dcz2", true));
+        stats.record(&record(200, "dcz2", true));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.up_raw, 200);
+        assert_eq!(snapshot.up_wire, 80);
+        assert_eq!(snapshot.down_raw, 400);
+        assert_eq!(snapshot.down_wire, 400);
+    }
+
+    #[test]
+    fn the_log_line_uses_the_go_field_names() {
+        // The keys are the contract: every analysis script in the migration
+        // notes reads `t`/`enc`/`ms_total`, not `ts`/`encoding`/`duration`.
+        let line = format_line(&record(200, "dcz2", true));
+        for key in [
+            "\"t\":", "\"method\":", "\"path\":", "\"status\":", "\"enc\":",
+            "\"base_hit\":", "\"up_raw\":", "\"up_wire\":", "\"down_raw\":",
+            "\"down_wire\":", "\"ms_total\":", "\"ms_upstream\":", "\"transport\":",
+        ] {
+            assert!(line.contains(key), "missing {key} in {line}");
+        }
+        assert!(!line.contains("\"err\""), "no err field on success");
+        assert!(line.ends_with("}\n"), "each record is one terminated line");
+    }
+
+    #[test]
+    fn an_error_record_carries_err() {
+        let mut rec = record(0, "identity", false);
+        rec.err = "upstream reset".to_owned();
+        let line = format_line(&rec);
+        assert!(line.contains("\"err\":\"upstream reset\""), "{line}");
+    }
+
+    #[test]
+    fn a_log_file_gets_one_line_per_record() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("server.jsonl");
+        let stats = Stats::open(Some(&path), None).expect("open");
+        stats.record(&record(200, "dcz2", true));
+        stats.record(&record(500, "identity", false));
+        let body = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per record: {body}");
+        assert!(lines[1].contains("\"status\":500"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn stats_file_is_written_atomically() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("server-stats.json");
+        let stats = Stats::open(None, Some(path.clone())).expect("open");
+        stats.record(&record(200, "dcz2", true));
+        stats.flush_stats().expect("flush");
+        let body = std::fs::read_to_string(&path).expect("read");
+        assert!(body.contains("\"requests\": 1"), "{body}");
+        // The temp file must not survive the rename.
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn timestamps_are_iso_utc_with_milliseconds() {
+        let stamp = timestamp_ms();
+        // 2026-12-04T08:00:00.000Z
+        assert_eq!(stamp.len(), 24, "{stamp}");
+        assert!(stamp.ends_with('Z'), "{stamp}");
+        assert!(stamp.contains('T'), "{stamp}");
+    }
+
+    #[test]
+    fn civil_dates_are_correct_at_known_points() {
+        // 1970-01-01 is day 0, 2000-03-01 is a leap-year boundary day.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // Day numbers verified with `date -j`/Python, not by hand:
+        //   1970-01-01 → 0, 2000-01-01 → 10957, 2026-01-01 → 20454.
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn json_strings_escape_control_characters() {
+        assert_eq!(json_string("a\"b"), "\"a\\\"b\"");
+        assert_eq!(json_string("a\nb"), "\"a\\nb\"");
+        assert_eq!(json_string("a\u{1}b"), "\"a\\u0001b\"");
+    }
+}

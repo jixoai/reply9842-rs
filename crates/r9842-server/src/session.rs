@@ -30,6 +30,7 @@ use r9842_wire::{
 use tokio::task::JoinHandle;
 
 use crate::Dictionary;
+use crate::stats::{RequestRecord, Stats};
 use crate::PumpRegistry;
 use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice};
 use crate::error::WireError;
@@ -118,6 +119,8 @@ pub(crate) struct Connection {
     /// Delta bases. `None` disables the delta layer: every dcz2 request is
     /// answered with `DELTA_MISS`.
     dictionary: Option<Arc<Dictionary>>,
+    /// Per-request log and counters.
+    stats: Arc<Stats>,
     active: Option<Active>,
     /// Set when the peer must not be written to again.
     peer_gone: bool,
@@ -132,6 +135,7 @@ impl Connection {
         upstream: Arc<UpstreamBase>,
         pumps: Arc<PumpRegistry>,
         dictionary: Option<Arc<Dictionary>>,
+        stats: Arc<Stats>,
     ) -> ServeOutcome {
         let (reader, writer) = split_stream(stream, options.decode_limits(), WRITE_TIMEOUT);
         let mut connection = Self {
@@ -142,6 +146,7 @@ impl Connection {
             upstream,
             pumps,
             dictionary,
+            stats,
             active: None,
             peer_gone: false,
         };
@@ -314,6 +319,7 @@ impl Connection {
     }
 
     async fn on_request(&mut self, frame: Frame) -> FrameAction {
+        let started = Instant::now();
         let request = match Request::from_frame_with_limits(&frame, &self.options.decode_limits()) {
             Ok(request) => request,
             Err(error) => return self.reject_request(&frame, &error).await,
@@ -416,6 +422,10 @@ impl Connection {
         } else {
             self.store.remove(&request.idem_key);
         }
+
+        // Capture the plaintext length before `plaintext` is moved into the
+        // upstream request; the log line needs it.
+        let plaintext_len = plaintext.len();
 
         // Retain this plaintext as a future delta base.
         //
@@ -526,6 +536,31 @@ impl Connection {
         let Some(response) = response else {
             return FrameAction::Continue;
         };
+
+        // Record the exchange now that the status is known. `down_raw` is the
+        // bytes produced so far; the pump keeps appending afterwards, so this
+        // is a lower bound for a streamed body — the same way the Go server
+        // logs the head-time figure and lets `server-stats.json` carry the
+        // totals.
+        self.stats.record(&RequestRecord {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status: response.status,
+            enc: match request.encoding {
+                RequestEncoding::Dcz2 => "dcz2",
+                RequestEncoding::Zstd => "zstd",
+                _ => "identity",
+            },
+            base_hit: request.encoding == RequestEncoding::Dcz2,
+            up_raw: plaintext_len as u64,
+            up_wire: request.body.len() as u64,
+            down_raw: 0,
+            down_wire: 0,
+            ms_total: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            ms_upstream: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            transport: "tcp",
+            err: String::new(),
+        });
 
         let head = ResponseHead {
             request_id: request.request_id,
