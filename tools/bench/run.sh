@@ -109,7 +109,16 @@ fi
 SRV_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 HEALTH_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 SPOOL="$OUT/spool"; mkdir -p "$SPOOL"
-if [[ "$SERVER_KIND" == "testserver" ]]; then
+DICTS="$OUT/dicts"; mkdir -p "$DICTS"
+if [[ "$SERVER_KIND" == "rust-server" ]]; then
+  # 生产版 Rust 服务端：有字典，所以 delta 能真正命中。
+  # 这是第一个「Rust 客户端 ↔ Rust 服务端」可以跑出真实 delta 数字的组合。
+  "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
+    -upstream "http://127.0.0.1:$UP_PORT" \
+    -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
+    -dict-dir "$DICTS" -dict-mb 256 -max-conns 64 \
+    > "$OUT/server.log" 2>&1 &
+elif [[ "$SERVER_KIND" == "testserver" ]]; then
   "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
     -upstream "http://127.0.0.1:$UP_PORT" \
     -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \

@@ -93,9 +93,10 @@ exec $DOCKER run --rm \
     # Rust binaries (release: the benchmark measures steady-state, and a debug
       # build would spend its time in bounds checks rather than in the tunnel).
     echo "building r9842 rust binaries ..."
-    cargo build --release -q -p r9842-cli -p r9842-testserver
+    cargo build --release -q -p r9842-cli -p r9842-testserver -p r9842-server
     cp /tmp/target/release/r9842 /tmp/bin/r9842
     cp /tmp/target/release/r9842-testserver /tmp/bin/r9842-testserver
+    cp /tmp/target/release/r9842-server /tmp/bin/r9842-server
 
     # Go reference binaries (linux/arm64 build inside the container).
     # 注意 cmd 路径：server 在 ./cmd/server，客户端在 ./cmd/cli
@@ -149,6 +150,7 @@ exec $DOCKER run --rm \
       done
       case "$SERVER_KIND" in
         go) SERVER_BIN=/tmp/bin/reply9842-server ;;
+        rust-server) SERVER_BIN=/tmp/bin/r9842-server ;;
         *) SERVER_BIN=/tmp/bin/r9842-testserver ;;
       esac
     fi
