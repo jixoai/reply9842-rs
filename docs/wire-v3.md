@@ -359,14 +359,35 @@ Additional requirements:
   payload (40 bytes with no zstd frame), a truncated frame, or concatenated
   frames are invalid.
 - The zstd frame MUST have `Dict_ID_flag=0` and `Content_Checksum_flag=1`.
-- Decoders MUST enforce a window log ≤ 27 (128 MiB) and an output limit of
-  32 MiB (or the negotiated `max_request_bytes` / `body_len`, whichever is
-  smaller). Exceeding either limit is `1006 FRAME_TOO_LARGE`; corrupt or
-  non-conforming frames are `1011 INTEGRITY_MISMATCH`.
+- Request decoders MUST enforce a window log ≤ `min(27, max(23, ceil(log2 U)))`,
+  where `U` is the effective output limit in bytes: 32 MiB or the negotiated
+  `max_request_bytes`, whichever is smaller. The bound tracks `U` instead of
+  sitting at the protocol maximum because a window log is a per-level encoder
+  parameter, not a function of body size: at level 19, a dictionary of 256 KiB
+  or more already declares window log 23, even when the encoded payload is only
+  a few hundred bytes. A cap derived only from `U` would reject frames this
+  profile's own encoder produces, so 23 is the floor.
+- Response decoders MUST enforce a window log ≤ 27 (128 MiB).
+- Decoders MUST enforce an output limit of 32 MiB (or the negotiated
+  `max_request_bytes` / `body_len`, whichever is smaller). A window declaration
+  above the applicable bound, or output beyond that limit, is `1006
+  FRAME_TOO_LARGE`; corrupt or non-conforming frames are `1011
+  INTEGRITY_MISMATCH`.
 - Compressed bytes are **not** normative. Encoders may emit different bytes for
   the same plaintext; do not compare or hash compressed bytes across
   implementations or zstd versions. Only the decoded plaintext (and its
   `result_id`) is authoritative.
+
+The request window bound is a memory bound, not a compression-quality rule.
+At the default `U` = 32 MiB the bound is `ceil(log2 U)` = 25. A peer that
+configures long-range matching (`--long=24..27`) can declare a window beyond
+that bound — the window is requested per encoder, not derived from the body —
+and receives `1006 FRAME_TOO_LARGE`. This is deliberate: the worst-case window
+reservation a decoder must make for one request is 32 MiB rather than the
+128 MiB the protocol maximum permits, and the floor keeps it at 8 MiB even
+when a much smaller `max_request_bytes` is negotiated. That keeps concurrent
+request decoding inside the memory envelope this profile targets; the
+reference deployment's server RSS is roughly 150 MB.
 
 Compatibility note: the Go v1/v2 reference implementation writes an empty-body
 dcz2 frame without CRC and can produce a header-only payload. v3 implementations
@@ -419,7 +440,7 @@ are forwarded with their real status and are never reusable.
 | max request body | 32 MiB |
 | max header block | 256 KiB |
 | max decoded body | 32 MiB |
-| max zstd window log | 27 (128 MiB) |
+| max zstd window log | 27 (128 MiB) for responses; for requests `min(27, max(23, ceil(log2 U)))`, i.e. 25 at the 32 MiB default — see §7 |
 | resume retention | 600 s |
 | max resume attempts (client) | 3, backoff 300 ms × attempt |
 | resume byte offset | plaintext bytes delivered downstream |
