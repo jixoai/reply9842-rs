@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production wire-v3 relay server: dictionary-backed delta, streaming spool, idempotent replay"
+description = "Production wire-v3 relay server: dictionary-backed delta, RESUME retention, upstream forwarding"
 
 [[bin]]
 name = "r9842-server"
@@ -13,8 +13,18 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 r9842-codec = { path = "../r9842-codec" }
+r9842-transport = { path = "../r9842-transport" }
+r9842-wire = { path = "../r9842-wire" }
 
 [dev-dependencies]
+rcgen = "0.13"
+rustls.workspace = true
 tempfile = "3"
