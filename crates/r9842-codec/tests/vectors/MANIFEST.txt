@@ -1,0 +1,53 @@
+# dcz2 cross-implementation conformance corpus.
+#
+# Columns are separated by '|':
+#
+#   case   | base     | body     | levels          | note
+#
+# case    stable identifier; also the fixture file prefix (<case>.<level>.dcz2)
+# base    path relative to this directory, or "gen:<name>" (see GENERATORS)
+# body    same syntax as base
+# levels  comma-separated numeric zstd levels this case is exercised at
+# note    free text; must not contain '|'
+#
+# The base/body byte inputs are THE corpus. Payloads under go/ are the Go
+# reference encoder's output for these inputs, checked in so that
+# `cargo test -p r9842-codec --test conformance` is a real cross-implementation
+# gate with no Go toolchain present.
+#
+# GENERATORS (deterministic, implemented identically in the Rust test and in
+# tools/conformance/main.go; a mismatch shows up immediately because the dcz2
+# header carries SHA-256(base) and decode compares the body):
+#
+#   large_base      len 1048576;           b[i] = (i*31 + 7)  % 251
+#   large_body      large_base, then b[i] ^= 0x5a for i in 1000..2000 step 7,
+#                   then append "\nunique body tail that is not in the base dictionary"
+#   runs_body       len 65536;             b[i] = 'A' + ((i / 1024) % 4)
+#   unrelated_body  len 49152;             b[i] = (i*131 + 11) % 251
+#   thr_3950        len 3950;              b[i] = (i*17 + 3) % 251
+#   thr_4096        len 4096;              b[i] = (i*17 + 3) % 251
+#   thr_4200        len 4200;              b[i] = (i*17 + 3) % 251
+#
+# The 4096 threshold is crates/r9842-server's MIN_DICT_BODY (a dictionary
+# admission policy), not a codec rule: the codec has no size threshold. These
+# three cases pin that bodies at the boundary still round-trip at every level.
+#
+# levels are the numeric zstd levels behind r9842_codec::Level:
+#   1=Fast 3=Default 6=Delta 9=Better 12=Balanced 19=Best
+#
+case|base|body|levels|note
+empty_base_empty_body|empty.bin|empty.bin|1,3,6,9,12,19|empty dictionary: both encoders must reject
+empty_base_nonempty_body|empty.bin|text_base.bin|1,3,6,9,12,19|empty dictionary: both encoders must reject
+empty_body|text_base.bin|empty.bin|1,3,6,9,12,19|empty body is a known Go/Rust divergence; see note in conformance.rs
+zero_delta|text_base.bin|text_base.bin|1,3,6,9,12,19|body == base must be minimal
+prefix_diverges|text_base.bin|text_body_prefix.bin|1,3,6,9,12,19|long shared prefix, last 64 bytes replaced
+suffix_diverges|text_base.bin|text_body_suffix.bin|1,3,6,9,12,19|long shared suffix, new head
+append_turn|text_base.bin|text_body_append.bin|1,3,6,9,12,19|realistic production delta: one appended user turn
+utf8_delta|utf8_base.bin|utf8_body.bin|1,3,6,9,12,19|Chinese + emoji, catches byte-vs-char confusion
+unrelated_body|text_base.bin|gen:unrelated_body|1,9,19|body unrelated to base, dictionary buys nothing
+repetitive_runs|text_base.bin|gen:runs_body|1,9,19|incompressible-by-dictionary long runs
+threshold_below|text_base.bin|gen:thr_3950|1,9,19|body just under MIN_DICT_BODY
+threshold_at|text_base.bin|gen:thr_4096|1,9,19|body exactly at MIN_DICT_BODY
+threshold_above|text_base.bin|gen:thr_4200|1,9,19|body just over MIN_DICT_BODY
+large_1mib|gen:large_base|gen:large_body|1,9,19|production p50 upstream is 816 KB; 1 MiB realistic case
+large_1mib_zero_delta|gen:large_base|gen:large_base|1,9,19|zero delta at production scale
