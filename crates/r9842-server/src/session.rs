@@ -38,7 +38,7 @@ use crate::framing::{
     BoxedStream, FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream,
 };
 use crate::options::ServerOptions;
-use crate::upstream::{self, UpstreamBase, UpstreamRequest, UpstreamSettings};
+use crate::upstream::{self, UpstreamRequest, UpstreamSettings};
 use crate::wirecodes;
 
 /// Bytes per `RESPONSE_CHUNK` write.
@@ -52,6 +52,32 @@ const MAX_ERROR_MESSAGE: usize = 512;
 
 /// Deadline for a single frame write before the peer is treated as gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Smallest zstd window log accepted when decoding a request body.
+///
+/// The declared window is a **per-level encoder parameter**, not a function of
+/// the input size: `zstd` reads it from a table keyed by compression level and
+/// only grows it when it would not cover the data. For the levels this project
+/// uses it settles on 23 whatever the body is — a 1 KiB body compressed against
+/// a 32 MiB dictionary at level 19 declares the same 8 MiB window as a 32 MiB
+/// body at level 19 does.
+///
+/// It therefore cannot be derived from `max_request_bytes` alone: doing that
+/// rejects legitimate deltas. Measured here with `max_request_bytes = 64 KiB`
+/// (which implies window log 16), a cap derived from the output alone fails
+/// every delta built against a 16 KiB or larger dictionary with
+/// `WindowTooLarge` — the decoder is rejecting a frame its own encoder produced,
+/// and this crate's `delta` tests (32 KiB base) go red. Only the plain-zstd
+/// path, where the encoder emits a single-segment frame whose window *is* the
+/// content size, tolerates an output-derived cap.
+///
+/// 23 is the tightest value that still accepts everything a conforming peer of
+/// ours sends, and it is 16× tighter than the protocol maximum: the worst-case
+/// window reservation drops from 128 MiB to 8 MiB.
+const MIN_REQUEST_WINDOW_LOG: u32 = 23;
+
+/// Largest zstd window log `docs/wire-v3.md` §9 allows (2^27 = 128 MiB).
+const MAX_REQUEST_WINDOW_LOG: u32 = 27;
 
 /// Why the session loop ended; reported for observability only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -402,22 +428,47 @@ impl Connection {
             };
             let base_id = r9842_codec::BaseId::from_array(request.base_id);
             let payload = request.body.clone();
-            // `get` reads the body off disk and `decode_dcz2` inflates it;
+            // `get` reads the body off disk and the dcz2 decode inflates it;
             // both are CPU/IO work, so they run on the blocking pool rather
-            // than on an async worker (invariant I1).
+            // than on an async worker (invariant I1). `get` takes and releases
+            // its own lock, so the dictionary mutex is never held across the
+            // inflate.
+            //
+            // The decode is bounded by `max_request_bytes` — the same value
+            // `HELLO_ACK` advertised — and stops inflating as soon as the
+            // output would exceed it, so a high-ratio payload cannot make the
+            // server allocate first and measure afterwards.
+            let limits = request_decode_limits(&self.options);
             let decoded = tokio::task::spawn_blocking(move || {
-                let base = dictionary.get(&base_id)?;
-                r9842_codec::decode_dcz2(&payload, &base).ok()
+                let Some(base) = dictionary.get(&base_id) else {
+                    return Ok(None);
+                };
+                match r9842_codec::decode_dcz2_with_limits(&payload, &base, &limits) {
+                    Ok(plaintext) => Ok(Some(plaintext)),
+                    // A wrong or stale base is a normal protocol event. The
+                    // codec reports it before touching the zstd stream, so
+                    // `Err` here means the base resolved but is not the one
+                    // the client compressed against.
+                    Err(error) if !is_limit_violation(&error) => Ok(None),
+                    Err(error) => Err(decode_limit_error(&error)),
+                }
             })
             .await;
             match decoded {
-                Ok(Some(plaintext)) => Bytes::from(plaintext),
-                // Either the base is gone, or its digest does not match the
-                // one the client declared: both mean "resend in full".
-                _ => return self.send_delta_miss(request.request_id).await,
+                Ok(Ok(Some(plaintext))) => Bytes::from(plaintext),
+                Ok(Ok(None)) => return self.send_delta_miss(request.request_id).await,
+                Ok(Err(wire)) => {
+                    self.send_error(request.request_id, wire.code, &wire.message)
+                        .await;
+                    return FrameAction::Continue;
+                }
+                // The blocking task panicked or was cancelled; treat it as a
+                // miss so the client resends in full.
+                Err(_) => return self.send_delta_miss(request.request_id).await,
             }
         } else {
-            match decode_body(&request) {
+            let limits = request_decode_limits(&self.options);
+            match decode_body(&request, &limits) {
                 Ok(body) => body,
                 Err(wire) => {
                     self.send_error(request.request_id, wire.code, &wire.message)
@@ -426,11 +477,18 @@ impl Connection {
                 }
             }
         };
+        // Defence in depth: the decoders above already cap the output, but the
+        // `Identity` arm never reaches a decoder — its body arrives already
+        // plaintext and only the frame limit guards it — so the plaintext is
+        // measured here as well rather than trusting the encoding.
         if plaintext.len() as u64 > self.options.max_request_bytes {
             self.send_error(
                 request.request_id,
                 wirecodes::FRAME_TOO_LARGE,
-                "request body exceeds max_request_bytes",
+                &format!(
+                    "request body exceeds max_request_bytes of {} bytes",
+                    self.options.max_request_bytes
+                ),
             )
             .await;
             return FrameAction::Continue;
@@ -639,19 +697,19 @@ impl Connection {
             ));
         let retained_entry = self.store.get_live(&request.idem_key, Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
-        let writer = tokio::spawn(stream_frames(
-            Arc::clone(&buffer),
-            Arc::clone(&self.writer),
-            request.request_id,
-            RetainTicker {
+        let writer = tokio::spawn(stream_frames(FrameSink {
+            buffer: Arc::clone(&buffer),
+            writer: Arc::clone(&self.writer),
+            request_id: request.request_id,
+            ticker: RetainTicker {
                 retained: retained_entry,
                 ttl: self.options.resume_ttl,
             },
-            Cursor::default(),
-            Arc::clone(&stop),
-            Arc::clone(&self.stats),
+            cursor: Cursor::default(),
+            stop: Arc::clone(&stop),
+            stats: Arc::clone(&self.stats),
             record,
-        ));
+        }));
 
         let buffer = buffer;
         self.active = Some(Active {
@@ -789,21 +847,21 @@ impl Connection {
             Cursor::from_offset(&inner.chunks, resume.from)
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let writer = tokio::spawn(stream_frames(
-            Arc::clone(&state),
-            Arc::clone(&self.writer),
-            resume.request_id,
-            RetainTicker {
+        let writer = tokio::spawn(stream_frames(FrameSink {
+            buffer: Arc::clone(&state),
+            writer: Arc::clone(&self.writer),
+            request_id: resume.request_id,
+            ticker: RetainTicker {
                 retained: Some(Arc::clone(&retained)),
                 ttl: self.options.resume_ttl,
             },
             cursor,
-            Arc::clone(&stop),
+            stop: Arc::clone(&stop),
             // A resume replays an already-counted response; it must not add
             // another request to the counters. `RecordOnce` keeps the write
             // path uniform while discarding the record.
-            Arc::clone(&self.stats),
-            RequestRecord {
+            stats: Arc::clone(&self.stats),
+            record: RequestRecord {
                 method: "RESUME".to_owned(),
                 path: String::new(),
                 status: 0,
@@ -818,7 +876,7 @@ impl Connection {
                 transport: self.transport,
                 err: String::new(),
             },
-        ));
+        }));
 
         // The upstream pump (if it is still running) belongs to whoever owns
         // the retained entry: this connection only replays stored bytes.
@@ -1029,20 +1087,49 @@ impl RetainTicker {
     }
 }
 
+/// Everything one response writer needs to run.
+///
+/// Grouped instead of passed as eight positional arguments: three of them
+/// (`Arc<Stats>`, `RequestRecord`, `Cursor`) are easy to transpose silently, and
+/// the group has no behaviour of its own.
+struct FrameSink {
+    /// Retained bytes being replayed or streamed.
+    buffer: Arc<BufferState>,
+    /// Connection-wide writer shared with the session loop.
+    writer: Arc<SharedWriter>,
+    /// Client request id stamped on every frame.
+    request_id: u64,
+    /// Keeps a retained entry alive while frames are written.
+    ticker: RetainTicker,
+    /// Read position in `buffer`.
+    cursor: Cursor,
+    /// Asks the writer to stop at the next frame boundary.
+    stop: Arc<AtomicBool>,
+    /// Request log.
+    stats: Arc<Stats>,
+    /// Row being completed as the response proceeds.
+    record: RequestRecord,
+}
+
 /// Follows a buffer and writes its chunks, then `RESPONSE_END`.
 ///
 /// Ends silently when the client goes away, and reports a pump failure as a
 /// request-level `ERROR`.
-async fn stream_frames(
-    buffer: Arc<BufferState>,
-    writer: Arc<SharedWriter>,
-    request_id: u64,
-    ticker: RetainTicker,
-    mut cursor: Cursor,
-    stop: Arc<AtomicBool>,
-    stats: Arc<Stats>,
-    mut record: RequestRecord,
-) {
+async fn stream_frames(sink: FrameSink) {
+    // Split the sink into its long-lived handles and the two pieces the loop
+    // mutates; keeping them separate lets the borrow checker see that the
+    // cursor is only touched between frame writes.
+    let FrameSink {
+        buffer,
+        writer,
+        request_id,
+        ticker,
+        cursor,
+        stop,
+        stats,
+        mut record,
+    } = sink;
+    let mut cursor = cursor;
     let mut changed = buffer.subscribe();
     loop {
         // Checked between frames only: aborting inside a write would corrupt
@@ -1169,18 +1256,90 @@ fn filter_request_headers(headers: &Headers) -> Headers {
     out
 }
 
-/// Decodes a request body to plaintext.
-fn decode_body(request: &Request) -> Result<Bytes, WireError> {
+/// Decode limits for one request body, derived from the negotiated options.
+///
+/// The output cap is `max_request_bytes` — the value `HELLO_ACK` advertises, so
+/// the server never decodes (or reserves memory for) more than it promised the
+/// client may send. The window cap bounds the zstd back-reference distance,
+/// which is memory the *decoder* reserves before it emits the first byte:
+/// `zstd` sizes its internal output buffer as `min(frame content size, window +
+/// 2 blocks)`, so a hand-built 275-byte frame declaring a 2^27 window makes the
+/// decoder reserve 128 MiB of address space per connection. Legitimate frames
+/// never ask for that (see [`MIN_REQUEST_WINDOW_LOG`]).
+fn request_decode_limits(options: &ServerOptions) -> r9842_codec::DecodeLimits {
+    // `max_request_bytes` is u64; the codec counts in `usize`. On a 32-bit
+    // target the cast could truncate, which would silently *loosen* the cap, so
+    // saturate instead.
+    let max_output_bytes = usize::try_from(options.max_request_bytes)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let max_window_log = window_log_for(max_output_bytes);
+    r9842_codec::DecodeLimits::new(max_output_bytes, max_window_log)
+}
+
+/// Window log accepted for a body of up to `max_output_bytes` plaintext.
+///
+/// The plain-zstd window can never usefully exceed the decoded size, so the cap
+/// tracks the output cap (rounded up to a power of two). It never drops below
+/// [`MIN_REQUEST_WINDOW_LOG`], which is what keeps a small `max_request_bytes`
+/// from rejecting a delta whose encoder chose a wider window than its body —
+/// see that constant for the measurements.
+fn window_log_for(max_output_bytes: usize) -> u32 {
+    let needed = usize::BITS - max_output_bytes.saturating_sub(1).leading_zeros();
+    needed.clamp(MIN_REQUEST_WINDOW_LOG, MAX_REQUEST_WINDOW_LOG)
+}
+
+/// Whether a codec failure is a resource limit rather than bad input.
+fn is_limit_violation(error: &r9842_codec::Error) -> bool {
+    matches!(
+        error,
+        r9842_codec::Error::OutputTooLarge { .. } | r9842_codec::Error::WindowTooLarge { .. }
+    )
+}
+
+/// Maps a codec limit violation onto `1006 FRAME_TOO_LARGE`.
+///
+/// The message names the limit that was hit, because the client's next move
+/// depends on it: an output overflow means "resend smaller", a window overflow
+/// means "recompress without a long-range window".
+fn decode_limit_error(error: &r9842_codec::Error) -> WireError {
+    let detail = match error {
+        r9842_codec::Error::OutputTooLarge { limit } => {
+            format!("decoded request body exceeds max_request_bytes of {limit} bytes")
+        }
+        r9842_codec::Error::WindowTooLarge {
+            window_size,
+            max_window_log,
+        } => format!(
+            "request zstd frame declares a {window_size}-byte window, above the accepted \
+             maximum of 2^{max_window_log} bytes"
+        ),
+        other => other.to_string(),
+    };
+    WireError::new(wirecodes::FRAME_TOO_LARGE, detail)
+}
+
+/// Decodes a request body to plaintext, stopping at `limits.max_output_bytes`.
+fn decode_body(
+    request: &Request,
+    limits: &r9842_codec::DecodeLimits,
+) -> Result<Bytes, WireError> {
     match request.encoding {
         RequestEncoding::Identity => Ok(request.body.clone()),
-        RequestEncoding::Zstd => r9842_codec::decompress(&request.body)
-            .map(Bytes::from)
-            .map_err(|error| {
-                WireError::new(
-                    wirecodes::INTEGRITY_MISMATCH,
-                    format!("invalid zstd body: {error}"),
-                )
-            }),
+        RequestEncoding::Zstd => {
+            r9842_codec::decompress_with_limits(&request.body, limits)
+                .map(Bytes::from)
+                .map_err(|error| {
+                    if is_limit_violation(&error) {
+                        decode_limit_error(&error)
+                    } else {
+                        WireError::new(
+                            wirecodes::INTEGRITY_MISMATCH,
+                            format!("invalid zstd body: {error}"),
+                        )
+                    }
+                })
+        }
         // `RequestEncoding` is `#[non_exhaustive]`: a future encoding is one
         // this server cannot decode.
         _ => Err(WireError::new(

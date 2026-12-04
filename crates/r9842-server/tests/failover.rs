@@ -7,9 +7,8 @@
 mod common;
 
 use bytes::Bytes;
-use r9842_server::{RelayServer, ServerConfig, ServerOptions, Stats};
+use r9842_server::ServerOptions;
 use r9842_wire::{Feature, FrameType, RequestFlags};
-use std::sync::Arc;
 
 use common::{Client, constant, pattern, start_upstream};
 
@@ -19,23 +18,6 @@ fn dead_addr() -> String {
     let port = listener.local_addr().expect("addr").port();
     drop(listener);
     format!("http://127.0.0.1:{port}")
-}
-
-/// Starts a relay server against an explicit upstream spec.
-async fn start_server(spec: String) -> (common::Fixture, Client) {
-    // The fixture owns the TLS material and the relay handle; the upstream it
-    // starts is unused here because `spec` points elsewhere. Starting it keeps
-    // the helper uniform.
-    let fixture = common::start_fixture_with_upstreams(
-        constant(200, pattern(4096)),
-        ServerOptions::default(),
-        None,
-        None,
-        Some(spec),
-    )
-    .await;
-    let client = Client::connect(fixture.addr, &fixture.cert, Feature::NONE).await;
-    (fixture, client)
 }
 
 #[tokio::test]

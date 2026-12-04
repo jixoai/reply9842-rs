@@ -211,6 +211,14 @@ where
                             }
                         }
                         let (status, body) = handler(&method, &path, &headers);
+                        // Drain the request body before answering. The server
+                        // writes the whole body before it reads the head, so
+                        // replying early closes the connection under a body
+                        // still in flight and hyper reports "could not be
+                        // parsed" instead of delivering the response. This is a
+                        // fixture artefact; a real upstream reads its input.
+                        use http_body_util::BodyExt as _;
+                        let _ = request.into_body().collect().await;
                         let status = StatusCode::from_u16(status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                         Ok::<_, Infallible>(
