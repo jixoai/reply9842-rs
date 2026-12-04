@@ -9,6 +9,30 @@ compares them: it would catch a Rust payload that Go cannot decode (or the
 reverse), which is the silent data-corruption failure mode a Go→Rust migration
 has to rule out before switching.
 
+## Scope and shelf life
+
+This suite answers one question — **can Rust read the bytes Go already wrote,
+and vice versa** — and that question only matters while Go's data still exists:
+the dictionaries and idempotency regions a deployment carries over at cutover.
+
+Its authority is therefore **the migration window, not the wire spec**. Once the
+Go server is retired this stops being a gate on Rust and becomes at most a
+regression corpus against Rust's own history. Two consequences, stated plainly
+so it does not harden into a permanent constraint it was never meant to be:
+
+- **It must not block a Rust protocol change.** If Rust deliberately tightens
+  something (a window bound, a frame shape) and the shared corpus disagrees, the
+  spec in `docs/wire-v3.md` wins and the corpus is regenerated from the new Rust
+  encoder. Never bend Rust to keep a Go-era vector green.
+- **When Go retires, retire this.** Freeze the vectors into Rust's own fixtures
+  and delete the Go half, so `run.sh` stops needing a Go checkout and a second
+  toolchain. Leaving it in place after cutover turns a one-time migration proof
+  into a permanent cross-language dependency.
+
+Nothing here makes Go authoritative over the wire format. `docs/wire-v3.md` is
+the specification; the Go codec is one implementation of it that happens to
+predate the Rust one.
+
 ## Run it
 
 ```sh
