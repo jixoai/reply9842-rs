@@ -48,7 +48,7 @@ r9842 -server magpie.aiweb.xin:28443 -transport tcp -listen 127.0.0.1:18899
 r9842 -server magpie.aiweb.xin:28444 -transport tcp -listen 127.0.0.1:18899
 ```
 
-**注意上面那条 `-listen 127.0.0.1:18899` 照抄会撞车。** 18899 被 `reply9842-multipath.app`（bundle id `dev.jixoai.reply9842`）占着，而且它当下有 5 条到 `28443` 的 `ESTABLISHED` 连接——**那是正在用的 Go 那条链路的客户端**。自查（数字会过期，这条命令不会）：
+**注意上面那条 `-listen 127.0.0.1:18899` 照抄会撞车。** 18899 被 `reply9842-multipath.app`（bundle id `dev.jixoai.reply9842`）占着，而且它当前有到 `28443` 的 `ESTABLISHED` 连接（采样瞬间 6 条，数量随时间浮动）——**那是正在用的 Go 那条链路的客户端**。自查（数字会过期，这两条命令不会）：
 
 ```bash
 lsof -nP -iTCP:18899 -sTCP:LISTEN
@@ -69,15 +69,11 @@ lsof -nP -p "$(lsof -tiTCP:18899 -sTCP:LISTEN)" -iTCP | grep -E ':28443|:28444'
    osascript -e 'quit app "reply9842-multipath"'
    ```
    等 18899 真的空出来（`lsof -nP -iTCP:18899 -sTCP:LISTEN` 无输出）再起 Rust 客户端。
-   **回滚**：`open -a reply9842-multipath`（名字可解析，等价 bundle id 是 `dev.jixoai.reply9842`；也可 `open -b dev.jixoai.reply9842`）。重开后确认 `lsof -nP -iTCP:18899 -sTCP:LISTEN` 有输出、且它的连接指向 28443——**这部分未经实测**，如果 app 没自动开始就在界面里点启动。
+   **回滚**：`open -a reply9842-multipath`（或 `open -b dev.jixoai.reply9842`）重开 app，然后确认 `lsof -nP -iTCP:18899 -sTCP:LISTEN` 有输出、且有连到 28443 的连接——**这一步未经实测**，app 没自动开始就在界面里点启动。
 
-   **用 `quit`，别 `kill -9`。** 实测到的两个事实（`launchctl print gui/$(id -u)/<job>`）：
-   - 真正持有 18899 的进程属于 LaunchServices 的 `application.dev.jixoai.reply9842.*` 作业，参数是 `-start -no-auto-update`（`immediate reason = launch job demand`）。
-   - 带 `--autostart` 的 LaunchAgent `dev.jixoai.reply9842`（`~/Library/LaunchAgents/dev.jixoai.reply9842.plist`）当前是 `state = not running / runs = 1 / last exit code = 0`——它跑过一次、正常退出、**没有复活**，现在这个 app 是另外被 LaunchServices 拉起来的。
+   用 `quit`，别 `kill -9`：这个 app 另有一个 `--autostart` 的 LaunchAgent（`~/Library/LaunchAgents/dev.jixoai.reply9842.plist`，`RunAtLoad=true`，`KeepAlive = { SuccessfulExit = false }`）。它当前 `not running / last exit code = 0`，但 `kill -9` 留下的非 0 退出码是否会让它在约 5 秒（`ThrottleInterval`）后把一份 `--autostart` 重新拉起来、再抢 18899——**我没有验证过，也不会拿 Owner 正在用的 app 去试**。真用过 `kill -9`，多等几秒再判断端口是否真空了。
 
-   `quit` 是相对干净的那条：它走 app 自己的优雅退出（会把在途请求收尾），不涉及 `KeepAlive` 的非 0 退出分支。`kill -9` 打的是 LaunchServices 那个 app 作业，它会不会被重新拉起**没有验证过**（`RunAtLoad` 的 agent 那一次已经用掉了）；杀掉之后用 `lsof -nP -iTCP:18899 -sTCP:LISTEN` 自查，要恢复就 `open -a`。`launchctl unload` 能永久关掉自动拉起，但 Owner 下次登录也就没有它了——不要随手做。
-
-**不要试图让两套同时占 18899**：第二次 bind 一定 `Address already in use`。`-listen 127.0.0.1:0` 可以让内核挑空闲端口，客户端会把真实端口打到 stderr（`r9842: listening on 127.0.0.1:<port>`，`crates/r9842-cli/src/lib.rs` 的 `READY_PREFIX` 保证脚本能从这行取到端口），适合临时试。
+**不要试图让两套同时占 18899**：第二次 bind 一定 `Address already in use`。`-listen 127.0.0.1:0` 可让内核挑空闲端口，真实端口会打到 stderr（`r9842: listening on 127.0.0.1:<port>`），适合临时试。
 
 其余参数（`-delta` / `-resume` / `-downlink` / `-history-dir`）不用改，`-transport tcp` 两套都支持。
 
