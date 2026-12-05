@@ -201,7 +201,13 @@ impl RelayServer {
         config.options.validate()?;
         let acceptor =
             TlsAcceptor::from_pem(&config.cert_pem, &config.key_pem).map_err(Error::Tls)?;
-        let upstream = Arc::new(UpstreamSet::parse(&config.upstream_base)?);
+        // The `Host` override travels in the option set (see
+        // `ServerOptions::uphost`); it selects the header value only and never
+        // takes part in parsing the `-upstream` list.
+        let upstream = Arc::new(UpstreamSet::parse_with_host(
+            &config.upstream_base,
+            config.options.uphost.as_deref(),
+        )?);
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|source| Error::Bind { source })?;

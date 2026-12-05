@@ -57,6 +57,13 @@ pub struct Options {
     pub key: String,
     /// `http://host[:port]` upstream base.
     pub upstream: String,
+    /// `Host` header override, decoupled from the dial address.
+    ///
+    /// `None` keeps the previous behaviour: the first base's authority is sent.
+    /// A deployment that forwards to loopback ports (blue-green
+    /// `127.0.0.1:3425,127.0.0.1:3426`) sets this to the upstream's virtual
+    /// host, which is what the Go server's `-uphost` does.
+    pub uphost: Option<String>,
     /// Directory holding the dictionary bodies.
     pub dict_dir: PathBuf,
     /// Dictionary budget in bytes.
@@ -78,6 +85,12 @@ pub struct Options {
     pub proxy_protocol: bool,
     /// Also listen for QUIC (UDP) on the same port number as `-listen`.
     pub quic: bool,
+    /// Health-check listener; `None` disables it.
+    ///
+    /// Off by default so a deployment never gains an extra open port by
+    /// accident. The endpoint answers `GET /healthz` with `200` and a minimal
+    /// JSON body; anything else is `404`, matching the Go server's surface.
+    pub health_addr: Option<String>,
 }
 
 /// Parses `args` (including `argv[0]`) into [`Options`].
@@ -133,6 +146,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let cert = required(&mut flags, "cert")?;
     let key = required(&mut flags, "key")?;
     let upstream = required(&mut flags, "upstream")?;
+    let uphost = flags
+        .remove("uphost")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let health_addr = flags
+        .remove("health-addr")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let dict_dir = flags
         .remove("dict-dir")
         .map(PathBuf::from)
@@ -191,6 +212,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         cert,
         key,
         upstream,
+        uphost,
         dict_dir,
         dict_bytes: dict_mb.saturating_mul(1024 * 1024),
         max_conns,
@@ -201,6 +223,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         resume_bytes: resume_mb.saturating_mul(1024 * 1024),
         proxy_protocol,
         quic,
+        health_addr,
     })
 }
 
@@ -210,6 +233,9 @@ fn usage() -> String {
     out.push_str("  -cert PATH       PEM certificate chain (required)\n");
     out.push_str("  -key PATH        PEM private key (required)\n");
     out.push_str("  -upstream URL    http://host[:port] base to forward to (required)\n");
+    out.push_str("  -uphost HOST     Host header override, decoupled from the dial address\n");
+    out.push_str("                   (default: the first base's authority)\n");
+    out.push_str("  -health-addr ADDR  health-check listener; GET /healthz (default off)\n");
     out.push_str("  -dict-dir DIR    dictionary bodies root (default /var/lib/reply9842/dicts)\n");
     out.push_str("  -dict-mb N       dictionary budget in MB, on disk (default 256)\n");
     out.push_str("  -max-conns N     concurrent connection cap (default 32)\n");
@@ -300,8 +326,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
             max_conns: options.max_conns,
             proxy_protocol: options.proxy_protocol,
             quic: options.quic,
+            uphost: options.uphost.clone(),
             resume_budget_bytes: options.resume_bytes,
             ..ServerOptions::default()
+        };
+        // Bound **before** the tunnel listener so a broken -health-addr fails
+        // startup instead of leaving a deployment with an unprobeable process.
+        let health = match options.health_addr.as_deref() {
+            Some(addr) => {
+                let addr: SocketAddr = addr
+                    .parse()
+                    .map_err(|_| format!("invalid -health-addr address {addr:?}"))?;
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(|error| format!("cannot bind -health-addr {addr}: {error}"))?;
+                let local = listener
+                    .local_addr()
+                    .map_err(|error| format!("cannot read -health-addr: {error}"))?;
+                Some((local, tokio::spawn(serve_health(listener))))
+            }
+            None => None,
         };
         let handle = RelayServer::start(
             listen,
@@ -320,6 +364,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
         println!("r9842-server listening on {}", handle.local_addr());
         println!("  upstream     {}", options.upstream);
+        println!(
+            "  uphost       {}",
+            // The banner states the decision in the same words an operator
+            // reads in the Go server's log: what `Host` reaches the upstream.
+            match options.uphost.as_deref() {
+                Some(host) => format!("{host} (Host header override)"),
+                None => "first base authority (no -uphost)".to_owned(),
+            }
+        );
         println!(
             "  dictionary   {} bodies, {} bytes at {}",
             dictionary_len,
@@ -346,11 +399,75 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "off"
             }
         );
+        if let Some((addr, _)) = health.as_ref() {
+            println!("  health       http://{addr}/healthz");
+        }
 
         let signal = wait_for_signal().await?;
         println!("shutting down ({signal})");
+        // The health loop holds a plain HTTP listener with no in-flight state;
+        // aborting it is the whole teardown, and it must happen before
+        // `shutdown` so the probe port is released with the tunnel port.
+        if let Some((_, task)) = health {
+            task.abort();
+            let _ = task.await;
+        }
         handle.shutdown().await.map_err(|error| error.to_string())
     })
+}
+
+/// Answers `GET /healthz` on the `-health-addr` listener until it is aborted.
+///
+/// The surface is one route on purpose: a probe port must not become a second
+/// unauthenticated interface. Every other path is `404`, and the body is a
+/// fixed-order JSON object so two probes diff cleanly. `uptime_secs` is what a
+/// deploy script reads to prove this is the process it just started, not a
+/// previous one still holding a socket.
+async fn serve_health(listener: tokio::net::TcpListener) {
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let started = std::time::Instant::now();
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let Ok((tcp, _peer)) = listener.accept().await else {
+            continue;
+        };
+        connections.spawn(async move {
+            let service = service_fn(move |request: hyper::Request<Incoming>| async move {
+                let response = if request.method() == hyper::Method::GET
+                    && request.uri().path() == "/healthz"
+                {
+                    hyper::Response::builder()
+                        .status(hyper::StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .header("cache-control", "no-store")
+                        .body(format!(
+                            "{{\"status\":\"ok\",\"uptime_secs\":{}}}\n",
+                            started.elapsed().as_secs()
+                        ))
+                } else {
+                    hyper::Response::builder()
+                        .status(hyper::StatusCode::NOT_FOUND)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body("not found\n".to_owned())
+                };
+                let response = response.unwrap_or_else(|_| hyper::Response::new(String::new()));
+                Ok::<_, std::convert::Infallible>(response)
+            });
+            // No keep-alive: a probe opens a connection, takes its answer and
+            // closes. Nothing here holds state between requests.
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(tcp), service)
+                .await;
+        });
+        // Join finished probes so the set does not grow without bound.
+        while let Some(joined) = connections.try_join_next() {
+            let _ = joined;
+        }
+    }
 }
 
 /// Blocks until `SIGINT` or `SIGTERM`, and returns the name of the one that
@@ -424,6 +541,31 @@ mod tests {
             crate::DEFAULT_RESUME_BUDGET_BYTES,
             "the flag default must match the constant it documents"
         );
+        // Both new flags are off unless asked for: a deployment must never
+        // gain an extra listener or a different Host by default.
+        assert_eq!(options.uphost, None);
+        assert_eq!(options.health_addr, None);
+    }
+
+    /// `-uphost` sets the override, and an empty value means "unset".
+    #[test]
+    fn uphost_is_parsed_and_empty_means_no_override() {
+        let options = parse(&required_args(&["-uphost", "magpie.aiweb.xin"])).expect("uphost");
+        assert_eq!(options.uphost.as_deref(), Some("magpie.aiweb.xin"));
+
+        // A deploy script that expands an unset variable must not produce
+        // `Host: `.
+        let options = parse(&required_args(&["-uphost", ""])).expect("empty uphost");
+        assert_eq!(options.uphost, None);
+    }
+
+    /// `-health-addr` is disabled by default and enabled only with a value.
+    #[test]
+    fn health_addr_is_off_by_default() {
+        let options = parse(&required_args(&["-health-addr", "127.0.0.1:8099"])).expect("health");
+        assert_eq!(options.health_addr.as_deref(), Some("127.0.0.1:8099"));
+        let options = parse(&required_args(&[])).expect("defaults");
+        assert_eq!(options.health_addr, None, "no probe port by default");
     }
 
     /// The flags this binary can set must not push the process past the

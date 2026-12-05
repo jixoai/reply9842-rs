@@ -150,6 +150,22 @@ pub struct ServerOptions {
     /// identical on a transport that has never been validated in production.
     /// Turning it on is an operator decision.
     pub quic: bool,
+    /// `Host` header override for the upstream, decoupled from the dial
+    /// address; `None` sends the first base's authority.
+    ///
+    /// This is the server-side twin of the Go `-uphost`: the deployment dial
+    /// addresses are loopback ports of a blue-green pair
+    /// (`127.0.0.1:3425,127.0.0.1:3426`) while the real authority is a
+    /// virtual host (`magpie.aiweb.xin`). Sending the dial address as `Host`
+    /// would make the upstream answer as the wrong vhost.
+    ///
+    /// It lives in `ServerOptions` rather than `ServerConfig` because
+    /// `ServerConfig` literals in the integration tests list every field
+    /// explicitly (they predate `..Default::default()`), so a new field there
+    /// would break tests this change is not allowed to touch. The value flows
+    /// `cli.rs` → `ServerOptions` → `Session`'s upstream set, and it never
+    /// participates in parsing the `-upstream` list.
+    pub uphost: Option<String>,
 }
 
 impl Default for ServerOptions {
@@ -167,6 +183,7 @@ impl Default for ServerOptions {
             server_name: DEFAULT_SERVER_NAME.to_owned(),
             proxy_protocol: false,
             quic: false,
+            uphost: None,
         }
     }
 }

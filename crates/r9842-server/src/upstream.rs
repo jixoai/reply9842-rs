@@ -50,13 +50,23 @@ pub struct UpstreamBase {
 /// restarting. Without it a single-upstream deployment is one outage away from
 /// total unavailability — the production config already lists two.
 ///
-/// The `Host` header comes from the **first** base for every candidate: the
-/// candidates are alternate addresses of the same logical upstream, so the
-/// authority must not change with the address (that is exactly what Go's
-/// `-uphost` does).
+/// The `Host` header is **independent of the dial address**, exactly as with
+/// the Go server's `-uphost`: when an override is configured it is used for
+/// every candidate, because the candidates are alternate addresses of one
+/// logical upstream whose authority is a virtual host. With no override the
+/// first base's authority is used, which keeps a single-base deployment working
+/// without extra flags.
+///
+/// The distinction matters: a deployment that forwards to loopback ports (the
+/// blue-green `127.0.0.1:3425,127.0.0.1:3426` pair) must still send
+/// `Host: magpie.aiweb.xin`, or the upstream's virtual-host routing answers
+/// with the wrong vhost. Copying the dial address into `Host` is a routing
+/// error, not a simplification.
 #[derive(Debug, Clone)]
 pub struct UpstreamSet {
     bases: Vec<UpstreamBase>,
+    /// `-uphost` value; `None` means "use the first base's authority".
+    host_override: Option<String>,
 }
 
 impl UpstreamSet {
@@ -67,6 +77,22 @@ impl UpstreamSet {
     /// Returns [`Error::InvalidUpstream`] when the list is empty or any entry
     /// is malformed.
     pub fn parse(spec: &str) -> crate::error::Result<Self> {
+        Self::parse_with_host(spec, None)
+    }
+
+    /// Parses the bases and applies a `-uphost` override.
+    ///
+    /// `host` is the value sent as the `Host` header for every candidate;
+    /// an empty string and `None` both mean "use the first base's authority",
+    /// matching the flag's documented default. The value is **not** validated
+    /// against the dial addresses: it is a virtual host name, so it is
+    /// deliberately allowed to differ from them.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::parse`]; additionally rejects a `Host` value that
+    /// cannot be represented in HTTP/1.1.
+    pub fn parse_with_host(spec: &str, host: Option<&str>) -> crate::error::Result<Self> {
         let mut bases = Vec::new();
         for entry in spec.split(',') {
             let entry = entry.trim();
@@ -81,13 +107,42 @@ impl UpstreamSet {
                 reason: "at least one upstream is required",
             });
         }
-        Ok(Self { bases })
+        let host_override = match host.map(str::trim) {
+            None | Some("") => None,
+            Some(host) => {
+                // `HeaderValue` is the same validation HTTP/1.1 applies when
+                // the request is built; doing it here fails at startup instead
+                // of on the first request.
+                hyper::header::HeaderValue::from_str(host).map_err(|_| Error::InvalidUpstream {
+                    value: host.to_owned(),
+                    reason: "-uphost is not a valid HTTP header value",
+                })?;
+                Some(host.to_owned())
+            }
+        };
+        Ok(Self {
+            bases,
+            host_override,
+        })
     }
 
-    /// The authority used for the `Host` header (from the first base).
+    /// The authority used for the `Host` header.
+    ///
+    /// The `-uphost` override when configured, otherwise the first base's
+    /// authority. The override is what decouples the header from the dial
+    /// address, so a loopback failover pair can still present its real vhost.
     #[must_use]
     pub fn authority(&self) -> &str {
-        self.bases.first().map_or("", |base| base.authority())
+        match self.host_override.as_deref() {
+            Some(host) => host,
+            None => self.bases.first().map_or("", |base| base.authority()),
+        }
+    }
+
+    /// The `-uphost` override, when one was configured.
+    #[must_use]
+    pub fn host_override(&self) -> Option<&str> {
+        self.host_override.as_deref()
     }
 
     /// Candidate count.
@@ -467,10 +522,12 @@ impl Drop for ConnectionGuard {
 
 /// Builds the forwarded request.
 ///
-/// `authority` is the `Host` value. It is passed in rather than taken from a
-/// `UpstreamBase` because with failover the address varies per candidate while
-/// the authority must stay fixed (the candidates are alternate addresses of
-/// one logical upstream).
+/// `authority` is the `Host` value, and it is passed in rather than taken from
+/// a `UpstreamBase` for two reasons: with failover the dial address varies per
+/// candidate while the authority must stay fixed, and with `-uphost` the
+/// authority is a virtual host name that is deliberately unrelated to the
+/// address. A client-supplied `Host` is still dropped — the upstream authority
+/// is the server's decision, matching the Go server's `req.Host = -uphost`.
 fn build_http_request(
     authority: &str,
     request: UpstreamRequest,
@@ -479,7 +536,9 @@ fn build_http_request(
         .method(request.method)
         .uri(request.path.as_str());
     for header in request.headers.iter() {
-        // A client cannot choose the upstream authority.
+        // A client cannot choose the upstream authority: `-uphost` (or the
+        // first base) decides it. Dropping the header here is what makes that
+        // decision authoritative instead of a default a client can override.
         if header.name.eq_ignore_ascii_case("host") {
             continue;
         }
@@ -596,9 +655,76 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert_eq!(set.candidates()[0].port(), 9001);
         assert_eq!(set.candidates()[1].port(), 9002);
-        // The Host header comes from the first candidate and does not change
-        // with the address.
+        // With no -uphost the Host header comes from the first candidate and
+        // does not change with the address.
         assert_eq!(set.authority(), "127.0.0.1:9001");
+        assert_eq!(set.host_override(), None);
+    }
+
+    /// `-uphost` decouples the `Host` header from the dial address.
+    ///
+    /// This is the deployment shape that needs it: two loopback candidates
+    /// (blue-green) behind one virtual host. Without the override the upstream
+    /// receives `127.0.0.1:3425` as `Host` and answers with the wrong vhost.
+    #[test]
+    fn an_uphost_override_wins_over_the_first_base() {
+        let set = UpstreamSet::parse_with_host(
+            "http://127.0.0.1:3425,http://127.0.0.1:3426",
+            Some("magpie.aiweb.xin"),
+        )
+        .expect("parse");
+        assert_eq!(set.len(), 2, "the override must not change the candidates");
+        assert_eq!(set.candidates()[0].port(), 3425);
+        assert_eq!(set.candidates()[1].port(), 3426);
+        assert_eq!(set.authority(), "magpie.aiweb.xin");
+        assert_eq!(set.host_override(), Some("magpie.aiweb.xin"));
+    }
+
+    /// Empty and missing overrides are the same thing: "no override".
+    ///
+    /// A deploy script that expands an unset variable must not turn into
+    /// `Host: ` (an empty header), which is a malformed request.
+    #[test]
+    fn an_empty_override_falls_back_to_the_first_base() {
+        for host in [None, Some(""), Some("   ")] {
+            let set = UpstreamSet::parse_with_host("http://127.0.0.1:9001", host).expect("parse");
+            assert_eq!(set.authority(), "127.0.0.1:9001");
+            assert_eq!(set.host_override(), None);
+        }
+    }
+
+    /// An unrepresentable override fails at startup, not on the first request.
+    #[test]
+    fn an_invalid_override_is_rejected() {
+        let error = UpstreamSet::parse_with_host("http://127.0.0.1:9001", Some("bad\nhost"))
+            .expect_err("newline in a header value");
+        assert!(format!("{error}").contains("-uphost"), "{error}");
+    }
+
+    /// The client still cannot choose the upstream authority.
+    ///
+    /// A forwarded request must carry the configured authority even when the
+    /// client sent its own `Host`.
+    #[test]
+    fn a_client_host_header_is_replaced_by_the_configured_authority() {
+        let mut headers = Headers::new();
+        headers.push_header(Header::new("host", "attacker.example"));
+        headers.push_header(Header::new("accept", "*/*"));
+        let request = UpstreamRequest {
+            method: Method::GET,
+            path: "/v1/models".to_owned(),
+            headers,
+            body: Bytes::new(),
+        };
+        let built = build_http_request("magpie.aiweb.xin", request).expect("build");
+        assert_eq!(built.headers().get(hyper::header::HOST).unwrap(), "magpie.aiweb.xin");
+        assert_eq!(built.headers().get("accept").unwrap(), "*/*");
+        assert!(built.headers().get("host").is_some());
+        assert_eq!(
+            built.headers().get_all("host").iter().count(),
+            1,
+            "exactly one Host line must reach the upstream"
+        );
     }
 
     #[test]
