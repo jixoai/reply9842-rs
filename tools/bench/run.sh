@@ -20,6 +20,9 @@ CLIENT_BIN=""
 SERVER_BIN=""
 UPSTREAM_RATE=3000
 REQ_BODY_MB=1
+BODY_MB_EXPLICIT=0
+RATE_EXPLICIT=0
+DOWN_EXPLICIT=0
 DOWN_KB=64
 CONC=10
 CONC_EXPLICIT=0
@@ -44,9 +47,9 @@ while [[ $# -gt 0 ]]; do
     --out) OUT="$2"; shift 2;;
     --client-bin) CLIENT_BIN="$2"; shift 2;;
     --server-bin) SERVER_BIN="$2"; shift 2;;
-    --rate) UPSTREAM_RATE="$2"; shift 2;;
-    --body-mb) REQ_BODY_MB="$2"; shift 2;;
-    --down-kb) DOWN_KB="$2"; shift 2;;
+    --rate) UPSTREAM_RATE="$2"; RATE_EXPLICIT=1; shift 2;;
+    --body-mb) REQ_BODY_MB="$2"; BODY_MB_EXPLICIT=1; shift 2;;
+    --down-kb) DOWN_KB="$2"; DOWN_EXPLICIT=1; shift 2;;
     # --conc overrides the scenario default (see CONC_EXPLICIT below).
     --conc) CONC="$2"; CONC_EXPLICIT=1; shift 2;;
     --delta) BENCH_DELTA="$2"; shift 2;;
@@ -71,15 +74,38 @@ if [[ "$BENCH_IDEM_DIR" == "on" && "$SERVER_KIND" != "rust-server" ]]; then
 fi
 
 case "$SCENARIO" in
-  w1) UPSTREAM_RATE=0;      REQ_BODY_MB=0.016; DOWN_KB=4;   DEF_CONC=1;;
-  w2) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=1;;
-  w3) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  DEF_CONC=1;;
-  w4) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=10;;
-  w5) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=32;  DEF_CONC=50;;
-  w6) UPSTREAM_RATE=3000;   REQ_BODY_MB=1;     DOWN_KB=64;  DEF_CONC=1;;
-  w7) UPSTREAM_RATE=300;    REQ_BODY_MB=1;     DOWN_KB=128; DEF_CONC=10;;
+  w1) DEF_RATE=0;      DEF_BODY=0.016; DEF_DOWN=4;   DEF_CONC=1;;
+  w2) DEF_RATE=3000;   DEF_BODY=1;     DEF_DOWN=64;  DEF_CONC=1;;
+  w3) DEF_RATE=300;    DEF_BODY=1;     DEF_DOWN=32;  DEF_CONC=1;;
+  w4) DEF_RATE=3000;   DEF_BODY=1;     DEF_DOWN=64;  DEF_CONC=10;;
+  w5) DEF_RATE=300;    DEF_BODY=1;     DEF_DOWN=32;  DEF_CONC=50;;
+  w6) DEF_RATE=3000;   DEF_BODY=1;     DEF_DOWN=64;  DEF_CONC=1;;
+  w7) DEF_RATE=300;    DEF_BODY=1;     DEF_DOWN=128; DEF_CONC=10;;
 esac
 
+# Same rule as `--conc`: the scenario supplies a default, an explicit flag
+# wins. Before this the scenario branch assigned REQ_BODY_MB *after* parsing,
+# so `--scenario w4 --body-mb 0.25` silently ran 1 MiB bodies — which is how a
+# memory-scaling probe intended to separate "cost per request" from "cost per
+# body byte" measured the wrong thing (2026-12-05).
+if [[ "$BODY_MB_EXPLICIT" == "1" ]]; then
+  echo "note: --body-mb=$REQ_BODY_MB overrides scenario $SCENARIO default ($DEF_BODY)" >&2
+else
+  REQ_BODY_MB="$DEF_BODY"
+fi
+# `--rate` and `--down-kb` had the identical silent-override defect (the
+# scenario branch reassigned them after parsing). Track whether they were
+# explicit and let the flag win, the same way `--conc`/`--body-mb` do.
+if [[ "$RATE_EXPLICIT" == "1" ]]; then
+  echo "note: --rate=$UPSTREAM_RATE overrides scenario $SCENARIO default ($DEF_RATE)" >&2
+else
+  UPSTREAM_RATE="$DEF_RATE"
+fi
+if [[ "$DOWN_EXPLICIT" == "1" ]]; then
+  echo "note: --down-kb=$DOWN_KB overrides scenario $SCENARIO default ($DEF_DOWN)" >&2
+else
+  DOWN_KB="$DEF_DOWN"
+fi
 # A scenario name is a shorthand for "these defaults", not a lock: an explicit
 # --conc must win. Before this fix the scenario branch assigned CONC directly
 # *after* argument parsing, so `--scenario w1 --conc 10` silently ran 1-way
@@ -92,6 +118,14 @@ fi
 
 [[ -n "$OUT" ]] || { echo "--out required" >&2; exit 2; }
 mkdir -p "$OUT"
+
+# The upstream port file is how run.sh learns the fake upstream's port, so a
+# stale copy from a previous run into the same $OUT points the server at a
+# dead port: every request 502s with "cannot connect to the upstream" while
+# loadgen keeps retrying (30049 requests, 0 ok, measured 2026-12-05). Delete
+# it before starting the upstream so the wait below can only succeed on a
+# file this run wrote.
+rm -f "$OUT/upstream.port"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PIDS=()
