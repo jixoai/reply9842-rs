@@ -25,12 +25,22 @@
 //! and say so ([`RouteFit::MeanOnly`]) rather than inventing a negative
 //! bandwidth or an infinite estimate.
 //!
-//! Failure handling is **multiplicative down-weighting**, not exclusion:
+//! Failure handling is **multiplicative down-weighting with time decay**, not
+//! exclusion:
 //!
 //! ```text
-//! penalty = 1 + 0.5 * consecutive_failures      (capped at 32)
-//! weight  = 1 / (est(bytes) * penalty)
+//! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
+//! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
+//! weight                = 1 / (est(bytes) * penalty(t))
 //! ```
+//!
+//! `failures` is the raw consecutive-failure count and stays raw: it is the
+//! number a person reads in a snapshot (the Go model's `ConsecutiveFails()`).
+//! Only the penalty sees the decayed figure. Without decay, a route that
+//! collected enough failures to reach the cap would never be selected again,
+//! so it could never earn the success that clears the count: a hard circuit
+//! breaker under another name. The Go spec review filed that as F4 and fixed
+//! it with [`FAIL_HALF_LIFE`]; see [`RouteHealth::effective_failures`].
 //!
 //! A success clears the consecutive-failure count. When every route is
 //! capped, the comparison degrades to pure `est`, so the least-bad route still
@@ -50,6 +60,16 @@ use crate::config::RouteConfig;
 pub const FAIL_STEP: f64 = 0.5;
 /// Maximum penalty factor.
 pub const FAIL_CAP: f64 = 32.0;
+/// Half-life of the failure count's time decay.
+///
+/// Two minutes, matching the Go reference's `failHalfLife`. A route that fails
+/// and then stays quiet for two minutes is down-weighted half as much; a
+/// capped route (~62 failures) is back near `1×` after ~12 minutes and
+/// competes normally again. Shorter (30 s) would retry a genuinely degrading
+/// route often enough to slow every user request; longer (30 min) approaches
+/// "never recovers", which is the disguised circuit breaker this constant
+/// exists to avoid.
+pub const FAIL_HALF_LIFE: Duration = Duration::from_secs(120);
 /// Fewest samples a fit needs.
 ///
 /// Three, not ten: a route that just recovered should not be kept waiting, and
@@ -146,7 +166,16 @@ struct RouteHealth {
     /// on the pick path, and never by a reader).
     fit: Option<Fit>,
     /// Consecutive failures since the last success.
+    ///
+    /// This is the **raw** count: [`RouteSnapshot::consecutive_failures`]
+    /// reports it unchanged (as the Go model's `ConsecutiveFails()` does) and
+    /// only [`Self::effective_failures`] decays it.
     failures: u32,
+    /// When `failures` last increased: the reference point for the time decay.
+    /// `None` when there are no failures, or when the count predates a clock
+    /// (a hand-built fixture). Cleared by a success, as the Go model clears
+    /// `lastFailAt`.
+    last_failure_at: Option<Instant>,
     /// Successful responses that produced a usable sample (the Go model's
     /// `success`). A zero-byte success proves the route but is not a sample.
     successes: u64,
@@ -169,6 +198,7 @@ impl RouteHealth {
             samples: VecDeque::with_capacity(MAX_SAMPLES),
             fit: None,
             failures: 0,
+            last_failure_at: None,
             successes: 0,
             failed_total: 0,
             proven: false,
@@ -177,8 +207,43 @@ impl RouteHealth {
         }
     }
 
-    fn penalty(&self) -> f64 {
-        (1.0 + FAIL_STEP * f64::from(self.failures)).min(FAIL_CAP)
+    /// The penalty factor to multiply `estimate` by at `now`.
+    ///
+    /// Decays with time since the last failure; see
+    /// [`Self::effective_failures`]. `now` is the caller's clock, never
+    /// `Instant::now()` here, so a test can describe any future.
+    fn penalty(&self, now: Instant) -> f64 {
+        (1.0 + FAIL_STEP * self.effective_failures(now)).min(FAIL_CAP)
+    }
+
+    /// The consecutive-failure count after time decay, at `now`.
+    ///
+    /// `failures * 0.5^(elapsed / FAIL_HALF_LIFE)`: a route that fails and
+    /// then stays quiet loses half its down-weighting every
+    /// [`FAIL_HALF_LIFE`]. The count itself is never rewritten — only the
+    /// penalty reads this — so a snapshot still reports what happened, and a
+    /// success is still what clears the count. The Go reference's
+    /// `EffectiveFails()`; the Go spec review filed the missing decay as F4,
+    /// because without it a capped route could never be selected again to
+    /// earn that success: a hard circuit breaker in disguise.
+    ///
+    /// The two `1:1` branches are the Go model's edge cases, kept visible
+    /// rather than folded into the formula: a count with no recorded instant
+    /// (a hand-built fixture) and `elapsed <= 0` (a clock that has not moved)
+    /// both read the raw count.
+    fn effective_failures(&self, now: Instant) -> f64 {
+        if self.failures == 0 {
+            return 0.0;
+        }
+        let Some(last) = self.last_failure_at else {
+            return f64::from(self.failures);
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed.is_zero() {
+            return f64::from(self.failures);
+        }
+        let half_lives = elapsed.as_secs_f64() / FAIL_HALF_LIFE.as_secs_f64();
+        f64::from(self.failures) * 0.5f64.powf(half_lives)
     }
 
     /// Estimated completion time for `bytes` tunnel bytes.
@@ -196,6 +261,9 @@ impl RouteHealth {
 
     fn observe_success(&mut self, bytes: u64, elapsed: Duration) {
         self.failures = 0;
+        // A success is the reset point of the decay too: the next failure
+        // starts a fresh count from its own instant, never from a stale one.
+        self.last_failure_at = None;
         self.proven = true;
         self.successes = self.successes.saturating_add(1);
         self.last_used = Some(Instant::now());
@@ -225,9 +293,21 @@ impl RouteHealth {
     }
 
     fn observe_failure(&mut self) {
+        self.observe_failure_at(Instant::now());
+    }
+
+    /// `observe_failure` with the caller's clock, so tests can place failures
+    /// on a timeline the decay can then be measured against. Production
+    /// supplies `Instant::now()` through [`Self::observe_failure`]; tests
+    /// supply a fixed `t0` so the decay can be described exactly.
+    fn observe_failure_at(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         self.failed_total = self.failed_total.saturating_add(1);
-        self.last_used = Some(Instant::now());
+        self.last_used = Some(now);
+        // Each failure restarts the decay window: a route that keeps failing
+        // keeps its full down-weighting, while one that goes quiet recovers
+        // (the Go model's `lastFailAt`).
+        self.last_failure_at = Some(now);
     }
 
     /// Leasts squares over the kept samples: `ms = a + k * KB`.
@@ -532,7 +612,7 @@ impl RoutePolicy {
                 }
                 continue;
             }
-            let estimate = health.estimate(bytes) * health.penalty();
+            let estimate = health.estimate(bytes) * health.penalty(now);
             if best
                 .map(|(_, value)| value)
                 .is_none_or(|value| estimate < value)
@@ -567,6 +647,9 @@ impl RoutePolicy {
         // The reason names the strongest down-weighting among the candidates
         // that lost, not the winner's own (zero) failure count: "failure 4 of
         // route A made route B win" is the decision that actually happened.
+        // The number is the raw consecutive count, the same figure a snapshot
+        // shows; the penalty that decided the pick also scales it by time, and
+        // a log line cannot name a multiplier without its `now`.
         let worst_failures = self
             .candidates
             .iter()
@@ -996,11 +1079,195 @@ mod tests {
         }
         assert_eq!(policy.failures(0), 80);
         let health = policy.candidates[0].health.lock().unwrap();
-        assert!((health.penalty() - FAIL_CAP).abs() < f64::EPSILON);
+        // 80 failures need 44 s of quiet before the cap stops biting; this
+        // test is milliseconds old, so the cap is reached exactly.
+        assert_eq!(health.penalty(Instant::now()), FAIL_CAP);
         drop(health);
         policy.observe_success(0, 1000, Duration::from_millis(10));
         assert_eq!(policy.failures(0), 0);
         assert!(policy.is_proven(0));
+    }
+
+    /// One half-life of quiet halves the down-weighting, exactly.
+    ///
+    /// `0.5^1` is representable in `f64`, so this asserts equality rather than
+    /// a tolerance: if the implementation ever switches to a hand-rolled
+    /// approximation (shifts plus a Taylor series), this fails.
+    #[test]
+    fn failure_count_halves_per_half_life() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        {
+            let mut health = policy.candidates[0].health.lock().unwrap();
+            for _ in 0..8 {
+                health.observe_failure_at(t0);
+            }
+            assert_eq!(health.failures, 8, "raw count is kept for the UI");
+            // At the instant of failure there is no elapsed time: raw count.
+            assert_eq!(health.effective_failures(t0), 8.0);
+            assert_eq!(health.penalty(t0), 1.0 + FAIL_STEP * 8.0);
+
+            let half = health.effective_failures(t0 + FAIL_HALF_LIFE);
+            assert_eq!(half, 4.0, "8 failures, one half-life quiet: 4");
+            assert_eq!(health.penalty(t0 + FAIL_HALF_LIFE), 1.0 + FAIL_STEP * 4.0);
+            assert_eq!(
+                health.effective_failures(t0 + FAIL_HALF_LIFE * 2),
+                2.0,
+                "two half-lives: a quarter"
+            );
+            // Four half-lives have decayed the count 8 -> 0.5 (penalty 1.25×,
+            // not 5×): the count, not the penalty, is what halves.
+            assert_eq!(health.effective_failures(t0 + FAIL_HALF_LIFE * 4), 0.5);
+            // The raw count never moved: decay affects the penalty only.
+            assert_eq!(health.failures, 8);
+        }
+        // The snapshot keeps reporting the raw count, as the Go model does.
+        assert_eq!(policy.snapshots()[0].consecutive_failures, 8);
+    }
+
+    /// Failures that keep arriving keep the penalty: only quiet decays.
+    ///
+    /// The Go model refreshes `lastFailAt` on every failure; a route that
+    /// fails every few seconds must not look "recovered" just because the
+    /// wall clock advanced. At a 6 s cadence a 2-minute half-life barely
+    /// decays at all (0.5^(6/120) = 0.966).
+    #[test]
+    fn continuous_failures_do_not_decay_away() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        let mut health = policy.candidates[0].health.lock().unwrap();
+        // 20 failures, one every 6 s, the last at t0 + 114 s.
+        for second in (0..120).step_by(6) {
+            health.observe_failure_at(t0 + Duration::from_secs(second));
+        }
+        assert_eq!(health.failures, 20);
+        // Six seconds after the last failure, not two minutes: the decay
+        // window restarted at t0 + 114 s, so 0.5^(6/120) = 0.966 at most.
+        let now = t0 + Duration::from_secs(120);
+        let effective = health.effective_failures(now);
+        let lost = (20.0 - effective) / 20.0;
+        assert!(
+            effective > 19.0,
+            "a still-failing route lost {lost:.3} of its penalty in 6 s"
+        );
+        assert!(
+            lost < 0.05,
+            "continuing failures decayed {lost:.3}, expected near 0"
+        );
+        // And the penalty stays well above the 1× baseline for 20 raw
+        // failures (1 + 0.5 × 19 = 10.5 at minimum).
+        let penalty = health.penalty(now);
+        assert!(
+            penalty >= 1.0 + FAIL_STEP * 19.0,
+            "penalty {penalty} collapsed while the route kept failing"
+        );
+    }
+
+    /// A capped route comes back into contention once it has been quiet long
+    /// enough — the whole point of the F4 fix.
+    ///
+    /// Arithmetic: 62 failures reach `FAIL_CAP` (1 + 0.5 × 62 = 32). Six
+    /// half-lives (12 min) leave `62 × 0.5^6 = 0.96875` effective failures, so
+    /// `penalty = 1 + 0.5 × 0.96875 = 1.484375`. Both powers are exact in
+    /// `f64` (0.5^6 = 1/64), so the assertion is an equality, not a range.
+    #[test]
+    fn capped_route_recovers_after_twelve_minutes() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        let mut health = policy.candidates[0].health.lock().unwrap();
+        for _ in 0..62 {
+            health.observe_failure_at(t0);
+        }
+        assert_eq!(health.failures, 62);
+        assert_eq!(health.penalty(t0), FAIL_CAP, "62 failures hit the cap");
+        // Eight minutes (four half-lives) already take the penalty under 3×: 62/16 = 3.875.
+        assert_eq!(
+            health.effective_failures(t0 + Duration::from_secs(8 * 60)),
+            62.0 / 16.0
+        );
+        assert_eq!(
+            health.penalty(t0 + Duration::from_secs(8 * 60)),
+            1.0 + FAIL_STEP * (62.0 / 16.0)
+        );
+        // Twelve minutes (six half-lives): 62/64 = 0.96875, penalty 1.484375.
+        let recovered = health.penalty(t0 + Duration::from_secs(12 * 60));
+        assert_eq!(recovered, 1.484_375);
+        assert!(
+            recovered < FAIL_CAP / 10.0,
+            "capped route still at {recovered}× after 12 min quiet"
+        );
+        // Twenty half-lives leave ~6 × 10^-5 failures: the penalty is back at
+        // its floor (1×), never below it. `powf` need not be correctly rounded
+        // for that exponent, so this one is a bound, not an equality.
+        let floor = health.penalty(t0 + FAIL_HALF_LIFE * 20);
+        assert!(floor >= 1.0, "penalty fell under the 1× floor: {floor}");
+        assert!(
+            floor < 1.0001,
+            "capped route still at {floor}× after 40 minutes quiet"
+        );
+    }
+
+    /// `pick_at` must use the `now` it was given, not the real clock.
+    ///
+    /// Without this, the decay is untestable: every pick would see "now",
+    /// elapsed would be microseconds, and the recovery above could never
+    /// reproduce. The fixture makes the clock load-bearing: route `fast` has
+    /// a much better estimate (weight 8 vs 1) but 62 failures, so at `t0`
+    /// its 32× penalty loses, while 12 minutes later its 1.48× penalty wins.
+    /// A `penalty()` that called `Instant::now()` internally would pick
+    /// `slow` both times, and so would a count with no decay at all.
+    #[test]
+    fn pick_at_honours_the_caller_clock() {
+        let policy = RoutePolicy::new(&[route("fast", 8.0), route("slow", 1.0)]).unwrap();
+        // Prove both routes so neither takes the exploration probe path.
+        policy.observe_success(0, 0, Duration::from_millis(1));
+        policy.observe_success(1, 0, Duration::from_millis(1));
+        let t0 = Instant::now();
+        for _ in 0..62 {
+            policy.candidates[0]
+                .health
+                .lock()
+                .unwrap()
+                .observe_failure_at(t0);
+        }
+        let bytes = 30 * 1024 * 1024;
+
+        // Same state, two clocks, two different choices.
+        let at_t0 = policy.pick_at(bytes, &[], t0).unwrap();
+        assert_eq!(at_t0.route_id, "slow", "{at_t0:?}");
+        let later = policy
+            .pick_at(bytes, &[], t0 + Duration::from_secs(12 * 60))
+            .unwrap();
+        assert_eq!(later.route_id, "fast", "{later:?}");
+
+        // The state itself did not change between the two picks.
+        assert_eq!(policy.failures(0), 62);
+    }
+
+    /// A success resets the decay window: failures after it are fresh.
+    #[test]
+    fn a_success_restarts_the_decay_window() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        {
+            let mut health = policy.candidates[0].health.lock().unwrap();
+            for _ in 0..4 {
+                health.observe_failure_at(t0);
+            }
+            health.observe_success(1024, Duration::from_millis(10));
+            assert_eq!(health.failures, 0);
+            assert_eq!(health.effective_failures(t0), 0.0);
+            // A failure five minutes later starts a brand-new window; the old
+            // instant (five minutes ago) is not reused.
+            health.observe_failure_at(t0 + Duration::from_secs(5 * 60));
+        }
+        let health = policy.candidates[0].health.lock().unwrap();
+        assert_eq!(health.failures, 1);
+        assert_eq!(
+            health.effective_failures(t0 + Duration::from_secs(7 * 60)),
+            0.5,
+            "a 2-minute-old single failure is half-weighted, not 1/32"
+        );
     }
 
     #[test]
