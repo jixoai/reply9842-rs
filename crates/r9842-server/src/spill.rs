@@ -338,12 +338,24 @@ impl Retain {
     /// somewhere), but it stops counting and stops being committable: the
     /// file is already unlinked, so disk space is reclaimed when the last
     /// reader closes it.
+    ///
+    /// The charge is what the append costs **the budget it is charged
+    /// against**, and there are two different budgets:
+    ///
+    /// * **spilled**: disk. The body's own bytes are the charge (`len`), because
+    ///   `-idem-dir`'s reservation bounds disk;
+    /// * **memory-only**: RAM. [`BufferState::push`] detaches the chunk and
+    ///   returns its resident cost, which after the detach is the chunk's own
+    ///   allocation — the payload. The charge is the same figure, and that is
+    ///   the fix: before it, the payload was the charge while the resident cost
+    ///   was 32× it in pinned read windows, so the 8 MiB budget bounded a
+    ///   number the heap ignored.
     pub(crate) fn append(&self, buffer: &BufferState, data: Bytes) {
         let len = data.len() as u64;
         if len == 0 {
             return;
         }
-        if let Some(spill) = &self.spill {
+        let charged = if let Some(spill) = &self.spill {
             if spill.append(&data).is_err() {
                 // The disk refused the bytes. Fall back to the resident
                 // buffer so the client still receives the response; the
@@ -356,11 +368,12 @@ impl Retain {
                 return;
             }
             buffer.publish_spilled(len);
+            len
         } else {
-            buffer.push(data);
-        }
+            buffer.push(data)
+        };
 
-        if self.alive.load(Ordering::Acquire) && !self.index.grow(&self.key, len) {
+        if self.alive.load(Ordering::Acquire) && !self.index.grow(&self.key, charged) {
             self.alive.store(false, Ordering::Release);
             if self.spill.is_none() {
                 // Memory-only: stop keeping, release what has been sent.
@@ -511,17 +524,21 @@ mod tests {
         for _ in 0..N {
             retain.append(&buffer, Bytes::from(vec![1u8; CHUNK]));
         }
+        // The charge is the **resident** append: `push` detaches each chunk, so
+        // what is stored is the chunk's own allocation and the charge equals its
+        // payload. Before the fix the charge was this same payload while the
+        // resident cost was 32× it in pinned read windows.
         assert_eq!(
             store.used_bytes(),
-            N * CHUNK as u64,
-            "every appended byte must be charged; a store charged only at \
-             insert time still reports 0 here"
+            N * (CHUNK as u64 + BufferState::HANDLE_BYTES),
+            "every appended chunk must be charged its resident bytes; a store \
+             charged only at insert time still reports 0 here"
         );
         assert!(retain.is_alive(), "the entry fits an unbounded budget");
         assert_eq!(
             buffer.lock().total,
             N * CHUNK as u64,
-            "the buffer's own total must agree with the store's charge"
+            "the buffer's own total must still be the payload lifetime count"
         );
     }
 
@@ -536,7 +553,10 @@ mod tests {
     #[test]
     fn an_append_past_the_budget_stops_the_body_being_retained() {
         const CHUNK: usize = 1024;
-        let store = std::sync::Arc::new(Store::with_budget(4 * CHUNK as u64));
+        // The budget is four chunks' **resident** charge, so the arithmetic is
+        // the accounting's own unit rather than a payload-only approximation.
+        const PER_CHUNK: u64 = CHUNK as u64 + BufferState::HANDLE_BYTES;
+        let store = std::sync::Arc::new(Store::with_budget(4 * PER_CHUNK));
         let buffer = std::sync::Arc::new(BufferState::new());
         let retain = Retain::new(std::sync::Arc::clone(&store), None, [0x5b; 32]);
         store.insert(
@@ -552,7 +572,7 @@ mod tests {
             retain.append(&buffer, Bytes::from(vec![2u8; CHUNK]));
             assert!(retain.is_alive(), "the entry must still be admitted");
         }
-        assert_eq!(store.used_bytes(), 4 * CHUNK as u64);
+        assert_eq!(store.used_bytes(), 4 * PER_CHUNK);
 
         // The fifth pushes it over: the entry is evicted and the append is
         // reported as refused.
@@ -596,7 +616,12 @@ mod tests {
             1,
             "a memory-only completed body must stay in the store; it is the only copy"
         );
-        assert_eq!(store.used_bytes(), 256);
+        assert_eq!(
+            store.used_bytes(),
+            256 + BufferState::HANDLE_BYTES,
+            "the charge is the resident bytes of the chunk, which after the \
+             detach is exactly its payload"
+        );
         assert!(retain.is_alive());
     }
 }

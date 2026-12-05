@@ -369,13 +369,21 @@ impl UpstreamResponse {
             match timeout(idle_timeout, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
+                        // `data` is a slice of hyper's read window, not an
+                        // allocation of its own. Both destinations detach it
+                        // (`BufferState::push` for the resident buffer, the
+                        // writer for the spill file), because a retained slice
+                        // would pin the whole window and force the reader to
+                        // reallocate on every read. See `buffer::detach_chunk`.
                         let data = data.clone();
                         match retain.as_ref() {
                             // The retention handle writes the bytes first and
                             // only then publishes the length, so a reader never
                             // sees an offset the file does not hold.
                             Some(retain) => retain.append(&buffer, data),
-                            None => buffer.push(data),
+                            None => {
+                                buffer.push(data);
+                            }
                         }
                     }
                 }

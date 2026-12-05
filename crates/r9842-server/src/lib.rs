@@ -613,13 +613,22 @@ mod sweep_tests {
     async fn the_sweep_loop_reclaims_expired_entries_with_no_lookup() {
         let store = Arc::new(Store::default());
         let buffer = Arc::new(crate::buffer::BufferState::new());
-        buffer.push(Bytes::from(vec![1u8; 1024]));
+        let resident = buffer.push(Bytes::from(vec![1u8; 1024]));
         store.insert(
             [1; 32],
             Arc::new(Retained::new(buffer, Duration::from_millis(10))),
         );
         assert_eq!(store.len(), 1);
-        assert_eq!(store.used_bytes(), 1024);
+        // The charge is the **resident** bytes — for a detached chunk that is
+        // its own allocation, i.e. its payload, with no read window behind it.
+        // `used_bytes` bounds RAM, so it must be what the chunks actually hold;
+        // `BufferState::push` returns the exact figure it charged.
+        assert_eq!(store.used_bytes(), resident);
+        assert_eq!(
+            resident,
+            1024 + crate::buffer::BufferState::HANDLE_BYTES,
+            "the charge must be the chunk's resident bytes"
+        );
 
         let (shutdown, receiver) = watch::channel(false);
         let interval = Duration::from_millis(5);

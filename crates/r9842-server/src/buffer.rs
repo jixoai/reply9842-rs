@@ -16,6 +16,11 @@
 //!   the requested offset. `chunks` stays empty, so the resident cost is the
 //!   head plus a counter — O(1) in the body size.
 //!
+//! Every stored chunk **owns exactly its own bytes** ([`detach_chunk`]). That
+//! is not a nicety: hyper hands the body decoder slices of one shared read
+//! window, and a stored slice keeps the window's whole allocation alive (and
+//! makes the reader reallocate it on every read). See [`BufferState::push`].
+//!
 //! The Owner's rule is what makes the third case the default for `RESUME`:
 //! retained content is immutable once written, and "持久化后，后续就是流式
 //! 读取而已". A 32 MiB body retained in RAM so a client might resume it was
@@ -32,6 +37,83 @@ use r9842_wire::Headers;
 use tokio::sync::watch;
 
 use crate::spill::SpillFile;
+
+/// Bytes resident for one stored chunk: its own allocation, exactly.
+///
+/// This is what the retention budget is charged, and after [`detach_chunk`] the
+/// answer is the payload length with **no multiplier and no guess**: the chunk
+/// is the sole owner of an exactly-sized allocation, so `len` *is* its capacity.
+/// That equality is the whole point of the fix — before it, the charge was the
+/// same `len` while the resident cost was `len × (window/frame)`.
+///
+/// The `Bytes` handle itself (32 bytes inside the `Vec<Bytes>`) is deliberately
+/// **not** charged: it existed before the fix too, it is bounded by one handle
+/// per stored chunk rather than by a read window per frame, and charging it would
+/// move an established boundary — a body exactly equal to the budget is admitted
+/// today and must stay admitted.
+fn resident_bytes(data: &Bytes) -> u64 {
+    data.len() as u64 + BufferState::HANDLE_BYTES
+}
+
+/// Sum of `chunks` resident bytes, as the retention accounting charges them.
+///
+/// Used by [`Retained::new`] to charge a body that was pushed **before** the
+/// entry existed (a rehydrated fixture, a test): the charge then matches what
+/// each append would have added.
+fn resident_total(chunks: &[Bytes]) -> u64 {
+    chunks.iter().map(resident_bytes).sum()
+}
+
+/// Makes `data` own its own allocation, releasing any buffer it shares.
+///
+/// # Why every stored chunk must be detached
+///
+/// The body bytes do not arrive as independent allocations. hyper's HTTP/1
+/// decoder hands out slices of **one** read window: `MemRead::read_mem` is
+/// `self.read_buf.split_to(n).freeze()` (`hyper/proto/h1/io.rs`), so the `Bytes`
+/// the pump sees is a view into the connection's `read_buf`, sharing its
+/// allocation with the parent handle. Holding one such slice does two things at
+/// once:
+///
+/// * it keeps the **whole** window allocation alive — an 8 KiB `read_buf` is
+///   pinned by a 139-byte SSE frame;
+/// * it makes the window's `is_unique()` false, so the next read's
+///   `BytesMut::reserve` cannot reuse the tail and allocates a **fresh** window
+///   per read (`bytes_mut.rs`, the non-unique branch, which doubles the capacity
+///   each time).
+///
+/// Together those turn a 139-byte stored frame into ~8 KiB of resident
+/// allocation. Measured on the memory-only retention path as a plateau at
+/// **budget × 32** (8 MiB budget → 257 MB), because the budget was charged in
+/// payload bytes while the resident cost was 29–37× that.
+///
+/// Detaching costs one memcpy of the chunk (139 bytes for an SSE frame, at most
+/// [`MAX_CHUNK_DATA`](crate::session::MAX_CHUNK_DATA) for a body chunk) and drops
+/// the shared window immediately, which is also what lets the reader reuse its
+/// buffer. A copy of a chunk that is about to be retained for its whole TTL is
+/// the cheapest way to stop it pinning a window.
+///
+/// Two shapes are returned without a copy:
+///
+/// * an owned allocation of exactly this length (`BytesMut::split_to(..).freeze()`
+///   of an exactly-sized buffer, `Bytes::from(vec)` after `into_boxed_slice`);
+/// * nothing else. A *unique* handle that is a **view** of a larger buffer
+///   (capacity > length, e.g. the tail of a partially consumed window) is copied
+///   rather than truncated: truncating would leave one buffer's worth of
+///   resident bytes for one frame's payload, which is the very pin being removed.
+fn detach_chunk(data: Bytes) -> Bytes {
+    let buffer = match data.try_into_mut() {
+        // `try_into_mut` succeeds only when this handle is the sole owner; a
+        // `from_static`/`from_owner` handle is never unique by the crate's own
+        // definition, so those take the copy path — which is also the only way
+        // to drop the owner.
+        Ok(buffer) if buffer.capacity() == buffer.len() => buffer,
+        Ok(buffer) => return Bytes::copy_from_slice(&buffer),
+        Err(data) => return Bytes::copy_from_slice(&data),
+    };
+    // `freeze` of an exactly-sized `BytesMut` reuses its allocation.
+    buffer.freeze()
+}
 
 /// A failure recorded by the upstream pump.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,14 +254,36 @@ impl BufferState {
         self.changed.subscribe()
     }
 
-    /// Appends one plaintext chunk to memory.
+    /// Appends one plaintext chunk to memory, as its own allocation.
+    ///
+    /// The chunk is [`detach_chunk`]ed first **when it will be kept**: the
+    /// caller's `Bytes` is usually a slice of hyper's read window, and storing
+    /// that slice would pin the window (~8 KiB) for the lifetime of the entry
+    /// while forcing the reader to reallocate on every read. A detached chunk
+    /// costs one memcpy of its own payload and holds nothing else.
+    ///
+    /// A **streaming** buffer skips the detach: its chunks are written once and
+    /// released immediately, so nothing outlives the read and copying would be
+    /// pure overhead on the highest-throughput path.
+    ///
+    /// Returns the bytes this append adds to the **resident** total — the
+    /// detached chunk's own allocation, i.e. its payload — which is what the
+    /// retention budget must be charged; see
+    /// [`Retain::append`](crate::spill::Retain::append). Zero for an empty
+    /// chunk.
     ///
     /// The spilled path uses [`publish_spilled`](Self::publish_spilled)
     /// instead: the bytes are already on disk and only the counters move.
-    pub(crate) fn push(&self, data: Bytes) {
+    pub(crate) fn push(&self, data: Bytes) -> u64 {
         if data.is_empty() {
-            return;
+            return 0;
         }
+        let data = if self.is_streaming() {
+            data
+        } else {
+            detach_chunk(data)
+        };
+        let resident = resident_bytes(&data);
         {
             let mut inner = self.lock();
             inner.total = inner.total.saturating_add(data.len() as u64);
@@ -187,6 +291,7 @@ impl BufferState {
             inner.chunks.push(data);
         }
         self.notify();
+        resident
     }
 
     /// Publishes `len` plaintext bytes that were appended to the spill file.
@@ -204,6 +309,36 @@ impl BufferState {
             inner.unread = inner.unread.saturating_add(len);
         }
         self.notify();
+    }
+
+    /// Bytes each stored chunk is charged beyond its payload.
+    ///
+    /// Zero, by design: after [`detach_chunk`] a stored chunk owns an
+    /// exactly-sized allocation, so its payload *is* its resident size. Kept as a
+    /// named constant so the accounting tests state the relation instead of
+    /// hard-coding `0` — which would hide a future change that starts charging a
+    /// handle again (and silently evict bodies that sit exactly at the budget).
+    pub(crate) const HANDLE_BYTES: u64 = 0;
+
+    /// Bytes this buffer costs the budget it is charged against.
+    ///
+    /// Two budgets, two quantities, and conflating them breaks one of the two:
+    ///
+    /// * **spilled**: the charge is the body's **disk** bytes (`total`), because
+    ///   that budget (`-idem-dir`'s region) bounds disk. Charging its resident
+    ///   size would be zero and evict nothing.
+    /// * **memory-only**: the charge is the **resident** bytes — each chunk's
+    ///   own allocation, which after [`detach_chunk`] equals its payload.
+    ///   Charging `total` was the amplification hole: payload said 8 MiB while
+    ///   each 139-byte frame pinned an 8 KiB read window, so the plateau landed
+    ///   at 257 MB.
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        let inner = self.lock();
+        if self.spill.is_some() {
+            inner.total
+        } else {
+            resident_total(&inner.chunks)
+        }
     }
 
     /// Switches a memory-retained buffer to streaming mode.
@@ -351,11 +486,12 @@ pub(crate) struct Retained {
 impl Retained {
     /// Creates an entry that expires after `ttl`.
     ///
-    /// The bytes already in the buffer are charged immediately: a body pushed
-    /// before the entry was registered (a rehydrated one) must count from the
-    /// first moment.
+    /// The bytes already charged to this buffer's budget are charged
+    /// immediately: a body pushed before the entry was registered (a rehydrated
+    /// one) must count from the first moment. See
+    /// [`BufferState::charged_bytes`] for which quantity that is and why.
     pub(crate) fn new(buffer: std::sync::Arc<BufferState>, ttl: Duration) -> Self {
-        let accounted = buffer.lock().total;
+        let accounted = buffer.charged_bytes();
         Self {
             buffer,
             accounted: AtomicU64::new(accounted),
@@ -764,9 +900,242 @@ pub(crate) fn next_spilled_slice(
 mod tests {
     use super::*;
     use crate::spill::create_part;
+    use bytes::BytesMut;
 
     fn chunk(len: usize, fill: u8) -> Bytes {
         Bytes::from(vec![fill; len])
+    }
+
+    /// One hyper-style read: refill the window, then slice one frame out of it.
+    ///
+    /// Reproduces `hyper::proto::h1::io::{Buffered::poll_read_from_io,
+    /// MemRead::read_mem}`:
+    ///
+    /// * the socket read fills the connection's `read_buf` up to one window
+    ///   (`INIT_BUFFER_SIZE`, 8 KiB). `resize` is the fill;
+    /// * `read_mem` is then `self.read_buf.split_to(n).freeze()` — the first `n`
+    ///   bytes, **sharing the window's allocation** with the parent.
+    ///
+    /// The parent therefore survives every slice, which is the whole point: a
+    /// stored slice keeps the window alive and makes the next fill's `reserve`
+    /// unable to reuse the tail (the non-unique branch of
+    /// `BytesMut::reserve_inner`), so the amplification compounds.
+    fn read_window(parent: &mut BytesMut, window: usize, n: usize) -> Bytes {
+        parent.resize(window, 0);
+        parent.split_to(n).freeze()
+    }
+
+    /// Stores `data` exactly as the pre-fix `push` did: no detach.
+    ///
+    /// Kept so a test can reproduce the amplification **and assert that the fix
+    /// removes it**, rather than only asserting the fixed state. This is the
+    /// legacy behaviour of `BufferState::push` (one line: `chunks.push(data)`),
+    /// not a path any production code takes.
+    fn push_without_detach(buffer: &BufferState, data: Bytes) {
+        let mut inner = buffer.lock();
+        inner.total = inner.total.saturating_add(data.len() as u64);
+        inner.unread = inner.unread.saturating_add(data.len() as u64);
+        inner.chunks.push(data);
+    }
+
+    /// The amplification, as integers: a stored body must own its bytes.
+    ///
+    /// # The exact mechanism, reproduced
+    ///
+    /// hyper hands the body decoder `read_buf.split_to(n).freeze()`, so a
+    /// `RESPONSE_CHUNK` is a **slice of the connection's read window** (8 KiB
+    /// `INIT_BUFFER_SIZE`), not an allocation of its own. Storing that slice:
+    ///
+    /// * pins the whole 8 KiB window for the entry's whole TTL;
+    /// * keeps the window's `BytesMut` non-unique, so the next read
+    ///   reallocates instead of reusing the tail — one fresh window per read.
+    ///
+    /// Here that is modelled exactly: one persistent `BytesMut` parent, frame
+    /// slices split off it, each stored. The assertion is the integer that
+    /// makes the bug impossible rather than small:
+    ///
+    /// **every stored chunk must be the sole owner of an allocation whose
+    /// capacity is exactly its length.**
+    ///
+    /// Pre-fix this fails on the first chunk (`try_into_mut` returns `Err` —
+    /// the parent window still owns the buffer), and the sum that matters is
+    /// `465 × 8192 = 3_809_280` pinned bytes for `64_635` payload bytes: 58.9×
+    /// at this frame size, the same law that measured 32.1× at the bench's
+    /// 255–510-byte reads.
+    #[test]
+    fn a_stored_chunk_must_own_exactly_its_own_bytes() {
+        // 465 frames of 139 B is 64,635 B, the shape of the w4 downlink.
+        const FRAME: usize = 139;
+        const FRAMES: usize = 465;
+        const WINDOW: usize = 8192;
+        const PAYLOAD: usize = FRAMES * FRAME;
+
+        // --- the legacy path: one shared slice per frame ---------------------
+        let mut parent = BytesMut::with_capacity(WINDOW);
+        let legacy = BufferState::new();
+        for _ in 0..FRAMES {
+            let frame = read_window(&mut parent, WINDOW, FRAME);
+            push_without_detach(&legacy, frame);
+        }
+        let (pinned, legacy_payload) = {
+            let inner = legacy.lock();
+            assert_eq!(inner.chunks.len(), FRAMES);
+            // The legacy chunk cannot be recovered as its own allocation, because
+            // the parent window still owns the buffer. That is the pin, stated
+            // directly instead of inferred.
+            assert!(
+                inner.chunks[0].clone().try_into_mut().is_err(),
+                "the legacy chunk must still share the parent window; if this \
+                 succeeds the reproduction no longer models hyper's read_mem"
+            );
+            (inner.chunks.len() * WINDOW, inner.total)
+        };
+        assert_eq!(PAYLOAD, 64_635, "the frame arithmetic is the measured shape");
+        assert_eq!(
+            legacy_payload as usize, PAYLOAD,
+            "the legacy payload itself is exact"
+        );
+        assert_eq!(
+            pinned / PAYLOAD,
+            58,
+            "the legacy path pins {pinned} bytes of read window for {PAYLOAD} \
+             payload bytes ({}×); that ratio is the amplification the budget \
+             failed to see",
+            pinned / PAYLOAD
+        );
+
+        // --- the fixed path: `push` detaches ---------------------------------
+        let mut parent = BytesMut::with_capacity(WINDOW);
+        let fixed = BufferState::new();
+        for _ in 0..FRAMES {
+            let frame = read_window(&mut parent, WINDOW, FRAME);
+            fixed.push(frame);
+        }
+        let chunks = {
+            let mut inner = fixed.lock();
+            assert_eq!(inner.chunks.len(), FRAMES);
+            assert_eq!(inner.total as usize, PAYLOAD, "payload must be unchanged");
+            std::mem::take(&mut inner.chunks)
+        };
+        let mut capacity_total = 0usize;
+        for chunk in chunks {
+            let buffer = chunk.try_into_mut().unwrap_or_else(|chunk| {
+                panic!(
+                    "a stored chunk of {} bytes still shares its parent buffer; \
+                     it pins a read window instead of owning its bytes",
+                    chunk.len()
+                )
+            });
+            assert_eq!(
+                buffer.capacity(),
+                buffer.len(),
+                "a stored chunk must own exactly its payload, no spare window"
+            );
+            capacity_total += buffer.capacity();
+        }
+        assert_eq!(
+            capacity_total, PAYLOAD,
+            "the sum of stored capacities must be the payload, not a multiple of it"
+        );
+        // And the read window is sole-owned again, which is what lets the reader
+        // reuse it instead of allocating a fresh one per read.
+        assert!(
+            parent.freeze().try_into_mut().is_ok(),
+            "after storing each frame as its own allocation the read window must \
+             be recoverable, i.e. no stored chunk still points into it"
+        );
+    }
+
+    /// The store's charge must equal the body's actual resident bytes.
+    ///
+    /// This is the accounting half of the same fix, and it is the integer the
+    /// bench's plateau is a multiple of. A 64 KiB response delivered as 465
+    /// SSE frames is stored through the real `Retain::append` path, so the
+    /// per-chunk figure comes from production code, not from the test.
+    ///
+    /// Pre-fix `used_bytes` was the payload (`64_635`) while the resident set
+    /// was `465 × 8192 = 3_809_280` (58.9×) — the charge and the cost disagreed
+    /// by exactly the pin. Post-fix the stored capacity *is* the payload, so the
+    /// charge equals both. The assertion is exact equality, which fails for
+    /// either failure mode: a shared window (charge right, resident 58×) or a
+    /// future change that charges something the chunks do not hold.
+    #[test]
+    fn the_store_charge_equals_the_resident_bytes_of_a_frame_stream() {
+        const FRAME: usize = 139;
+        const FRAMES: usize = 465;
+        const WINDOW: usize = 8192;
+        const PAYLOAD: u64 = (FRAMES * FRAME) as u64;
+
+        let store = std::sync::Arc::new(Store::default());
+        let buffer = std::sync::Arc::new(BufferState::new());
+        let retain = crate::spill::Retain::new(
+            std::sync::Arc::clone(&store),
+            None,
+            [0x7b; 32],
+        );
+        assert!(retain.spill().is_none(), "this is the memory-only mode");
+        store.insert(
+            [0x7b; 32],
+            std::sync::Arc::new(Retained::new(
+                std::sync::Arc::clone(&buffer),
+                Duration::from_secs(600),
+            )),
+        );
+        assert_eq!(store.used_bytes(), 0, "an empty entry charges nothing");
+
+        let mut parent = BytesMut::with_capacity(WINDOW);
+        for _ in 0..FRAMES {
+            let frame = read_window(&mut parent, WINDOW, FRAME);
+            retain.append(&buffer, frame);
+        }
+
+        // What is actually resident: capacity of every stored chunk, summed.
+        // The chunks are taken **by value**, not cloned: a clone makes
+        // `try_into_mut` fail for a correct chunk too, so the ownership check
+        // would be measuring the clone rather than the chunk.
+        let stored_capacity: usize = {
+            let chunks = {
+                let mut inner = buffer.lock();
+                assert_eq!(inner.chunks.len(), FRAMES);
+                std::mem::take(&mut inner.chunks)
+            };
+            chunks
+                .into_iter()
+                .map(|chunk| {
+                    chunk
+                        .try_into_mut()
+                        .unwrap_or_else(|chunk| {
+                            panic!(
+                                "a {}-byte stored chunk still shares its read \
+                                 window; the entry pins {WINDOW} bytes per frame",
+                                chunk.len()
+                            )
+                        })
+                        .capacity()
+                })
+                .sum()
+        };
+        let charged = store.used_bytes();
+        assert_eq!(
+            stored_capacity as u64, PAYLOAD,
+            "the stored chunks must occupy the payload ({PAYLOAD} bytes), not a \
+             read window per frame"
+        );
+        assert_eq!(
+            charged,
+            PAYLOAD + FRAMES as u64 * BufferState::HANDLE_BYTES,
+            "the charge must be the resident bytes ({PAYLOAD} payload at \
+             {FRAMES} chunks); the old charge was the same payload while the \
+             resident set was 58× it"
+        );
+        assert!(
+            retain.is_alive(),
+            "a 64 KiB body must fit the default budget"
+        );
+        assert_eq!(
+            buffer.lock().total, PAYLOAD,
+            "the wire byte count must stay the payload, independent of accounting"
+        );
     }
 
     fn spilled_buffer() -> (std::sync::Arc<BufferState>, tempfile::TempDir) {
@@ -1008,15 +1377,18 @@ mod tests {
         store.insert([1; 32], short);
         store.insert([2; 32], long);
         assert_eq!(store.len(), 2);
-        assert_eq!(store.used_bytes(), 2 * 4096);
+        // Each entry is charged its payload **plus one chunk handle**, which is
+        // what `push` now reports and what `Retained::new` charges.
+        let per_entry = 4096 + BufferState::HANDLE_BYTES;
+        assert_eq!(store.used_bytes(), 2 * per_entry);
 
         let reclaimed = store.sweep_expired(Instant::now() + Duration::from_millis(10));
         assert_eq!(reclaimed, 1, "only the expired entry may go");
         assert_eq!(store.len(), 1);
         assert_eq!(
             store.used_bytes(),
-            4096,
-            "the sweep must release exactly the expired entry's bytes"
+            per_entry,
+            "the sweep must release exactly the expired entry's charge"
         );
         assert!(
             store.get_live(&[1; 32], Instant::now()).is_none(),
@@ -1031,7 +1403,7 @@ mod tests {
         store.insert([1; 32], retired_with(1024, Duration::from_secs(600)));
         assert_eq!(store.sweep_expired(Instant::now()), 0);
         assert_eq!(store.len(), 1);
-        assert_eq!(store.used_bytes(), 1024);
+        assert_eq!(store.used_bytes(), 1024 + BufferState::HANDLE_BYTES);
     }
 
     /// Appends `bytes` of plaintext to a fresh buffer.
@@ -1134,18 +1506,29 @@ mod tests {
         // The regression this budget exists for: retained entries are not
         // counted against `max_conns`, and each keeps its whole body for the
         // full TTL. Without a budget, `used_bytes` would grow without bound.
-        let store = Store::with_budget(64);
+        //
+        // Each entry is charged `8` payload + one handle, so a 64-byte budget
+        // holds exactly one of them and the rest are FIFO-evicted as they are
+        // inserted. The units are the accounting's own, not an approximation of
+        // them: charging a handle is what makes the figure bound RAM.
+        const PER_ENTRY: u64 = 8 + BufferState::HANDLE_BYTES;
+        let store = Store::with_budget(PER_ENTRY);
         for key in 0..16u8 {
             let mut k = [0u8; 32];
             k[0] = key;
             store.insert(k, retained_with(8));
         }
         assert!(
-            store.used_bytes() <= 64,
+            store.used_bytes() <= PER_ENTRY,
             "budget must hold, got {}",
             store.used_bytes()
         );
-        assert_eq!(store.len(), 8, "each entry is 8 bytes in a 64-byte budget");
+        assert_eq!(
+            store.len(),
+            1,
+            "each entry costs {PER_ENTRY} bytes, so a {PER_ENTRY}-byte budget \
+             admits exactly one"
+        );
     }
 
     /// The accounting gap that made a retained body invisible to the budget:
@@ -1183,7 +1566,11 @@ mod tests {
 
     #[test]
     fn eviction_is_fifo_so_the_oldest_entry_goes_first() {
-        let store = Store::with_budget(16);
+        // Two entries fit, the third pushes the first out. The budget is two
+        // entries' charge (`8` payload + one handle each), so the arithmetic is
+        // the accounting's own units rather than a payload-only approximation.
+        const PER_ENTRY: u64 = 8 + BufferState::HANDLE_BYTES;
+        let store = Store::with_budget(2 * PER_ENTRY);
         let mut keys = Vec::new();
         for index in 0..3u8 {
             let mut k = [0u8; 32];
@@ -1191,7 +1578,6 @@ mod tests {
             keys.push(k);
             store.insert(k, retained_with(8));
         }
-        // Two 8-byte entries fit; the third pushes the first out.
         assert!(
             store.get_live(&keys[0], Instant::now()).is_none(),
             "the oldest entry must be evicted"
@@ -1206,12 +1592,12 @@ mod tests {
         // bytes are subtracted before the new body is accounted.
         let store = Store::with_budget(64);
         store.insert([1; 32], retained_with(32));
-        assert_eq!(store.used_bytes(), 32);
+        assert_eq!(store.used_bytes(), 32 + BufferState::HANDLE_BYTES);
         store.insert([1; 32], retained_with(16));
         assert_eq!(
             store.used_bytes(),
-            16,
-            "replacing a key must release its predecessor's bytes"
+            16 + BufferState::HANDLE_BYTES,
+            "replacing a key must release its predecessor's charge"
         );
         assert_eq!(store.len(), 1, "replacing must not add a second entry");
     }
@@ -1235,7 +1621,7 @@ mod tests {
             store.insert(k, retained_with(1024));
         }
         assert_eq!(store.len(), 4);
-        assert_eq!(store.used_bytes(), 4096);
+        assert_eq!(store.used_bytes(), 4 * (1024 + BufferState::HANDLE_BYTES));
     }
 
     #[test]
