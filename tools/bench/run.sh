@@ -26,6 +26,13 @@ CONC_EXPLICIT=0
 BENCH_DELTA=auto
 BENCH_RESUME=auto
 BENCH_DOWNLINK=auto
+# Retention storage for the Rust server. `off` keeps the memory fallback that
+# every earlier cell measured (retention clamped to MEMORY_RETENTION_BYTES =
+# 8 MiB, body in RAM). `on` passes `-idem-dir` so the server spools retained
+# bodies to disk and reads them back with `pread`, which is the production
+# configuration. Default `off` on purpose: it keeps the new cells comparable
+# with the 2026-12-05 matrix, and the disk path is opted into explicitly.
+BENCH_IDEM_DIR=off
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,9 +52,23 @@ while [[ $# -gt 0 ]]; do
     --delta) BENCH_DELTA="$2"; shift 2;;
     --resume) BENCH_RESUME="$2"; shift 2;;
     --downlink) BENCH_DOWNLINK="$2"; shift 2;;
+    --idem-dir) BENCH_IDEM_DIR="$2"; shift 2;;
     *) echo "unknown flag: $1" >&2; exit 2;;
   esac
 done
+
+# `--idem-dir` is the *Rust* server's disk idempotency region flag
+# (`crates/r9842-server/src/cli.rs:146`), not `-spool-dir` — that one is the
+# Go server's. An unrecognised value would silently fall through to the
+# memory path and produce a cell labelled "disk" that measured RAM.
+case "$BENCH_IDEM_DIR" in
+  on|off) ;;
+  *) echo "--idem-dir must be on|off (got '$BENCH_IDEM_DIR')" >&2; exit 2;;
+esac
+if [[ "$BENCH_IDEM_DIR" == "on" && "$SERVER_KIND" != "rust-server" ]]; then
+  echo "warning: --idem-dir on is only wired for --server-kind rust-server;" \
+       "server kind $SERVER_KIND ignores it" >&2
+fi
 
 case "$SCENARIO" in
   w1) UPSTREAM_RATE=0;      REQ_BODY_MB=0.016; DOWN_KB=4;   DEF_CONC=1;;
@@ -113,10 +134,27 @@ DICTS="$OUT/dicts"; mkdir -p "$DICTS"
 if [[ "$SERVER_KIND" == "rust-server" ]]; then
   # 生产版 Rust 服务端：有字典，所以 delta 能真正命中。
   # 这是第一个「Rust 客户端 ↔ Rust 服务端」可以跑出真实 delta 数字的组合。
+  #
+  # `-idem-dir` opts into the disk-backed retention path: a retained response
+  # is spooled to `<idem-dir>/<blake3>.part`, committed to `.body` + `.meta`,
+  # and read back with `pread`, so the resident cost is the index, not the
+  # body. Without it `retention_cap_bytes()` clamps retention to
+  # MEMORY_RETENTION_BYTES (8 MiB) *and* keeps the body in RAM — a
+  # configuration production never runs. Off by default so the flag's cells
+  # stay comparable with the memory-fallback cells of the 2026-12-05 run.
+  IDEM_ARGS=()
+  if [[ "$BENCH_IDEM_DIR" == "on" ]]; then
+    IDEM="$OUT/idem"; mkdir -p "$IDEM"
+    IDEM_ARGS=(-idem-dir "$IDEM")
+    echo "rust-server: disk retention (-idem-dir $IDEM)"
+  else
+    echo "rust-server: memory retention (no -idem-dir, clamped to 8 MiB)"
+  fi
   "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \
     -upstream "http://127.0.0.1:$UP_PORT" \
     -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" \
     -dict-dir "$DICTS" -dict-mb 256 -max-conns 64 \
+    ${IDEM_ARGS[@]+"${IDEM_ARGS[@]}"} \
     > "$OUT/server.log" 2>&1 &
 elif [[ "$SERVER_KIND" == "testserver" ]]; then
   "$SERVER_BIN" -listen "127.0.0.1:$SRV_PORT" \

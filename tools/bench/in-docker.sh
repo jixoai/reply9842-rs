@@ -42,14 +42,56 @@ done
 #   mkdir /out/sub; echo x > ...     -> NOT visible on host  ❌
 #
 # The container writes into its overlay layer and the files vanish with
-# `--rm`. That silently emptied the delta history for every bench run: the
+# `--rm`.  That silently emptied the delta history for every bench run: the
 # client logged `write_body OK` for all 7 distinct bodies while the host
 # directory stayed empty, so delta hit rate was 0% and Rust looked 2.6x
 # slower than Go purely because it never compressed the 16.7 KiB body.
+# (Re-measured 2026-12-05 on Docker 27.5.1: a container-created subdirectory
+# *did* propagate on this machine. The historical failure was real on the
+# Docker Desktop build it was measured with; pre-creating costs nothing, so
+# the conservative assumption stays.)
 #
 # Creating the dirs here (host side) makes them part of the mount point, so
 # writes inside them do reach the host.
-mkdir -p "$OUT"/{cert,spool,history}
+#
+# `dicts` and `idem` are included: run.sh mkdir-p's `dicts` itself, but the
+# disk-retention cell (`--idem-dir on`) writes thousands of `.body`/`.meta`
+# files into `idem`, and those are the evidence for the spooled-bytes column.
+mkdir -p "$OUT"/{cert,spool,history,dicts,idem}
+
+# Optional build-cache mounts, all default-off so the stock invocation keeps
+# building into the container's own /tmp (host repos untouched).
+#
+# Why they exist: a cold release build inside the container is ~6 minutes and
+# the Go side additionally needs `go1.27.3` from a proxy (the image ships
+# 1.24.13; `go.mod` requires 1.27.3). Measuring is not what a cold download
+# should spend its time on. Point these at *repo-external* directories:
+#
+#   BENCH_TARGET_CACHE=DIR      host dir mounted at /tmp/target (cargo target)
+#   BENCH_GOMODCACHE=DIR        host dir mounted at /root/go/pkg/mod
+#   BENCH_CARGO_REGISTRY=DIR    host ~/.cargo/registry, mounted read-only
+#   BENCH_CARGO_CONFIG=FILE     cargo config.toml (source replacement)
+#   BENCH_OFFLINE=1             CARGO_NET_OFFLINE=true + GOPROXY=off
+#
+# Never point BENCH_TARGET_CACHE at a path inside the repo: it would leave an
+# untracked multi-hundred-MB directory in the work tree.
+MOUNTS=()
+if [[ -n "${BENCH_TARGET_CACHE:-}" ]]; then
+  mkdir -p "$BENCH_TARGET_CACHE"; MOUNTS+=(-v "$BENCH_TARGET_CACHE:/tmp/target")
+fi
+if [[ -n "${BENCH_GOMODCACHE:-}" ]]; then
+  mkdir -p "$BENCH_GOMODCACHE"; MOUNTS+=(-v "$BENCH_GOMODCACHE:/root/go/pkg/mod")
+fi
+if [[ -n "${BENCH_CARGO_REGISTRY:-}" ]]; then
+  MOUNTS+=(-v "$BENCH_CARGO_REGISTRY:/usr/local/cargo/registry:ro")
+fi
+if [[ -n "${BENCH_CARGO_CONFIG:-}" ]]; then
+  MOUNTS+=(-v "$BENCH_CARGO_CONFIG:/usr/local/cargo/config.toml:ro")
+fi
+OFFLINE_ENV=()
+if [[ "${BENCH_OFFLINE:-0}" == "1" ]]; then
+  OFFLINE_ENV=(-e CARGO_NET_OFFLINE=true -e GOPROXY=off)
+fi
 
 if ! $DOCKER image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "building $IMAGE ..."
@@ -57,6 +99,8 @@ if ! $DOCKER image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 # --rm + no host networking: the container's ports and TIME_WAIT table die with it.
+# The optional cache mounts are appended before the image name; with none set,
+# the command is byte-identical to the stock invocation.
 exec $DOCKER run --rm \
   -v "$ROOT:/src" \
   -v "$GO_ROOT:/reply9842" \
@@ -64,6 +108,7 @@ exec $DOCKER run --rm \
   -w /src \
   -e CARGO_TARGET_DIR=/tmp/target \
   -e RUSTUP_TOOLCHAIN=1.100.1-aarch64-unknown-linux-gnu \
+  ${OFFLINE_ENV[@]+"${OFFLINE_ENV[@]}"} ${MOUNTS[@]+"${MOUNTS[@]}"} \
   "$IMAGE" \
   bash -euo pipefail -c '
     set -euo pipefail

@@ -11,11 +11,37 @@ import time
 import http.client
 
 
-def body_for(seq: int, size: int) -> bytes:
-    """Deterministic, highly compressible body (delta-friendly)."""
-    unit = (b"the quick brown fox jumps over the lazy dog %d\n" % (seq % 7))
-    reps = max(1, size // len(unit))
-    return (unit * reps)[:size]
+TAIL_LEN = 64
+
+
+def body_for(seq: int, size: int, worker: int = 0) -> bytes:
+    """Deterministic body: one shared prefix plus a per-request unique tail.
+
+    Two constraints pull in opposite directions and both are load-bearing:
+
+    * **Every request needs a distinct `idem_key`.** The Go server replays a
+      completed response for a repeated key without contacting the upstream
+      (`cmd/server/main.go:452-455`). With the previous `(unit * reps)[:size]`
+      body (unit varied only by `seq % 7`) a W4 run had **7 distinct bodies**,
+      so 5746 of 5757 requests were replayed and the whole cell measured a
+      cache, not a tunnel.
+    * **Delta must still hit.** A 64-byte tail on a 1 MiB body leaves ~99.6%
+      of the 4 KiB blocks reusable, far above both matchers: Go
+      `internal/basefind/finder.go` `minReuseRatio = 0.5` (reused bytes /
+      baseline bytes) and Rust `crates/r9842-history/src/store.rs`
+      `reused * 2 >= size`.
+
+    The tail carries `(seq, worker)`; `seq` restarts at 1 in every worker so
+    the pair, not `seq` alone, has to be encoded. Body length stays exactly
+    `size`, so `--body-mb 1` keeps its meaning across cells.
+    """
+    prefix_len = max(0, size - TAIL_LEN)
+    unit = b"the quick brown fox jumps over the lazy dog\n"
+    reps = max(1, prefix_len // len(unit) + 1)
+    prefix = (unit * reps)[:prefix_len]
+    tag = b"unique seq=%010d worker=%05d\n" % (seq, worker)
+    tail = (tag + b"#" * TAIL_LEN)[:TAIL_LEN]
+    return prefix + tail
 
 
 def worker(addr: str, path: str, conc: int, idx: int, deadline: float, size: int,
@@ -34,7 +60,7 @@ def worker(addr: str, path: str, conc: int, idx: int, deadline: float, size: int
     seq = 0
     while time.time() < deadline:
         seq += 1
-        body = body_for(seq, size)
+        body = body_for(seq, size, idx)
         t0 = time.time()
         first = None
         nbytes = 0
