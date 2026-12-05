@@ -62,9 +62,24 @@ index entry (≈150 B) per retained response. The owner's rule is that
 immutable content persists and then streams, so neither competes with the
 64 MB process target.
 
-**`-idem-dir` is the flag that changes the memory story.** Without it the
-server cannot spool a retained response, so retention falls back to holding
-the body in RAM and the startup banner says so:
+**`-idem-dir` is not optional in practice.** It is the flag that decides
+whether this process meets the 64 MB target. Measured on the W4 workload
+(1 MiB bodies, `--conc 10`, 120 s, `-max-conns 64`), same code, only this flag
+differing:
+
+| retention path | server peak RSS | last-40 % slope |
+|---|---|---|
+| **no `-idem-dir`** (memory fallback) | **403.3 MiB** | **+183.5 MB/min** |
+| **`-idem-dir` set** (spooled to disk) | **33.0 MiB** | +1.3 MB/min |
+
+A 12× peak difference — and the memory path was **still climbing when the
+120 s window closed**, linear at roughly 50 MiB per 16 s. **Without
+`-idem-dir` this server does not hold 64 MB; it grows without bound.** The
+root cause is under investigation (see "Before production"), but the
+operational consequence is settled: set `-idem-dir`.
+
+Without it the server cannot spool a retained response, so retention falls
+back to holding the body in RAM and the startup banner says so:
 
 ```
 resume        64 MB of RAM (clamped, no -idem-dir)
@@ -253,17 +268,23 @@ The client side of that swap is `r9842` (the CLI) or the nsh GUI app in
 
 The list above is the honest one; here it is in one place.
 
-1. **In-flight plaintext has no global budget.** §4: the arithmetic upper
+1. **The memory-only retention path does not hold 64 MB.** §2: without
+   `-idem-dir` the measured peak is **403.3 MiB and still rising** at the end
+   of a 120 s run, against 33.0 MiB with the flag. Setting `-idem-dir` is the
+   mitigation; the underlying growth (12× the disk-backed figure, linear in
+   time, ~1.8 bytes retained per plaintext byte) is **not yet diagnosed**.
+   Do not run without `-idem-dir` and call it 64 MB.
+2. **In-flight plaintext has no global budget.** §4: the arithmetic upper
    bound at defaults is ~1072 MiB, not 52 MiB. Size `-max-conns` accordingly,
    or wait for admission control.
-2. **No packaging, no installer, no updater.** The binary, the two PEM files
+3. **No packaging, no installer, no updater.** The binary, the two PEM files
    and two directories are hand-managed.
-3. **No go/no-go evidence from a real deployment.** The benchmark in
+4. **No go/no-go evidence from a real deployment.** The benchmark in
    `docs/benchmarks/rust-w4-2026-12-05.md` is a synthetic W4 load in a
    container with a fake upstream. It establishes that the tunnel adds
    ~0.6–0.9 s over the upstream's own 5.46 s pacing floor on SSE; it does not
    establish behaviour on real model traffic.
-4. **A production cutover needs a decision that is not mine** — the switch
+5. **A production cutover needs a decision that is not mine** — the switch
    window, the rollback plan, and how long Go and Rust run side by side
    (the owner's "先并行跑，另外开一个端口") are the owner's calls, tracked
    in `jixoai/reply9842-rs#4`.
