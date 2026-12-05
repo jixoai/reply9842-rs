@@ -112,33 +112,41 @@ A wrong `-dict-dir` fails here, at startup, rather than at the first
 
 ## 4. Memory
 
-The process target is **64 MB**. `ServerOptions::estimated_peak_bytes()`
-(`crates/r9842-server/src/options.rs`) sums:
+The process target is **64 MB**. `ServerOptions::single_request_model_bytes()`
+(`crates/r9842-server/src/options.rs`) is the model for **one request in
+flight**, and it sums:
 
 ```
 IDLE_BASE_BYTES (8 MiB)
 + PER_CONNECTION_BYTES (128 KiB) × max_conns
 + MEMORY_RETENTION_BYTES (8 MiB)      ← retention's ceiling in RAM-only mode
-+ max_request_bytes (32 MiB)          ← see the caveat below
++ max_request_bytes (32 MiB)          ← charged exactly ONCE; see below
 ```
 
-Defaults (`max_conns = 32`) give 52 MiB; `defaults_fit_the_memory_budget`
-fails the build if a knob change pushes that past 64 MiB.
+Defaults (`max_conns = 32`) give 52 MiB;
+`the_single_request_model_fits_the_budget_target` fails the build if a knob
+change pushes that past 64 MiB.
 
-**The caveat is real and is a known gap.** That sum charges
-`max_request_bytes` **once**, but up to `max_conns` requests can be in flight
-at the same time, each up to `max_request_bytes` of plaintext. At the
-defaults the arithmetic upper bound is
+**That model is not a process bound, and the gap is a known one.** It charges
+`max_request_bytes` once, but up to `max_conns` requests can be in flight at
+the same time, each up to `max_request_bytes` of plaintext. The real
+arithmetic upper bound is `ServerOptions::worst_case_composition()`:
 
 ```
-8 (idle) + 8 (retention) + 32 × 32 MiB (in-flight bodies) ≈ 1072 MiB
+ServerOptions::worst_case_composition() =
+    8 (idle) + 4 (32 × 128 KiB conns) + 8 (retention) + 32 × 32 MiB (bodies)
+  = 1044 MiB = 1,094,713,344 bytes
 ```
 
-not 52 MiB. (1044 MiB of that is the connection payloads alone.) The measured
-W4 runs in `docs/benchmarks/rust-w4-2026-12-05.md` landed at 55–71 MB, which
-is consistent with the single-request model *only because that workload used
-1 MiB bodies*. A deployment that accepts large bodies must either keep
-`-max-conns` small or wait for an in-flight byte budget to land.
+not 52 MiB — 16.3× the target. (1024 MiB of that is the connection payloads
+alone.) `the_worst_case_is_far_above_the_target` asserts that figure, on
+purpose: it passes today and is meant to fail the day someone adds admission
+control, at which point this section — not the test — is what gets rewritten.
+
+The measured W4 runs in `docs/benchmarks/rust-w4-2026-12-05.md` landed at
+55–71 MB, which is consistent with the single-request model *only because that
+workload used 1 MiB bodies*. A deployment that accepts large bodies must
+either keep `-max-conns` small or wait for an in-flight byte budget to land.
 
 **NOT READY:** an admission-control budget on total in-flight plaintext.
 Until it exists, size `-max-conns` against the largest body you expect, not
@@ -274,9 +282,11 @@ The list above is the honest one; here it is in one place.
    mitigation; the underlying growth (12× the disk-backed figure, linear in
    time, ~1.8 bytes retained per plaintext byte) is **not yet diagnosed**.
    Do not run without `-idem-dir` and call it 64 MB.
-2. **In-flight plaintext has no global budget.** §4: the arithmetic upper
-   bound at defaults is ~1072 MiB, not 52 MiB. Size `-max-conns` accordingly,
-   or wait for admission control.
+2. **In-flight plaintext has no global budget.** §4:
+   `ServerOptions::worst_case_composition()` is **1044 MiB** at the defaults
+   (`1,094,713,344` bytes, 16.3× the target), not the 52 MiB the
+   single-request model reports. Size `-max-conns` accordingly, or wait for
+   admission control.
 3. **No packaging, no installer, no updater.** The binary, the two PEM files
    and two directories are hand-managed.
 4. **No go/no-go evidence from a real deployment.** The benchmark in

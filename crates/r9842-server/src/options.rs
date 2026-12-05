@@ -20,9 +20,17 @@ pub const DEFAULT_SERVER_NAME: &str = "r9842-testserver";
 /// ~90 MB RSS host, and its `-tmp-mb 512` was a ceiling it never approached
 /// (production held 608 KB of retained responses across 51 files).
 ///
-/// [`ServerOptions::estimated_peak_bytes`] sums these, and
-/// `defaults_fit_the_memory_budget` fails the build if a knob change pushes the
-/// sum past the target.
+/// [`ServerOptions::single_request_model_bytes`] sums these, and
+/// `the_single_request_model_fits_the_budget_target` fails the build if a knob
+/// change pushes that model past the target.
+///
+/// **That model is not a process bound.** It charges `max_request_bytes`
+/// **once**, while up to `max_conns` requests can be in flight at once; the
+/// true arithmetic worst case is
+/// `max_conns × max_request_bytes` plus the fixed terms — 1044 MiB at the
+/// defaults, not 52 MiB. `the_worst_case_is_far_above_the_target` records that
+/// gap as an executable fact. Until an in-flight byte budget (admission
+/// control) lands, size `-max-conns` against the largest body you expect.
 pub const MEMORY_BUDGET_BYTES: u64 = 64 << 20;
 
 /// What the process costs before any connection exists.
@@ -119,7 +127,7 @@ pub struct ServerOptions {
     /// the bytes never become resident: the process holds only the index
     /// (key, status, headers, length, path — roughly 150 B per entry). It is
     /// deliberately absent from
-    /// [`estimated_peak_bytes`](Self::estimated_peak_bytes).
+    /// [`single_request_model_bytes`](Self::single_request_model_bytes).
     ///
     /// A deployment with no `-idem-dir` cannot spool and falls back to
     /// memory retention, where this value is charged against
@@ -198,10 +206,16 @@ impl ServerOptions {
         )
     }
 
-    /// Bytes this option set can keep **resident** at worst.
+    /// Resident bytes this option set costs for **one request in flight**.
     ///
     /// Derived from the structures, not from an RSS reading, so the check is
-    /// stable in CI:
+    /// stable in CI. It is **not** a process upper bound: it charges
+    /// [`Self::max_request_bytes`] exactly once, while up to
+    /// [`Self::max_conns`] requests can be in flight simultaneously. See
+    /// [`Self::worst_case_composition`] for the real arithmetic ceiling, and
+    /// `MEMORY_BUDGET_BYTES` for why the distinction matters.
+    ///
+    /// The terms:
     ///
     /// * the idle base ([`IDLE_BASE_BYTES`]: TLS acceptor, dictionary and idem
     ///   indexes, runtime);
@@ -213,7 +227,7 @@ impl ServerOptions {
     /// * the delta dictionary's **index** only. Its bodies are on disk and read
     ///   per request (`Dictionary::get` → `fs::read`), so the body budget is
     ///   deliberately absent from this sum;
-    /// * one in-flight request's plaintext, bounded by
+    /// * **one** in-flight request's plaintext, bounded by
     ///   [`Self::max_request_bytes`] and shared with the upstream copy rather
     ///   than doubled.
     ///
@@ -237,12 +251,45 @@ impl ServerOptions {
     /// for the idle and per-connection terms; the in-flight term is the
     /// configured bound rather than a measured peak.
     #[must_use]
-    pub fn estimated_peak_bytes(&self) -> u64 {
+    pub fn single_request_model_bytes(&self) -> u64 {
+        self.fixed_terms_bytes()
+            .saturating_add(self.max_request_bytes)
+    }
+
+    /// Resident bytes that do **not** scale with in-flight request bodies:
+    /// the idle base, every connection's TLS state and reader window, and
+    /// retention's RAM ceiling.
+    ///
+    /// Shared by [`Self::single_request_model_bytes`] and
+    /// [`Self::worst_case_composition`] so both models charge the same fixed
+    /// cost — the point of the pair is the in-flight term, not the constants.
+    #[must_use]
+    pub fn fixed_terms_bytes(&self) -> u64 {
         let connections = PER_CONNECTION_BYTES.saturating_mul(self.max_conns as u64);
         IDLE_BASE_BYTES
             .saturating_add(connections)
             .saturating_add(MEMORY_RETENTION_BYTES)
-            .saturating_add(self.max_request_bytes)
+    }
+
+    /// The arithmetic **worst case**: every connection carrying a
+    /// maximum-size request body at the same moment.
+    ///
+    /// `fixed_terms_bytes() + max_conns × max_request_bytes`.
+    ///
+    /// This is the honest process bound the server actually permits today:
+    /// there is no admission control on aggregate in-flight plaintext, so
+    /// `max_conns` requests of `max_request_bytes` each can be resident
+    /// simultaneously. At the defaults (32 × 32 MiB) that is 1044 MiB, roughly
+    /// 16× the 64 MiB target.
+    ///
+    /// Exists to be **asserted**, not optimised away: see the
+    /// `the_worst_case_is_far_above_the_target` test, which fails if this ever
+    /// stops exceeding [`MEMORY_BUDGET_BYTES`] — the signal that someone added
+    /// admission control and the deployment docs, not the test, need updating.
+    #[must_use]
+    pub fn worst_case_composition(&self) -> u64 {
+        self.fixed_terms_bytes()
+            .saturating_add(self.max_request_bytes.saturating_mul(self.max_conns as u64))
     }
 
     /// How much retention this deployment actually admits.
@@ -355,16 +402,22 @@ pub fn parse_feature_list(list: &str) -> Result<Feature> {
 mod tests {
     use super::*;
 
-    /// The gate: whatever the knobs become, the derived worst case must fit.
+    /// The gate for the **single-request model**: whatever the knobs become, a
+    /// request in flight must fit the budget target.
     ///
     /// This fails on a *derived* sum rather than on a live RSS reading, so it
     /// cannot go flaky on a busy CI host, and it fails the moment a future
-    /// change doubles the idle footprint, raises `max_conns`, or lets the
-    /// retention reservation creep back toward a RAM budget.
+    /// change doubles the idle footprint or lets the retention reservation
+    /// creep back toward a RAM budget.
+    ///
+    /// It deliberately does **not** claim the process fits the target — it
+    /// cannot, and `the_worst_case_is_far_above_the_target` records that. Read
+    /// the two together: this one guards the per-request shape, that one
+    /// guards the truth about concurrency.
     #[test]
-    fn defaults_fit_the_memory_budget() {
+    fn the_single_request_model_fits_the_budget_target() {
         let opts = ServerOptions::default();
-        let peak = opts.estimated_peak_bytes();
+        let peak = opts.single_request_model_bytes();
         assert!(
             peak <= MEMORY_BUDGET_BYTES,
             "defaults need {peak} bytes, over the {MEMORY_BUDGET_BYTES}-byte target \
@@ -382,7 +435,7 @@ mod tests {
     /// the dictionary index, so a later "just fits" edit is not acceptable.
     #[test]
     fn the_default_budget_leaves_room_for_slack() {
-        let peak = ServerOptions::default().estimated_peak_bytes();
+        let peak = ServerOptions::default().single_request_model_bytes();
         let headroom = MEMORY_BUDGET_BYTES - peak;
         assert!(
             headroom >= MEMORY_BUDGET_BYTES / 8,
@@ -418,7 +471,7 @@ mod tests {
              not to the disk budget"
         );
         assert!(
-            go_shaped.estimated_peak_bytes() <= MEMORY_BUDGET_BYTES,
+            go_shaped.single_request_model_bytes() <= MEMORY_BUDGET_BYTES,
             "a disk-only setting must not appear in the resident estimate"
         );
     }
@@ -432,8 +485,67 @@ mod tests {
             ..ServerOptions::default()
         };
         assert!(
-            absurd.estimated_peak_bytes() > MEMORY_BUDGET_BYTES,
+            absurd.single_request_model_bytes() > MEMORY_BUDGET_BYTES,
             "4096 connections cannot fit the 64 MB target"
+        );
+    }
+
+    /// **A fact, not a target.** The real arithmetic ceiling is far above the
+    /// 64 MiB budget, and this test exists to keep saying so.
+    ///
+    /// The default option set charges `max_request_bytes` **once**
+    /// ([`ServerOptions::single_request_model_bytes`]) while up to `max_conns`
+    /// requests can be in flight, each bounded by `max_request_bytes`. With no
+    /// admission control on aggregate in-flight plaintext, the worst case is
+    /// `fixed_terms_bytes() + max_conns × max_request_bytes` — 1044 MiB at the
+    /// defaults (1024 MiB of it request bodies), 16.3× the target.
+    ///
+    /// # Why this asserts "over budget" rather than "under"
+    ///
+    /// This test is expected to **pass**, and what it passes on is the gap.
+    /// If someone later adds admission control that bounds total in-flight
+    /// bytes, this assertion starts failing — that is the signal. When it
+    /// does: **update the deployment documentation**, not the test's premise.
+    /// `DEPLOY.md` §4 and the "Before production" list state the 1044 MiB
+    /// figure as a known gap; a real byte budget makes those paragraphs
+    /// obsolete in the *good* direction, and the honest change is to rewrite
+    /// them around the new bound while keeping this test's arithmetic as the
+    /// record of why it used to matter.
+    ///
+    /// Deleting this test because it "no longer applies" would erase the only
+    /// executable evidence that the single-request model was ever mistaken for
+    /// a process bound.
+    #[test]
+    fn the_worst_case_is_far_above_the_target() {
+        let opts = ServerOptions::default();
+        let fixed = opts.fixed_terms_bytes();
+        let bodies = opts
+            .max_request_bytes
+            .saturating_mul(opts.max_conns as u64);
+        let worst = opts.worst_case_composition();
+        assert_eq!(
+            worst,
+            fixed.saturating_add(bodies),
+            "the worst case is the fixed terms plus one body per connection"
+        );
+        assert_eq!(
+            worst, 1_094_713_344,
+            "the default worst case is 1044 MiB (1,094,713,344 bytes): \
+             8 MiB idle + 32×128 KiB conns + 8 MiB retention + 32×32 MiB bodies"
+        );
+        assert!(
+            worst > MEMORY_BUDGET_BYTES,
+            "if this ever passes the other way, someone bounded in-flight bytes — \
+             update the docs, not this test"
+        );
+        // The gap is not marginal: it is more than an order of magnitude, which
+        // is what makes "52 MiB" a misleading summary rather than a rounding
+        // error.
+        assert!(
+            worst > MEMORY_BUDGET_BYTES * 15,
+            "the worst case ({worst}) must exceed fifteen budgets; if it no \
+             longer does, the single-request model is closer to a real bound \
+             and DEPLOY.md §4 needs a rewrite"
         );
     }
 

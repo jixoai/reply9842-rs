@@ -1736,7 +1736,7 @@ mod tests {
         // disk budget (64 MiB) is as large as *the entire* process target, so a
         // peak that fits while that budget exists can only be one that does not
         // include it. Asserting the sum would be asserting the opposite.
-        let peak = crate::options::ServerOptions::default().estimated_peak_bytes();
+        let peak = crate::options::ServerOptions::default().single_request_model_bytes();
         assert!(
             peak <= crate::options::MEMORY_BUDGET_BYTES,
             "the derived peak must fit the target without the disk reservation: {peak}"

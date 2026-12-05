@@ -584,7 +584,7 @@ mod tests {
             max_conns: options.max_conns,
             ..crate::ServerOptions::default()
         }
-        .estimated_peak_bytes();
+        .single_request_model_bytes();
         assert!(
             derived <= crate::MEMORY_BUDGET_BYTES,
             "the CLI defaults derive {derived} bytes, over the {}-byte target",
@@ -606,7 +606,7 @@ mod tests {
             ..ServerOptions::default()
         };
         assert!(
-            doubled.estimated_peak_bytes() > base.estimated_peak_bytes(),
+            doubled.single_request_model_bytes() > base.single_request_model_bytes(),
             "raising max_conns must raise the derived footprint"
         );
     }
@@ -694,7 +694,7 @@ mod tests {
             "without a region the cap must be the RAM ceiling"
         );
         assert!(
-            derived.estimated_peak_bytes() <= crate::MEMORY_BUDGET_BYTES,
+            derived.single_request_model_bytes() <= crate::MEMORY_BUDGET_BYTES,
             "a disk budget must not appear in the resident estimate"
         );
     }
