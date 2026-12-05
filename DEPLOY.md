@@ -63,20 +63,40 @@ immutable content persists and then streams, so neither competes with the
 64 MB process target.
 
 **`-idem-dir` is not optional in practice.** It is the flag that decides
-whether this process meets the 64 MB target. Measured on the W4 workload
-(1 MiB bodies, `--conc 10`, 120 s, `-max-conns 64`), same code, only this flag
-differing:
+whether this process meets the 64 MB target, and it is the only path on which
+a retained response survives a restart. The table below is **pre-fix, round 2**
+data (`docs/benchmarks/rust-w4-2026-12-05.md`, cells B/B2 and C): it measured
+code that no longer exists. Workload — 1 MiB bodies, `--conc 10`, 120 s,
+`-max-conns 64`, only this flag differing:
 
-| retention path | server peak RSS | last-40 % slope |
+| retention path (pre-fix, round 2) | server peak RSS | last-40 % slope |
 |---|---|---|
-| **no `-idem-dir`** (memory fallback) | **403.3 MiB** | **+183.5 MB/min** |
+| **no `-idem-dir`** (memory fallback) | **403.3 MiB** | **+181.2 MB/min** |
 | **`-idem-dir` set** (spooled to disk) | **33.0 MiB** | +1.3 MB/min |
 
-A 12× peak difference — and the memory path was **still climbing when the
-120 s window closed**, linear at roughly 50 MiB per 16 s. **Without
-`-idem-dir` this server does not hold 64 MB; it grows without bound.** The
-root cause is under investigation (see "Before production"), but the
-operational consequence is settled: set `-idem-dir`.
+A 12× peak difference, and the memory path was still climbing at that rate
+(+181.2 MB/min) when the 120 s window closed. That defect is **found and
+fixed**, by two commits:
+
+- `8b9baa6` — the memory retention path now keeps real accounting. Before it,
+  `used_bytes ≡ 0`, so `evict_to_budget`'s loop (`while inner.used_bytes >
+  budget_bytes`) never iterated once and the 8 MiB ceiling evicted nothing.
+- `27f7b89` — a retained chunk was a *view* of hyper's 8 KiB read window,
+  pinned for the entry's whole TTL by a 139-byte SSE frame; it now gets its
+  own allocation, whose capacity is exactly its length.
+
+Re-measured on the same configuration with only the binary changed, 120 s:
+peak **30.3 MB**, plateau median (t≥85) **21.5 MB**, tail slope
+**+0.87 MB/min** (the t≥100 window reads −0.12 MB/min). The clean pair in
+"Round 4" of `docs/benchmarks/rust-w4-2026-12-05.md` that isolates the second
+commit is 260.6 MB → 30.3 MB. In production (`idem on`, 300 s) the measured
+peak is 16.3 / 22.6 MB with tail slope 0.00 — `jixoai/reply9842-rs#7`.
+
+**Set `-idem-dir` anyway** — this recommendation does not depend on the bug.
+The flag is what makes the disk region real: `RESUME` can attach to a retained
+response across a restart, whereas the memory path loses it, and the region is
+a file you can audit and delete. Long-run evidence is still thin on both paths
+(see "Before production", item 1).
 
 Without it the server cannot spool a retained response, so retention falls
 back to holding the body in RAM and the startup banner says so:
@@ -276,12 +296,21 @@ The client side of that swap is `r9842` (the CLI) or the nsh GUI app in
 
 The list above is the honest one; here it is in one place.
 
-1. **The memory-only retention path does not hold 64 MB.** §2: without
-   `-idem-dir` the measured peak is **403.3 MiB and still rising** at the end
-   of a 120 s run, against 33.0 MiB with the flag. Setting `-idem-dir` is the
-   mitigation; the underlying growth (12× the disk-backed figure, linear in
-   time, ~1.8 bytes retained per plaintext byte) is **not yet diagnosed**.
-   Do not run without `-idem-dir` and call it 64 MB.
+1. **The memory-only retention path is fixed, but not yet verified long-run.**
+   §2: without `-idem-dir` the pre-fix peak was **403.3 MiB and still rising**
+   at the end of a 120 s run, against 33.0 MiB with the flag. That growth is
+   **diagnosed and fixed** — `8b9baa6` made the retention path account for
+   `used_bytes` at all (before it, `used_bytes ≡ 0` left `evict_to_budget`'s
+   loop unreachable and the 8 MiB ceiling evicted nothing), and `27f7b89`
+   stopped retaining chunks that were views of hyper's 8 KiB read window.
+   Re-measured on the same configuration with only the binary changed:
+   **30.3 MB peak, 21.5 MB plateau median (t≥85), +0.87 MB/min tail slope**;
+   in production (`idem on`, 300 s) **16.3 / 22.6 MB peak with slope 0.00**.
+   What is *not* established is steady state: the post-fix memory path has
+   been measured for 120 s only, and the production path for 300 s only — a
+   3 h run is still outstanding on both, and 300 s of flat slope does not
+   prove 3 h of it. Until those land, deploy with `-idem-dir` rather than
+   running the memory path and calling it 64 MB.
 2. **In-flight plaintext has no global budget.** §4:
    `ServerOptions::worst_case_composition()` is **1044 MiB** at the defaults
    (`1,094,713,344` bytes, 16.3× the target), not the 52 MiB the
