@@ -84,12 +84,14 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// to free a slot and short enough that a saturated pool fails quickly.
 pub const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Attempts for one transient dial failure before the route is blamed.
+/// Attempts for one transient dial failure before the error is returned.
 ///
-/// Local resource exhaustion (`EADDRNOTAVAIL`, `EADDRINUSE`) and a dial timeout
-/// are usually over within milliseconds, so retrying the *same* route is
-/// correct. A refused connection or a certificate rejection is not retried
-/// and keeps the route-failure semantics in [`Engine`](crate::pipeline).
+/// Retries apply to **local resource exhaustion only** (`EADDRNOTAVAIL`,
+/// `EADDRINUSE`): those clear within milliseconds and say nothing about the
+/// route, so retrying the *same* route is correct. A dial timeout is not in
+/// that class — see [`is_transient_dial_error`] — and neither is a refused
+/// connection or a certificate rejection; all three keep the route-failure
+/// semantics in [`Engine`](crate::pipeline).
 pub const MAX_DIAL_ATTEMPTS: u8 = 3;
 
 /// Base backoff between transient dial attempts (20 ms, then 100 ms).
@@ -118,6 +120,10 @@ struct DialParams {
     route: RouteConfig,
     config: Arc<Config>,
     head_timeout: Duration,
+    /// Budget for the whole dial, retries included. [`DIAL_TIMEOUT`] in
+    /// production; [`RoutePool::with_limits`] lets a test compress it so a
+    /// black-holed route times out in milliseconds instead of ten seconds.
+    dial_budget: Duration,
 }
 
 /// Shared, route-fixed dial parameters read by the manager.
@@ -160,7 +166,13 @@ impl Manager for SessionManager {
         let Some(params) = params else {
             return Err(SessionError::Unusable("route pool has no dial parameters"));
         };
-        dial_with_backoff(&params.route, &params.config, params.head_timeout).await
+        dial_with_backoff(
+            &params.route,
+            &params.config,
+            params.head_timeout,
+            params.dial_budget,
+        )
+        .await
     }
 
     async fn recycle(
@@ -243,6 +255,9 @@ pub struct RoutePool {
     pool: Result<Pool<SessionManager>, deadpool::managed::BuildError>,
     params: SharedDialParams,
     max_connections: usize,
+    /// Same value handed to the pool's create deadline and to
+    /// [`dial_with_backoff`]; see [`DialParams::dial_budget`].
+    dial_budget: Duration,
 }
 
 impl std::fmt::Debug for RoutePool {
@@ -272,11 +287,28 @@ impl RoutePool {
     ///
     #[must_use]
     pub fn with_max_connections(max_connections: usize) -> Self {
+        Self::with_limits(max_connections, DIAL_TIMEOUT)
+    }
+
+    /// Creates an empty pool with an explicit connection cap **and dial
+    /// budget**.
+    ///
+    /// Production always passes [`DIAL_TIMEOUT`]; [`Self::with_max_connections`]
+    /// is the same constructor with that value. The budget is exposed so a
+    /// test can compress it: a route that never completes a dial then fails
+    /// with [`SessionError::Timeouts`] `phase = "dial"` in milliseconds rather
+    /// than after ten seconds, which is what makes the black-hole regression
+    /// test practical.
+    #[must_use]
+    pub fn with_limits(max_connections: usize, dial_budget: Duration) -> Self {
         let max_connections = max_connections.max(1);
         let params: SharedDialParams = Arc::new(Mutex::new(None));
         let timeouts = Timeouts {
             wait: Some(POOL_WAIT_TIMEOUT),
-            create: Some(DIAL_TIMEOUT),
+            // Deadpool's own create deadline is the outer bound; the inner one
+            // lives in `dial_with_backoff`. Both read the same value so a test
+            // shortens the whole dial with one argument.
+            create: Some(dial_budget),
             recycle: Some(Duration::from_secs(2)),
         };
         let pool = Pool::builder(SessionManager {
@@ -290,6 +322,7 @@ impl RoutePool {
             pool,
             params,
             max_connections,
+            dial_budget,
         }
     }
 
@@ -361,6 +394,7 @@ impl RoutePool {
                 route: route.clone(),
                 config: Arc::new(cfg.clone()),
                 head_timeout,
+                dial_budget: self.dial_budget,
             }));
         }
     }
@@ -391,8 +425,23 @@ fn pool_error(error: PoolError<SessionError>) -> SessionError {
 ///
 /// `EADDRNOTAVAIL` (os error 49, ephemeral ports exhausted) and `EADDRINUSE`
 /// clear within milliseconds and say nothing about the route, so they are
-/// retried in place. Everything else — refused, unreachable host, TLS or
-/// certificate rejection, DNS — keeps the route-failure semantics.
+/// retried in place. A `pool wait` timeout is local saturation too — another
+/// exchange held the only free slot — so it is retried the same way and the
+/// route is never blamed for it.
+///
+/// Everything else keeps the route-failure semantics: refused, unreachable
+/// host, TLS or certificate rejection, DNS, **and a dial timeout**. A timeout
+/// is not a local shortage: [`RoutePool::take`] already retried this route
+/// inside one [`DIAL_TIMEOUT`] budget (up to [`MAX_DIAL_ATTEMPTS`]), so a
+/// timeout that still reaches the caller means the budget is spent and the
+/// route failed to complete a dial in that window — which is exactly the
+/// black-holed-route symptom. Classifying it as transient made the pipeline
+/// return early without `observe_failure`, so the route kept its untouched
+/// prior estimate, stayed the cheapest pick, and every
+/// [`EXPLORE_INTERVAL`](crate::route::EXPLORE_INTERVAL) ate one user request
+/// and made it wait out a full dial timeout (the Go reference documents the
+/// same failure mode in `internal/relayclient/runner.go`: 否则黑洞型线路会每
+/// 30 秒吃掉一个用户请求).
 #[must_use]
 pub fn is_transient_dial_error(error: &SessionError) -> bool {
     match error {
@@ -400,12 +449,7 @@ pub fn is_transient_dial_error(error: &SessionError) -> bool {
             io.kind(),
             std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
         ),
-        // A dial timeout is retried only because the whole retry loop shares
-        // one `DIAL_TIMEOUT` budget: if the first attempt consumed it, the
-        // loop stops instead of stacking more time. A `pool wait` timeout is
-        // local saturation (another exchange held the slot), not a route
-        // property, so it is retried the same way.
-        SessionError::Timeouts { phase } => matches!(*phase, "dial" | "pool wait"),
+        SessionError::Timeouts { phase } => *phase == "pool wait",
         _ => false,
     }
 }
@@ -441,16 +485,18 @@ pub fn dial_backoff(attempt: u8) -> Duration {
 
 /// Dials `route`, retrying transient local-resource failures in place.
 ///
-/// All attempts share the single [`DIAL_TIMEOUT`] budget: a transient
-/// `EADDRNOTAVAIL` returns in microseconds so three attempts fit easily, while
-/// a timed-out attempt consumes the budget and stops the loop instead of
-/// stacking 3 × 10 s.
+/// All attempts share one budget — [`DIAL_TIMEOUT`] in production, or the
+/// pool's configured value for a test: a transient `EADDRNOTAVAIL` returns in
+/// microseconds so three attempts fit easily, while a timed-out attempt is
+/// returned immediately — it is not retried (see [`is_transient_dial_error`])
+/// and so can never stack 3 × 10 s.
 async fn dial_with_backoff(
     route: &RouteConfig,
     cfg: &Config,
     head_timeout: Duration,
+    dial_budget: Duration,
 ) -> Result<PooledSession, SessionError> {
-    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + dial_budget;
     let mut attempt: u8 = 0;
     loop {
         attempt = attempt.saturating_add(1);
@@ -680,14 +726,25 @@ mod tests {
         assert!(is_transient_dial_error(&exhausted));
         let in_use = SessionError::Io(std::io::Error::from(std::io::ErrorKind::AddrInUse));
         assert!(is_transient_dial_error(&in_use));
-        let timeout = SessionError::Timeouts { phase: "dial" };
-        assert!(is_transient_dial_error(&timeout));
+        // A `pool wait` timeout is slot saturation: local, retryable, and
+        // never a route property.
+        assert!(is_transient_dial_error(&SessionError::Timeouts {
+            phase: "pool wait"
+        }));
 
         let refused = SessionError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(!is_transient_dial_error(&refused));
         assert!(!is_transient_dial_error(&SessionError::AuthFailed));
         assert!(!is_transient_dial_error(&SessionError::Timeouts {
             phase: "response head"
+        }));
+        // A dial timeout is **not** transient. `RoutePool::take` exhausted its
+        // `DIAL_TIMEOUT` budget before returning it, so it is evidence the
+        // route could not be dialed — treating it as transient skipped
+        // `observe_failure` and left a black-holed route at its prior estimate
+        // forever. Guarded here so the list cannot silently regain it.
+        assert!(!is_transient_dial_error(&SessionError::Timeouts {
+            phase: "dial"
         }));
     }
 

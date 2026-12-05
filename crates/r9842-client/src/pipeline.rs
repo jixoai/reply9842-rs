@@ -342,12 +342,22 @@ impl Engine {
                 Ok(lease) => lease,
                 Err(error) => {
                     record.err = error.summary();
-                    // A local-resource failure (`EADDRNOTAVAIL`) or a dial
-                    // timeout says nothing about the route: `RoutePool::take`
-                    // already retried the same route with backoff inside the
-                    // `DIAL_TIMEOUT` budget, so a transient error that still
-                    // reaches here means that budget is spent. Fail this
-                    // request without down-weighting or excluding the route.
+                    // A *local* shortage (`EADDRNOTAVAIL`/`EADDRINUSE`, or a
+                    // `pool wait` timeout from slot saturation) says nothing
+                    // about the route: `RoutePool::take` already retried the
+                    // same route with backoff, and failing this request
+                    // without down-weighting keeps a healthy line from paying
+                    // for local congestion.
+                    //
+                    // Anything else — a dial timeout included — is evidence
+                    // about the route. `take` spent its `DIAL_TIMEOUT` budget
+                    // already (up to `MAX_DIAL_ATTEMPTS`), so a timeout that
+                    // still reaches here is a route that cannot complete a
+                    // dial in that window. Skipping `observe_failure` there
+                    // left a black-holed route at its untouched prior
+                    // estimate: it stayed the cheapest pick and consumed one
+                    // user request per `EXPLORE_INTERVAL` at a full dial
+                    // timeout each time.
                     if is_transient_dial_error(&error) {
                         return self.fail(record, head, &body).await;
                     }
@@ -1108,7 +1118,15 @@ impl DeltaPlan {
         }
     }
 
-    /// Body bytes for a `REQUEST`; the identity plan borrows the plan body.
+    /// Body bytes for a `REQUEST`; the identity plan copies the plan body.
+    ///
+    /// The `clone()` is a real allocation and a full `memcpy` of the request
+    /// body on every identity request — at the 32 MiB bound that is 32 MiB
+    /// copied per request, and the copy is what makes the frame buffer
+    /// independent of the normalized body's lifetime. **The CPU cost of that
+    /// copy for a large body is measured in issue `#7`, cells C/D** (the
+    /// memory-retention benchmark matrix) — read that figure before deciding
+    /// whether this is worth optimising away; do not re-measure it here.
     fn body(&self, plan: &RequestPlan) -> Bytes {
         match self {
             Self::Identity => Bytes::copy_from_slice(&plan.request.body),
@@ -1185,5 +1203,274 @@ mod tests {
         assert_eq!(encoded.base_id(), Some(BaseId::hash(b"base")));
         // Half the body is reused, so the estimate halves.
         assert_eq!(encoded.estimate(&plan), 820);
+    }
+
+    /// A route that never completes a dial must be down-weighted after every
+    /// failure, not skipped as "transient".
+    ///
+    /// The defect this pins: `is_transient_dial_error` classified a dial
+    /// timeout as transient, so the `pool.take` error arm in [`Engine::run`]
+    /// returned before `observe_failure`. A black-holed route therefore kept
+    /// its untouched prior estimate, stayed the cheapest pick forever, and ate
+    /// one user request per `EXPLORE_INTERVAL` at a full `DIAL_TIMEOUT` each.
+    ///
+    /// The fixture is a listener that accepts TCP but **never** answers HELLO
+    /// (no TLS handshake, no `HELLO_ACK`), and a dial budget compressed to
+    /// 150 ms so each attempt times out quickly instead of after ten seconds.
+    /// Three consecutive picks must each record a failure; with the mutation
+    /// (dial back in the transient list) `failure` stays at 1 because only the
+    /// probe attempt was ever charged.
+    #[tokio::test]
+    async fn a_black_holed_route_is_downweighted_on_every_dial_timeout() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        use crate::config::{Config, FeaturePolicy, RouteConfig};
+
+        // Accepts the TCP connection and then does nothing: the client's TLS
+        // handshake never completes, so every dial times out.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("black-hole listener binds");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        let hold = tokio::spawn(async move {
+            // Keep the socket open (never complete a handshake). The hold
+            // ends when the test drops the join handle below.
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let route = RouteConfig {
+            insecure: true,
+            transport: crate::config::TransportKind::Tcp,
+            ..RouteConfig::direct("black-hole", format!("127.0.0.1:{}", addr.port()))
+        };
+        let cfg = Config {
+            listen: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+            server: route.server.clone(),
+            server_name: Some("localhost".to_owned()),
+            auth_token: None,
+            transport: crate::config::TransportKind::Tcp,
+            features: FeaturePolicy::plain(),
+            history_dir: std::path::PathBuf::new(),
+            history_bytes: 0,
+            routes: vec![route.clone()],
+            secrets: Arc::new(|| None),
+        };
+        let policy = Arc::new(crate::RoutePolicy::new(&[route]).expect("policy builds"));
+        let engine = Arc::new(Engine {
+            config: Arc::new(cfg.clone()),
+            policy: Arc::clone(&policy),
+            // A 150 ms budget: the real `DIAL_TIMEOUT` is 10 s, which would
+            // make this test take 30 s. The classification under test is
+            // independent of the budget's size.
+            pools: vec![crate::tunnel::RoutePool::with_limits(
+                1,
+                std::time::Duration::from_millis(150),
+            )],
+            sink: Arc::new(crate::NoopSink),
+            history: None,
+            request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        });
+
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: vec![b'a'; 64],
+            content_type: None,
+        })
+        .expect("plan builds");
+
+        // Three sequential picks. The route is unproven, so `pick` takes the
+        // explore path only on the first one; the other two compare estimates.
+        // Either way the request must end in a 502 and a recorded failure.
+        let mut observed = Vec::new();
+        for index in 0..3u64 {
+            let (head_tx, head_rx) = tokio::sync::oneshot::channel();
+            let (body_tx, _body_rx) =
+                tokio::sync::mpsc::channel::<Result<Bytes, crate::StreamError>>(1);
+            let request_id = engine.next_request_id();
+            let outcome = Arc::clone(&engine)
+                .run(plan_ref(&plan), request_id, head_tx, body_tx)
+                .await;
+            assert!(!outcome.completed, "attempt {index}: no dial can succeed");
+            assert_eq!(
+                outcome.record.status, 502,
+                "attempt {index}: {:?}",
+                outcome.record
+            );
+            // The head carries the 502, so the downstream sees a real status
+            // rather than a reset connection.
+            let head = head_rx.await.expect("head delivered");
+            assert_eq!(head.status, 502, "attempt {index}");
+            observed.push(policy.snapshots()[0].failure);
+        }
+
+        // Every attempt recorded exactly one failure, so `failure` climbs
+        // 1 → 2 → 3. Under the defect the first attempt was charged (the
+        // pipeline records the failure for non-transient errors), but a dial
+        // timeout returned early and never reached `observe_failure`, so the
+        // count froze at 1.
+        assert_eq!(
+            observed,
+            vec![1, 2, 3],
+            "each dial timeout must charge the route exactly once; a frozen \
+             count means the timeout was treated as transient again"
+        );
+        assert_eq!(policy.failures(0), 3, "consecutive failures accumulate");
+        // And the route is no longer the cheapest pick on its prior: with one
+        // route the pick still returns it, but the policy's own count proves
+        // the down-weighting input moved.
+        assert_eq!(
+            policy.snapshots()[0].consecutive_failures,
+            3,
+            "the down-weighting input must see every failure"
+        );
+
+        hold.abort();
+        let _ = hold.await;
+    }
+
+    /// A failed black-holed route must be **excluded** for this request, so the
+    /// next route is dialed.
+    ///
+    /// `excluded` is internal to [`Engine::run`], so the assertion is indirect
+    /// and observable: two black-holed listeners, each counting accepted
+    /// sockets. Under the defect the first route's dial timeout was returned as
+    /// `fail(...)` immediately, the second route was never dialed (accept count
+    /// 0), and the request 502'd after one timeout. With the fix the first
+    /// route is down-weighted and excluded, and the loop dials the second.
+    #[tokio::test]
+    async fn a_black_holed_route_is_excluded_so_the_next_route_is_dialed() {
+        use std::net::SocketAddr;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        use crate::config::{Config, FeaturePolicy, RouteConfig};
+
+        async fn black_hole() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("black-hole listener binds");
+            let addr = listener.local_addr().expect("addr");
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&accepts);
+            let hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(stream);
+                }
+            });
+            (addr, accepts, hold)
+        }
+
+        let (first_addr, first_accepts, first_hold) = black_hole().await;
+        let (second_addr, second_accepts, second_hold) = black_hole().await;
+
+        let routes = vec![
+            RouteConfig {
+                insecure: true,
+                transport: crate::config::TransportKind::Tcp,
+                ..RouteConfig::direct("black-hole-1", format!("127.0.0.1:{}", first_addr.port()))
+            },
+            RouteConfig {
+                insecure: true,
+                transport: crate::config::TransportKind::Tcp,
+                ..RouteConfig::direct("black-hole-2", format!("127.0.0.1:{}", second_addr.port()))
+            },
+        ];
+        let cfg = Config {
+            listen: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+            server: routes[0].server.clone(),
+            server_name: Some("localhost".to_owned()),
+            auth_token: None,
+            transport: crate::config::TransportKind::Tcp,
+            features: FeaturePolicy::plain(),
+            history_dir: std::path::PathBuf::new(),
+            history_bytes: 0,
+            routes: routes.clone(),
+            secrets: Arc::new(|| None),
+        };
+        let policy = Arc::new(crate::RoutePolicy::new(&routes).expect("policy builds"));
+        let engine = Arc::new(Engine {
+            config: Arc::new(cfg),
+            policy: Arc::clone(&policy),
+            pools: vec![
+                crate::tunnel::RoutePool::with_limits(1, std::time::Duration::from_millis(150)),
+                crate::tunnel::RoutePool::with_limits(1, std::time::Duration::from_millis(150)),
+            ],
+            sink: Arc::new(crate::NoopSink),
+            history: None,
+            request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        });
+
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: vec![b'a'; 64],
+            content_type: None,
+        })
+        .expect("plan builds");
+
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel();
+        let (body_tx, _body_rx) =
+            tokio::sync::mpsc::channel::<Result<Bytes, crate::StreamError>>(1);
+        let request_id = engine.next_request_id();
+        let outcome = Arc::clone(&engine)
+            .run(plan, request_id, head_tx, body_tx)
+            .await;
+        assert_eq!(outcome.record.status, 502, "{:?}", outcome.record);
+        let head = head_rx.await.expect("head delivered");
+        assert_eq!(head.status, 502);
+
+        // Both routes were dialed: the first failed and was excluded, which is
+        // the only way the second is reached. Under the defect the second
+        // accepts nothing.
+        assert!(
+            first_accepts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the first (cheapest-prior) route must be tried first"
+        );
+        assert!(
+            second_accepts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the second route must be reached after the first is excluded; \
+             it was never dialed, so the dial timeout took the transient path"
+        );
+        assert_eq!(
+            policy.failures(0),
+            1,
+            "the first route's timeout must be recorded as a failure"
+        );
+        assert_eq!(
+            policy.failures(1),
+            1,
+            "the second route's timeout must be recorded as a failure too"
+        );
+
+        first_hold.abort();
+        let _ = first_hold.await;
+        second_hold.abort();
+        let _ = second_hold.await;
+    }
+
+    /// Borrowed `RequestPlan` for a repeated run: `run` consumes the plan, and
+    /// the loop above needs the same request each time.
+    fn plan_ref(plan: &RequestPlan) -> RequestPlan {
+        RequestPlan {
+            request: NormalizedRequest {
+                method: plan.request.method.clone(),
+                path: plan.request.path.clone(),
+                headers: plan.request.headers.clone(),
+                body: plan.request.body.clone(),
+                content_type: plan.request.content_type.clone(),
+            },
+            idem_key: plan.idem_key,
+            result_id: plan.result_id,
+            estimated_bytes: plan.estimated_bytes,
+        }
     }
 }
