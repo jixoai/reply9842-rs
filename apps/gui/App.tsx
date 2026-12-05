@@ -138,7 +138,20 @@ const successRate = signal<number | null>(null);
 /// One signal holding a plain object, rebuilt in `refresh()` only when a
 /// number changed. The routes are the same three objects the kernel was
 /// configured with, so a key here is a key there — no name mapping, and no
-/// way for a row to read another row's counter.
+/// way for a row to read another row's counters.
+///
+/// Two sources feed these rows and they are different measurements, which the
+/// fields keep apart:
+///
+///  * `carried`/`completed`/`failed`/bytes are the kernel's **events**
+///    (attempt-level counts of what happened);
+///  * `samples`/`bandwidthKbps`/`est1mbMs`/`overheadMs` are the kernel's
+///    **throughput fit** over the last ≤24 successful requests on this route.
+///
+/// The fit fields are `null` until three usable samples exist. They are not
+/// `0`: zero samples is the absence of a measurement, while `0 KB/s` would
+/// read as a measured dead route. That null is what makes the 带宽 and 样本
+/// cells render `—`, and the 1 MB card keep its "waiting" shape.
 type RouteReading = {
   carried: number;
   completed: number;
@@ -147,12 +160,37 @@ type RouteReading = {
   downRaw: number;
   /// `null` before any outcome (`completed + failed == 0`).
   rate: number | null;
+  /// Completed requests with a usable `(bytes, ms)` sample in the fit
+  /// window, `0..=24`. **Not** probe attempts — no probe exists. A count of
+  /// zero is an absence, so the cell shows `—` rather than `0 条`.
+  samples: number;
+  /// Fitted bandwidth in bytes per millisecond (= KB/s); `null` without a fit.
+  bandwidthKbps: number | null;
+  /// Fitted fixed overhead in milliseconds; `null` without a fit.
+  overheadMs: number | null;
+  /// Fitted completion time for 1 MiB, in ms; `null` without a fit.
+  est1mbMs: number | null;
+  /// `none` (< 3 samples), `linear` (least squares), `mean-only` (the samples
+  /// cannot separate overhead from bandwidth).
+  fit: string;
 };
 const routeReadings = signal<Record<string, RouteReading>>(
   Object.fromEntries(
     ROUTES.map((route) => [
       route.id,
-      { carried: 0, completed: 0, failed: 0, upRaw: 0, downRaw: 0, rate: null },
+      {
+        carried: 0,
+        completed: 0,
+        failed: 0,
+        upRaw: 0,
+        downRaw: 0,
+        rate: null,
+        samples: 0,
+        bandwidthKbps: null,
+        overheadMs: null,
+        est1mbMs: null,
+        fit: "none",
+      },
     ]),
   ),
 );
@@ -199,10 +237,18 @@ function refresh(): void {
 
   // Per-route readings, one set for the whole map: a row's four numbers are
   // always from the same instant, never a mix of before and after a request.
+  //
+  // The throughput fit is read from `routeQuality()` in the same pass as the
+  // counters, so a row cannot show samples from after a request beside
+  // counters from before it. `routeQuality` returns [] while the client is
+  // stopped; a missing id then reads as "no fit", which is the truthful
+  // answer for a client that is not running.
+  const quality = new Map(listener.routeQuality().map((row) => [row.id, row] as const));
   let changed = false;
   const next: Record<string, RouteReading> = {};
   const current = routeReadings();
   for (const route of ROUTES) {
+    const fit = quality.get(route.id);
     const reading: RouteReading = {
       carried: listener.routeCarried(route.id),
       completed: listener.routeCompleted(route.id),
@@ -210,6 +256,14 @@ function refresh(): void {
       upRaw: listener.routeUpRaw(route.id),
       downRaw: listener.routeDownRaw(route.id),
       rate: listener.routeSuccessRate(route.id),
+      samples: fit?.samples ?? 0,
+      // `?? null` and not `?? 0`: an absent fit field is a missing
+      // measurement. The Rust side already sends `null`; this only guards
+      // the no-fit object itself.
+      bandwidthKbps: fit?.bandwidthKbps ?? null,
+      overheadMs: fit?.overheadMs ?? null,
+      est1mbMs: fit?.est1mbMs ?? null,
+      fit: fit?.fit ?? "none",
     };
     next[route.id] = reading;
     const before = current[route.id];
@@ -220,7 +274,12 @@ function refresh(): void {
       before.failed !== reading.failed ||
       before.upRaw !== reading.upRaw ||
       before.downRaw !== reading.downRaw ||
-      before.rate !== reading.rate
+      before.rate !== reading.rate ||
+      before.samples !== reading.samples ||
+      before.bandwidthKbps !== reading.bandwidthKbps ||
+      before.overheadMs !== reading.overheadMs ||
+      before.est1mbMs !== reading.est1mbMs ||
+      before.fit !== reading.fit
     ) {
       changed = true;
     }
@@ -256,6 +315,19 @@ refresh();
 /// and the request log has to be re-aggregated to get history. Drawing a
 /// calendar grid would mean inventing the history, so the grid here is a
 /// quality matrix over the metrics that *do* exist, and it says so on screen.
+///
+/// # The three figures that used to be dashes
+///
+/// 带宽, 样本 and the 1 MB card were once permanently `—` because the server
+/// publishes only a snapshot: no time series, and no probe model. That
+/// reasoning was right about the *server*, and half wrong about the *client*:
+/// `r9842-client`'s `RoutePolicy` already records every completed request's
+/// tunnel bytes and wall time per route, which is exactly what a two-parameter
+/// `est(bytes) = overhead + bytes/bw` fit needs. The kernel now fits the last
+/// ≤24 samples (least squares, Go's model and constants), and this screen
+/// prints what the fit found — still `—` when there are fewer than three
+/// samples, still no invented default. The 1 MB card is labelled 按实测拟合
+/// (fit from measurements), not 探测: nothing probes.
 
 /// Kind badge text: 直连 / 代理 / 中转.
 function kindLabel(kind: Route["kind"]): string {
@@ -593,11 +665,12 @@ function Segmented(props: {
 /// three identical sample values were also a *claim* (that all routes perform
 /// alike).
 ///
-/// Three of these columns stay `null` forever for now, and each says why:
-/// 带宽 and 采样 need a probe model (`est_1mb_ms`, `bandwidth_kbps`,
-/// `samples`) that does not exist, and inventing it is exactly what this
-/// screen refuses to do. 成功率 is `null` until a request reaches an outcome —
-/// **not** `0%`, which would claim everything failed.
+/// 带宽 and 样本 are **fitted from real requests**, not from a probe: the
+/// kernel's `RoutePolicy` keeps the last ≤24 successful `(tunnel bytes, ms)`
+/// pairs per route and least-squares fits `est(bytes) = overhead + bytes/bw`.
+/// Both columns are `null` until three usable samples exist, and 成功率 is
+/// `null` until a request reaches an outcome — **not** `0%`, which would claim
+/// everything failed.
 type Metric = {
   /// Shown under the column.
   label: string;
@@ -610,7 +683,19 @@ type Metric = {
 };
 
 /// The zero reading, for a route id the kernel somehow did not report.
-const ZERO: RouteReading = { carried: 0, completed: 0, failed: 0, upRaw: 0, downRaw: 0, rate: null };
+const ZERO: RouteReading = {
+  carried: 0,
+  completed: 0,
+  failed: 0,
+  upRaw: 0,
+  downRaw: 0,
+  rate: null,
+  samples: 0,
+  bandwidthKbps: null,
+  overheadMs: null,
+  est1mbMs: null,
+  fit: "none",
+};
 
 /// `completed / (completed + failed)`, or `null` before any outcome.
 function failureRate(reading: RouteReading): number | null {
@@ -618,8 +703,19 @@ function failureRate(reading: RouteReading): number | null {
   return total === 0 ? null : reading.failed / total;
 }
 
+/// The bandwidth a person reads: fitted bytes/ms is bytes per millisecond,
+/// which is the same number as KB/s, so it is printed as one. `null` stays
+/// `null` — a route with two samples has no bandwidth to print.
+function bandwidthText(reading: RouteReading): string | null {
+  if (reading.bandwidthKbps === null) return null;
+  // Sub-100 values keep one decimal (a 200 KB/s floor reads 205.0 otherwise);
+  // above that the integer is what the Go pane prints (`%.0f KB/s`).
+  const value = reading.bandwidthKbps;
+  return value < 100 ? `${value.toFixed(1)} KB/s` : `${Math.round(value)} KB/s`;
+}
+
 /// The two sets the segmented control switches between. Both read the same
-/// per-route counters: nothing here is a time series, and nothing is a sample.
+/// per-route counters and the same fit, and nothing here is a time series.
 ///
 /// Latency is deliberately **not** one of these columns: it already has the
 /// card above, which exists to rank it. Putting it in both would print the
@@ -631,9 +727,9 @@ const METRIC_SETS: { id: string; label: string; metrics: Metric[] }[] = [
     metrics: [
       {
         label: "带宽",
-        // No probe model: nothing has measured bytes per second.
-        read: () => null,
-        text: () => null,
+        // Fitted bytes/ms over this route's recent completed requests.
+        read: (r) => r.bandwidthKbps,
+        text: bandwidthText,
       },
       {
         label: "成功率",
@@ -646,10 +742,13 @@ const METRIC_SETS: { id: string; label: string; metrics: Metric[] }[] = [
         text: (r) => `${r.carried} 次`,
       },
       {
-        label: "采样",
-        // Probes, not requests: no probe has run.
-        read: () => null,
-        text: () => null,
+        label: "样本",
+        // Completed requests with a usable timing (≤24 kept), **not** probe
+        // attempts: no probe exists, and calling these "probes" would name
+        // traffic the client never sent. Zero is an absence of measurement,
+        // so it prints `—` rather than `0 条`.
+        read: (r) => (r.samples > 0 ? r.samples : null),
+        text: (r) => (r.samples > 0 ? `${r.samples} 条` : null),
       },
     ],
   },
@@ -837,11 +936,11 @@ function HealthCard() {
 /// plan name, the balance and the reset count, stacked with a hairline
 /// between the top and bottom halves — dense, no void.
 ///
-/// Ours holds the socket the kernel actually bound plus the transport and probe
-/// count, laid out the same way: two facts up top, a divider, one tile and
-/// one figure below. The host and the port are `Listener`'s own getters
-/// (`ClientHandle::local_addr`), not the `127.0.0.1` / `18899` demo constants
-/// this card used to print.
+/// Ours holds the socket the kernel actually bound plus the transport and the
+/// bytes that moved, laid out the same way: two facts up top, a divider, one
+/// tile and two figures below. The host and the port are `Listener`'s own
+/// getters (`ClientHandle::local_addr`), not the `127.0.0.1` / `18899` demo
+/// constants this card used to print.
 ///
 /// The 监听 card reads `host()`, `port()` and `running()` inline in its own
 /// JSX — the card body runs once, so a hoisted read would freeze the port at
@@ -867,10 +966,12 @@ function ListenCard() {
       </View>
 
       {/* The reference's white vendor tile: the transport actually in use,
-          with the probe count beside it. The tile names the *configured*
+          beside the bytes that really moved. The tile names the *configured*
           transport (the client's default is `auto`, which lands on TCP here).
-          The probe count stays `—`: no probe has run and nothing measures one
-          (the latency card says so too). */}
+          It used to be labelled as the "probe count" and printed a dash — but
+          the pair of figures below is 上行/下行, real byte totals from
+          completed requests, so the label was describing a figure that was
+          never there. */}
       <View class="flex-row items-center" style={{ marginTop: 14, gap: 10 }}>
         <View
           class="items-center justify-center rounded-(--radius-control) bg-primary"
@@ -916,38 +1017,126 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/// Card 3: the latency ranking.
+/// Routes that have a 1 MB estimate, fastest first.
+///
+/// A **function**, not a `const` in a component body, for the reason
+/// `MatrixCard`'s `metrics` is one: `routeReadings()` must be read inside the
+/// JSX expression that uses it, or the read subscribes nothing and the card
+/// freezes on its first picture. `LatencyCard` therefore calls this from
+/// inside its JSX (`{rankedRoutes().map(...)}`), never into a `const` at the
+/// top of the body — that hoist is the exact bug this file's header describes.
+///
+/// Routes without a fit are **excluded**, not sorted as zero: a route with two
+/// samples has no 1 MB figure, and a zero-length bar would read "measured, and
+/// instant".
+function rankedRoutes(): { route: Route; ms: number }[] {
+  return ROUTES.map((route) => ({ route, ms: routeReading(route.id)?.est1mbMs ?? null }))
+    .filter((row): row is { route: Route; ms: number } => row.ms !== null)
+    .sort((a, b) => a.ms - b.ms);
+}
+
+/// The 1 MB reference time as a person reads it: `420 ms`, `1.2s`, `79.2s`.
+///
+/// Milliseconds below a second, one decimal above it: the fit's own precision
+/// does not justify more, and a ranking a person scans should not read
+/// `79200 ms` where `79.2s` says the same thing.
+function formatEstimate(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/// Card 3: the 1 MB ranking.
 ///
 /// The reference plots cost over 30 days as a vertical sparkline. There is no
 /// per-day series in this app yet, so this card ranks the one per-route figure
-/// that actually decides routing — the 1 MB probe completion time — as
-/// horizontal bars. Those are the honest ceiling until real history exists:
-/// `server.jsonl` records every request and could be aggregated into a series,
-/// but nothing in this app aggregates it, and drawing bars as if it did would
-/// be inventing the shape of data we do not have.
+/// that actually decides routing — how long 1 MB would take on that route — as
+/// horizontal bars.
 ///
-/// No probe has run, so there is no ranking: the bars drew the sample
-/// `5.1s / 81.1s / 79.2s` and a 16x spread that was pure invention. The
-/// card now says what it is waiting for instead of drawing a shape.
+/// # What this number is, and what it is not
+///
+/// It is **not** a probe. No probe has ever run (and the Go reference's
+/// "probe" is only an explore slot, not a benchmark). This figure is the
+/// kernel's least-squares fit `est(bytes) = overhead + bytes/bw` over that
+/// route's most recent ≤24 **completed real requests**, evaluated at 1 MiB.
+/// The title and caption therefore say 预计 and 按实测拟合, never 探测: the
+/// number is an extrapolation from traffic that already happened, and calling
+/// it a measurement of a test we ran would be the same lie the old sample
+/// numerals told.
+///
+/// It is also the honest ceiling of what this model can say. A fit needs three
+/// samples; below that a route has no 1 MB figure, and instead of drawing a
+/// short bar (which would read as "fast") the card keeps the waiting shape and
+/// says so.
 function LatencyCard(props: { selected: () => string }) {
   return (
     <Card>
       <View class="flex-row items-center" style={{ marginBottom: 11 }}>
         <Text class="text-foreground" style={{ fontSize: 13, fontWeight: 600 }}>
-          1MB 探测耗时
+          1 MB 预计耗时
         </Text>
         <View class="flex-1" />
-        <Caption>单次快照 · 越快越好</Caption>
+        <Caption>按实测拟合 · 越快越好</Caption>
       </View>
 
-      {/* The bars' shape was the data: three tracks of different lengths said
-          "this route is 16x slower". With no measurement there is no length to
-          draw, so the card states the absence once and keeps its footprint. */}
-      <View
-        class="flex-row items-center"
-        style={{ paddingVertical: 14, gap: 8 }}
-      >
-        <Unwired note="未接入探测" size={20} />
+      {/* Both branches below build their elements from a call made *inside*
+          this JSX, so the fit's signal is read where it is used. */}
+      <View style={{ gap: 9 }}>
+        {rankedRoutes().length === 0 ? (
+          /* No route has three samples yet: there is no length to draw, and a
+             stub bar would read as "measured, and fast". The absence states
+             itself once and keeps the card's footprint. */
+          <View class="flex-row items-center" style={{ paddingVertical: 14, gap: 8 }}>
+            <Unwired note="样本不足 3 条" size={20} />
+          </View>
+        ) : (
+          rankedRoutes().map((row, index, rows) => {
+            // The array `map` hands back is the ranking itself, so the
+            // slowest route — the full-length bar — needs no second scan.
+            const slowest = rows[rows.length - 1].ms;
+            const share = slowest > 0 ? Math.max(0, Math.min(1, row.ms / slowest)) : 0;
+            const selected = props.selected() === row.route.id;
+            return (
+              <View class="flex-row items-center" style={{ gap: 9 }}>
+                <Text
+                  class={selected ? "text-foreground" : "text-muted-foreground"}
+                  style={{ width: 64, fontSize: 11, fontWeight: selected ? 600 : 400 }}
+                >
+                  {row.route.id}
+                </Text>
+                <View
+                  style={{
+                    flex: 1,
+                    height: 7,
+                    borderRadius: 999,
+                    backgroundColor: token("meter-track"),
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      width: `${Math.max(4, share * 100)}%`,
+                      height: 7,
+                      borderRadius: 999,
+                      backgroundColor: token("success"),
+                      opacity: selected ? 1 : 0.55,
+                    }}
+                  />
+                </View>
+                <Text
+                  class="text-foreground"
+                  style={{
+                    width: 58,
+                    fontSize: 11.5,
+                    textAlign: "right",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {formatEstimate(row.ms)}
+                </Text>
+              </View>
+            );
+          })
+        )}
       </View>
 
       <View
@@ -959,7 +1148,14 @@ function LatencyCard(props: { selected: () => string }) {
           gap: 6,
         }}
       >
-        <Caption>尚无探测数据 · 最快 / 最慢在测量后出现</Caption>
+        {/* The caption bounds what the bars mean: the numbers are extrapolated
+            from completed requests, not probed, and a route with fewer than
+            three samples is simply absent. */}
+        <Caption>
+          {rankedRoutes().length === 0
+            ? "无可用样本 · 拟合需要该线路最近 3 次请求的实测耗时与字节"
+            : "非主动探测 · 拟合自最近实测请求 · 样本不足 3 条的路线不参与排序"}
+        </Caption>
       </View>
     </Card>
   );
@@ -1081,7 +1277,7 @@ function MatrixCard(props: { set: () => string; onSet: (id: string) => void }) {
         }}
       >
         <Caption>
-          单次快照 · 条长为同一列内相对强度 · 行计数按线路归属，一条请求失败换线会在多条线路各记一次尝试
+          条长为同一列内相对强度 · 带宽与样本来自最近实测请求的拟合（≥3 条才有值）· 行计数按线路归属，一条请求失败换线会在多条线路各记一次尝试
         </Caption>
       </View>
     </Card>

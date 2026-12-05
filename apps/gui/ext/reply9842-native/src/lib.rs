@@ -34,10 +34,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
-use r9842_client::{ClientHandle, Event, EventSink, Record, RouteConfig};
+use r9842_client::{
+    ClientHandle, Event, EventSink, Record, RouteConfig, RouteFit, RoutePolicy, RouteSnapshot,
+};
 
 /// What the nshm exports to TSX, imported from `reply9842-native`.
 #[native_module("reply9842-native")]
@@ -261,6 +263,9 @@ impl EventSink for AccumulatorSink {
 /// The accumulator of the most recently started `Listener`, for the test
 /// recorder. Weak, so a closed listener leaves nothing pinned.
 static LAST: Mutex<Option<Weak<Accumulator>>> = Mutex::new(None);
+/// The `RoutePolicy` of the most recently started `Listener`, for the test
+/// recorder's `sample` method. Weak, same reason as `LAST`.
+static LAST_POLICY: Mutex<Option<Weak<RoutePolicy>>> = Mutex::new(None);
 static FAKE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Feeds the live accumulator from `app.fake(...)` in headless tests.
@@ -285,6 +290,27 @@ impl nsh_core::fake::Fake for Recorder {
                 .and_then(nsh_core::JsonValue::as_u64)
                 .unwrap_or(0)
         };
+        // `sample`: one completed request's `(route, tunnel_bytes, ms)`, fed
+        // into the live `RoutePolicy` — the same object the kernel fits. The
+        // point is that the panel's numbers come from the real model, not a
+        // second implementation written for tests.
+        if method == "sample" {
+            let policy = LAST_POLICY
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().and_then(Weak::upgrade))
+                .ok_or_else(|| "no Listener is running".to_owned())?;
+            let index = policy
+                .index_of(&route)
+                .ok_or_else(|| format!("no route {route:?} in the policy"))?;
+            let bytes = number(1);
+            let ms = args
+                .get(2)
+                .and_then(nsh_core::JsonValue::as_u64)
+                .ok_or_else(|| "the third argument is the elapsed ms".to_owned())?;
+            policy.observe_success(index, bytes, Duration::from_millis(ms));
+            return Ok(nsh_core::JsonValue::Null);
+        }
         let record = Record {
             request_id: FAKE_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
             route: route.clone(),
@@ -307,6 +333,66 @@ impl nsh_core::fake::Fake for Recorder {
     }
 }
 
+/// One route's fitted quality, as `App.tsx` reads it.
+///
+/// Every field the kernel has not measured is `null` — never `0`. That is the
+/// whole point: the panel renders `null` as an em dash, so a route with two
+/// samples can say `样本 2` and still show `带宽 —` and `1 MB —`. A `0.0`
+/// bandwidth would render `0 KB/s`, which reads as a measurement of a dead
+/// route.
+///
+/// `samples` counts **completed requests with a usable timing** in the fit
+/// window (`0..=24`) — not probe attempts, and not every completed response:
+/// a completion that moved zero tunnel bytes (or whose timing was rejected as
+/// implausible) proves the route but cannot be fitted.
+///
+/// `est_1mb_ms` is the fitted `est(bytes)` evaluated at 1 MiB. It is
+/// **derived from real request samples**, not from an active probe — the
+/// panel's caption has to say so.
+#[derive(Debug, Clone, JsObject)]
+pub struct RouteQuality {
+    /// Route id, as configured.
+    id: String,
+    /// Completed requests with a usable `(bytes, ms)` sample, `0..=24`.
+    samples: u32,
+    /// Fitted fixed overhead in ms; `null` when no fit exists.
+    overhead_ms: Option<f64>,
+    /// Fitted bandwidth in bytes per millisecond (= KB/s); `null` without a
+    /// fit.
+    bandwidth_kbps: Option<f64>,
+    /// Fitted completion time for 1 MiB, in ms; `null` without a fit.
+    est_1mb_ms: Option<u64>,
+    /// Successful requests that produced a sample (the model's own count).
+    success: u64,
+    /// Failed attempts ever observed on this route.
+    failure: u64,
+    /// `success / (success + failure)`; `null` before any outcome.
+    rate: Option<f64>,
+    /// `none` (fewer than three samples), `linear` (least squares) or
+    /// `mean-only` (the samples cannot separate overhead from bandwidth).
+    fit: String,
+}
+
+impl RouteQuality {
+    fn from_snapshot(snapshot: RouteSnapshot) -> Self {
+        Self {
+            id: snapshot.id,
+            samples: u32::try_from(snapshot.samples).unwrap_or(u32::MAX),
+            overhead_ms: snapshot.overhead_ms,
+            bandwidth_kbps: snapshot.bandwidth_kbps,
+            est_1mb_ms: snapshot.est_1mb_ms,
+            success: snapshot.success,
+            failure: snapshot.failure,
+            rate: snapshot.rate,
+            fit: match snapshot.fit {
+                RouteFit::None => "none".to_owned(),
+                RouteFit::Linear => "linear".to_owned(),
+                RouteFit::MeanOnly => "mean-only".to_owned(),
+            },
+        }
+    }
+}
+
 /// A running `r9842-client` listener, as the panel reads it.
 ///
 /// `new Listener(routes)` starts the client for real: the kernel binds the
@@ -326,6 +412,16 @@ pub struct Listener {
     routes: Vec<RouteConfig>,
     /// Request and byte counts from the kernel's events.
     stats: Arc<Accumulator>,
+    /// The running client's `RoutePolicy`: where the per-route throughput fit
+    /// lives (`ClientHandle::policy`).
+    ///
+    /// Held here rather than read through `handle` so the panel's once-a-second
+    /// snapshot does not contend with the power button's transition of that
+    /// lock, and so the headless recorder can record a sample into the very
+    /// policy the kernel fits (see `LAST_POLICY`). Cloned from the handle once
+    /// per start — never on the request path. `None` while nothing runs: a fit
+    /// describes the client that measured it, and a stopped client has none.
+    policy: Mutex<Option<Arc<RoutePolicy>>>,
 }
 
 #[class]
@@ -355,6 +451,7 @@ impl Listener {
             error: Mutex::new(None),
             routes,
             stats,
+            policy: Mutex::new(None),
         };
         // One place starts the kernel (`ensure`), shared with `start`, so the
         // constructor and a later press cannot disagree about configuration.
@@ -491,6 +588,31 @@ impl Listener {
         Accumulator::rate(state.completed, state.failed)
     }
 
+    /// Every route's fitted quality, in configuration order.
+    ///
+    /// The panel's 带宽 / 实测 / 1 MB 预计耗时 columns read this. Fields the
+    /// kernel has not measured are absent in Rust and `null` in JS, which the
+    /// panel renders as `—`: the numbers here are **only** what
+    /// `observe_success` actually saw, and nothing fills a gap with a
+    /// plausible-looking default.
+    ///
+    /// Empty while the client is not running: a fit belongs to the client
+    /// that made the measurements, and a stopped client has none.
+    pub fn route_quality(&self) -> Vec<RouteQuality> {
+        let policy = match self.policy.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(policy) = policy else {
+            return Vec::new();
+        };
+        policy
+            .snapshots()
+            .into_iter()
+            .map(RouteQuality::from_snapshot)
+            .collect()
+    }
+
     /// How many times the kernel selected `id`: its `Started` attempt plus
     /// every failover that moved to it.
     pub fn route_carried(&self, id: String) -> u64 {
@@ -546,6 +668,13 @@ impl Listener {
     /// is the only caller, and pressing stop on a stopped client must not fail.
     pub fn stop(&self) {
         let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
+        // A stopped client measured nothing that is still live: the fit
+        // describes its samples, and the panel shows `—` rather than the
+        // numbers of a client that is no longer running. The counters stay —
+        // they describe the app's run, not one socket's.
+        if let Ok(mut slot) = self.policy.lock() {
+            *slot = None;
+        }
         if let Some(handle) = handle {
             // The kernel's shutdown is async; dropping the handle stops the
             // runtime thread, so this runs on a thread of its own rather than
@@ -585,6 +714,15 @@ impl Listener {
         match r9842_client::spawn(cfg, Arc::new(AccumulatorSink(Arc::clone(&self.stats))) as Arc<dyn EventSink>)
         {
             Ok(handle) => {
+                // One clone per start, from the handle's own `Arc`: the fit
+                // this panel reads is the fit the kernel makes.
+                let policy = Arc::clone(handle.policy());
+                if let Ok(mut slot) = self.policy.lock() {
+                    *slot = Some(Arc::clone(&policy));
+                }
+                if let Ok(mut last) = LAST_POLICY.lock() {
+                    *last = Some(Arc::downgrade(&policy));
+                }
                 *slot = Some(handle);
                 true
             }

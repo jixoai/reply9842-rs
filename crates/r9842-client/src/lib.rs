@@ -57,7 +57,7 @@ pub use error::{ClientError, SessionError, StreamError, retryable_before_head};
 pub use events::{Event, EventSink, NoopSink, Record};
 pub use idem::SELECTED_HEADERS;
 pub use normalize::{MAX_REQUEST_BODY, NormalizedRequest, Normalizer, Rejection};
-pub use route::{Choice, RoutePolicy};
+pub use route::{Choice, RouteFit, RoutePolicy, RouteSnapshot};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,10 +80,11 @@ impl Client {
         let listener = http::HttpListener::bind(cfg.listen).await?;
         let local_addr = listener.local_addr();
         let history = pipeline::Engine::open_history(&cfg).await?.map(Arc::new);
+        let policy = Arc::new(RoutePolicy::new(&cfg.routes)?);
         let engine = Arc::new(pipeline::Engine {
             config: Arc::clone(&cfg),
-            policy: Arc::new(RoutePolicy::new(&cfg.routes)?),
-            pools: (0..RoutePolicy::new(&cfg.routes)?.len())
+            policy: Arc::clone(&policy),
+            pools: (0..policy.len())
                 .map(|_| tunnel::RoutePool::new())
                 .collect(),
             sink: Arc::clone(&sink),
@@ -99,6 +100,7 @@ impl Client {
             join: Some(join),
             shutdown: shutdown_tx,
             runtime: None,
+            policy,
         })
     }
 }
@@ -112,6 +114,9 @@ pub struct ClientHandle {
     join: Option<tokio::task::JoinHandle<()>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     runtime: Option<OwnedRuntime>,
+    /// The same `RoutePolicy` the request path observes, kept so a host can
+    /// read what the kernel measured ([`RoutePolicy::snapshots`]).
+    policy: Arc<RoutePolicy>,
 }
 
 struct OwnedRuntime {
@@ -124,6 +129,30 @@ impl ClientHandle {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// What the kernel has measured about each route.
+    ///
+    /// The same `RoutePolicy` the request path observes, so these are the
+    /// samples that actually drive selection. Fitted fields are `None` until
+    /// a fit exists; see [`route::RouteSnapshot`].
+    #[must_use]
+    pub fn route_snapshots(&self) -> Vec<route::RouteSnapshot> {
+        self.policy.snapshots()
+    }
+
+    /// The policy the request path observes.
+    ///
+    /// Exposed so a host can record into it (`observe_success`) and read it
+    /// back ([`route::RoutePolicy::snapshots`]) — the headless test driver
+    /// feeds synthetic samples through the same object the kernel fits, so a
+    /// test exercises the real model instead of a second implementation.
+    /// Nothing here clones or locks on the request path: `start`/`spawn` put
+    /// the `Arc` in this handle once, and readers take the policy's own
+    /// per-route locks for the length of one snapshot.
+    #[must_use]
+    pub fn policy(&self) -> &Arc<RoutePolicy> {
+        &self.policy
     }
 
     /// Stops accepting, drains in-flight requests and joins the runtime thread.
@@ -170,7 +199,8 @@ impl Drop for ClientHandle {
 /// cannot be bound, or the runtime thread cannot start.
 pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, ClientError> {
     let cfg = cfg.normalize()?;
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr, ClientError>>();
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<(SocketAddr, Arc<RoutePolicy>), ClientError>>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let thread = std::thread::Builder::new()
@@ -220,7 +250,7 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
                 };
                 let engine = Arc::new(pipeline::Engine {
                     config: Arc::clone(&cfg),
-                    policy,
+                    policy: Arc::clone(&policy),
                     pools,
                     sink,
                     history,
@@ -232,7 +262,7 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
                 // dropped. Cancelling `serve` here would abort in-flight
                 // responses instead of draining them.
                 // The listener is bound and the configuration is valid.
-                if ready_tx.send(Ok(local_addr)).is_err() {
+                if ready_tx.send(Ok((local_addr, policy))).is_err() {
                     return;
                 }
                 let (internal_tx, internal_rx) = tokio::sync::watch::channel(false);
@@ -252,8 +282,8 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
             message: format!("failed to spawn client runtime thread: {error}"),
         })?;
 
-    let local_addr = match ready_rx.recv() {
-        Ok(Ok(addr)) => addr,
+    let (local_addr, policy) = match ready_rx.recv() {
+        Ok(Ok((addr, policy))) => (addr, policy),
         Ok(Err(error)) => {
             let _ = thread.join();
             return Err(error);
@@ -274,6 +304,7 @@ pub fn spawn(cfg: Config, sink: Arc<dyn EventSink>) -> Result<ClientHandle, Clie
             thread: Some(thread),
             shutdown: shutdown_tx,
         }),
+        policy,
     })
 }
 
