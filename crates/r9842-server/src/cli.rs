@@ -226,7 +226,7 @@ fn usage() -> String {
     out
 }
 
-/// Parses the arguments and serves until Ctrl-C.
+/// Parses the arguments and serves until `SIGINT` or `SIGTERM`.
 ///
 /// # Errors
 ///
@@ -347,10 +347,45 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         );
 
-        let _ = tokio::signal::ctrl_c().await;
-        println!("shutting down");
+        let signal = wait_for_signal().await?;
+        println!("shutting down ({signal})");
         handle.shutdown().await.map_err(|error| error.to_string())
     })
+}
+
+/// Blocks until `SIGINT` or `SIGTERM`, and returns the name of the one that
+/// fired.
+///
+/// Both are handled because a deployment manager's stop signal is not the same
+/// as a terminal's: Ctrl-C is `SIGINT`, but systemd's `KillSignal` defaults to
+/// `SIGTERM`. Waiting on `ctrl_c` alone leaves `systemctl stop` a plain kill —
+/// the process dies before [`RelayServer::shutdown`] can stop the accept loop
+/// and abort its connection tasks. The client (`crates/r9842-cli/src/lib.rs`)
+/// has handled both for the same reason; this is the server catching up.
+async fn wait_for_signal() -> Result<&'static str, String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // Registered before the first `.await`, so a signal that arrives while
+        // the process is already running is never missed.
+        let mut terminate = signal(SignalKind::terminate())
+            .map_err(|error| format!("failed to install the SIGTERM handler: {error}"))?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.map_err(|error| format!("failed to install the SIGINT handler: {error}"))?;
+                Ok("SIGINT")
+            }
+            _ = terminate.recv() => Ok("SIGTERM"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|error| format!("failed to install the SIGINT handler: {error}"))?;
+        Ok("SIGINT")
+    }
 }
 
 #[cfg(test)]
@@ -554,5 +589,75 @@ mod tests {
         ]))
         .expect("-quic=false");
         assert!(!options.quic, "-quic=false must stay off");
+    }
+
+    /// Raises `SIGTERM` against this process.
+    ///
+    /// `std` has no signal API, so this shells out to `kill(1)`. The only
+    /// process that receives it is the test binary itself, and the test below
+    /// installs a SIGTERM listener before it does, so the default disposition
+    /// (terminate) never applies.
+    #[cfg(unix)]
+    fn raise_sigterm() {
+        let status = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(std::process::id().to_string())
+            .status()
+            .expect("run kill(1)");
+        assert!(status.success(), "kill(1) failed with {status}");
+    }
+
+    /// A delivered `SIGTERM` must complete the waiter, and must report itself
+    /// as `SIGTERM` rather than folding into the Ctrl-C path.
+    ///
+    /// # Why this test raises a real signal
+    ///
+    /// The gap being guarded is behavioural: `systemctl stop` sends `SIGTERM`,
+    /// and a waiter that only subscribes to `SIGINT` lets the process die
+    /// before `handle.shutdown()` runs. A test asserting that the source text
+    /// mentions `SignalKind::terminate` would pass on code that installs the
+    /// handler and then never selects on it. This drives the real `sigaction`
+    /// path instead: subscribe, raise `SIGTERM` against the test process, and
+    /// require the waiter to resolve.
+    ///
+    /// Removing the `SIGTERM` arm from `wait_for_signal` makes this fail — the
+    /// waiter never resolves and the timeout below is what fires. The test's
+    /// own listener is installed first, which is also what keeps the deliberate
+    /// raise from taking the default disposition in that broken build: without
+    /// any listener, `SIGTERM` would terminate the whole test binary, losing
+    /// every other test in the process instead of reporting one failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_completes_the_waiter_as_sigterm() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // Keep the process alive across the raise regardless of what the
+        // waiter does or does not subscribe to.
+        let _own_listener = signal(SignalKind::terminate()).expect("install the test listener");
+
+        let mut waiter = Box::pin(wait_for_signal());
+        // Poll once without awaiting. The async body installs both handlers
+        // and polls both `select!` arms synchronously before its first
+        // `Pending`, so after this the raise below cannot slip in between the
+        // signal and the subscription.
+        poll_fn(|context| {
+            assert!(
+                waiter.as_mut().poll(context).is_pending(),
+                "wait_for_signal resolved before any signal was raised"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        raise_sigterm();
+
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("SIGTERM did not complete wait_for_signal")
+            .expect("wait_for_signal");
+        assert_eq!(signal, "SIGTERM");
     }
 }
