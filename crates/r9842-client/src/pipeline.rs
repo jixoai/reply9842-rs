@@ -403,14 +403,24 @@ impl Engine {
                     };
                 }
                 Exchange::Failed(error, written) => {
-                    self.policy.observe_failure(choice.index);
-                    record.err = error.summary();
-                    lease.release(false);
-
+                    // A miss is a protocol event, not a route failure: the
+                    // base is absent on the peer, the line itself is healthy
+                    // (the session layer returns to `Idle` for exactly these
+                    // two errors). Recording it as a failure would down-weight
+                    // the route 1.5×, pollute the success rate and, on every
+                    // cross-server switch, charge a healthy line for something
+                    // it did not do. A miss produces no success sample either,
+                    // because the request was not transferred in full.
                     let miss = matches!(
                         error,
                         SessionError::DeltaMiss { .. } | SessionError::ResumeMiss { .. }
                     );
+                    if !miss {
+                        self.policy.observe_failure(choice.index);
+                    }
+                    record.err = error.summary();
+                    lease.release(false);
+
                     // A retry or a full re-issue is only honest while the
                     // downstream has not seen a response head: after that the
                     // status and headers are already committed and a new
@@ -427,8 +437,9 @@ impl Engine {
                         });
                         // The same route may serve the re-issue; it is not
                         // excluded because the miss is a state event, not a
-                        // route failure. A rejected delta base is dropped so
-                        // the next pick cannot choose it again.
+                        // route failure (no failure was recorded above). A
+                        // rejected delta base is dropped so the next pick
+                        // cannot choose it again.
                         self.forget_delta(&delta).await;
                         delta = DeltaPlan::Identity;
                         resume_attempts = 0;

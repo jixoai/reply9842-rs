@@ -285,6 +285,95 @@ async fn resume_miss_reissues_the_full_request_with_the_same_key() {
 }
 
 #[tokio::test]
+async fn resume_miss_is_not_a_route_failure() {
+    // The resume arm of the same rule: the server answering `DELTA_MISS` to a
+    // `RESUME` means "that baseline is not here", not "this line is bad".
+    // The session layer returns to idle, so the route must keep a clean sheet:
+    // no failure, no down-weighting, no polluted rate.
+    let server = FakeServer::start(|connection| match connection {
+        0 => vec![Step::DropMidBody(
+            head(12),
+            vec![Bytes::from_static(b"first-")],
+        )],
+        1 => vec![Step::ResumeMiss],
+        _ => vec![Step::Respond(Response::ok(vec![Bytes::from_static(
+            b"first-second",
+        )]))],
+    })
+    .await
+    .expect("fake server binds");
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::resume_only(),
+            "route-a",
+            server.addr.port(),
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let baseline = handle.route_snapshots();
+    let route = baseline.first().expect("one enabled route");
+    assert_eq!(route.failure, 0, "baseline: {route:?}");
+    assert_eq!(route.success, 0, "baseline: {route:?}");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    // A byte already reached the downstream, so the honest outcome is an
+    // aborted body rather than a re-issued duplicate.
+    assert!(
+        response.raw.is_empty() || !response.raw.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "the downstream body must not be terminated cleanly: {:?}",
+        response.raw
+    );
+
+    // The scenario really produced the resume miss.
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::DeltaMiss {
+                will_reissue: false,
+                ..
+            }
+        )),
+        "the scenario must actually produce a resume miss: {events:?}"
+    );
+
+    // This request aborted, so there is no completion to count; the miss
+    // itself is still not a failure.
+    let after = handle.route_snapshots();
+    let route = after.first().expect("one enabled route");
+    assert_eq!(
+        route.failure, 0,
+        "a resume miss is a protocol event, not a route failure: {route:?}"
+    );
+    assert_eq!(
+        route.consecutive_failures, 0,
+        "a resume miss must not add down-weighting: {route:?}"
+    );
+    // No failure and no success: the route has no outcome to report, so the
+    // rate stays unset rather than reading as 0%.
+    assert_eq!(
+        route.rate, None,
+        "a resume miss must not pollute the success rate: {route:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn delta_miss_before_any_head_reissues_with_the_same_key() {
     // The delta layer is off in Phase 1, but a server may still answer
     // DELTA_MISS. With nothing written downstream a re-issue is safe and must

@@ -267,6 +267,123 @@ async fn delta_miss_reissues_identity_and_forgets_the_base() {
 }
 
 #[tokio::test]
+async fn delta_miss_is_not_a_route_failure() {
+    // Same scenario as `delta_miss_reissues_identity_and_forgets_the_base`,
+    // but the assertion is about route health: the miss is a protocol event
+    // on a healthy line, so it must not count as a failure, must not enter
+    // the success rate and must not add down-weighting.
+    let body = delta_body();
+    let server = FakeServer::start_with_features(DELTA_ALL, |connection| {
+        if connection == 0 {
+            vec![
+                Step::Respond(Response::ok(vec![Bytes::from_static(b"warm")])),
+                Step::DeltaMiss,
+            ]
+        } else {
+            vec![Step::ServeRepeatedly(Response::ok(vec![
+                Bytes::from_static(b"payload"),
+            ]))]
+        }
+    })
+    .await
+    .expect("fake server binds");
+
+    let dir = history_dir("r9842-delta-miss-health");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::delta_only(),
+            dir.path().to_path_buf(),
+            8 * 1024 * 1024,
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let warm_up = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Case: warm-up\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body),
+    );
+    let first = raw_http(handle.local_addr(), &warm_up)
+        .await
+        .expect("warm-up request completes");
+    assert_eq!(first.status, 200);
+    wait_for_history_bodies(dir.path(), 1).await;
+
+    // Before the delta attempt: one completion, no failures. The warm-up is
+    // the only recorded outcome, so this is the baseline the miss must leave
+    // untouched.
+    let before = handle.route_snapshots();
+    let route = before.first().expect("one enabled route");
+    assert_eq!(route.failure, 0, "baseline: {route:?}");
+    assert_eq!(route.success, 1, "baseline: {route:?}");
+    assert_eq!(route.rate, Some(1.0), "baseline: {route:?}");
+    assert_eq!(route.consecutive_failures, 0, "baseline: {route:?}");
+
+    let delta_request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Case: delta\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body),
+    );
+    let second = raw_http(handle.local_addr(), &delta_request)
+        .await
+        .expect("second request completes");
+    assert_eq!(second.status, 200);
+
+    // The miss happened: the delta attempt was answered with DELTA_MISS and
+    // the identity re-issue completed.
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::DeltaMiss {
+                will_reissue: true,
+                ..
+            }
+        )),
+        "the scenario must actually produce a miss: {events:?}"
+    );
+
+    // The delta attempt did not complete, so it adds no completion and no
+    // sample of its own; the identity re-issue did complete, so the totals are
+    // two real completions and still zero failures. What matters is `failure`,
+    // the consecutive count and the rate the GUI renders.
+    let after = handle.route_snapshots();
+    let route = after.first().expect("one enabled route");
+    assert_eq!(
+        route.failure, 0,
+        "a miss is a protocol event, not a route failure: {route:?}"
+    );
+    assert_eq!(
+        route.consecutive_failures, 0,
+        "a miss must not add down-weighting: {route:?}"
+    );
+    assert_eq!(
+        route.rate,
+        Some(1.0),
+        "a miss must not pollute the success rate: {route:?}"
+    );
+    // Two completions, two samples: the warm-up and the identity re-issue.
+    // The failed delta attempt contributes neither (it transferred nothing).
+    assert_eq!(
+        route.success, 2,
+        "only the two completed responses may count as successes: {route:?}"
+    );
+    assert_eq!(
+        route.samples, 2,
+        "the miss may not contribute a timing sample: {route:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn second_identical_body_uses_a_delta_base_and_shrinks_up_wire() {
     let body = delta_body();
     let server = FakeServer::start_with_features(DELTA_ALL, |_| {
