@@ -5,7 +5,7 @@ import { Listener } from "reply9842-native";
 
 /// # The one live value
 ///
-/// `Listener` is the app's Rust (`ext/reply9842-native`): `new Listener()`
+/// `Listener` is the app's Rust (`ext/reply9842-native`): `new Listener(routes)`
 /// starts the real `r9842-client` kernel, which binds the local listener on a
 /// runtime thread of its own and reports the socket it bound. The numbers the
 /// 监听 card and the floating capsule used to hardcode (`127.0.0.1`,
@@ -16,7 +16,77 @@ import { Listener } from "reply9842-native";
 /// inside `App` would rebind a socket on every re-render, since components run
 /// again. The module's own lifetime is the app's, so the client lives exactly
 /// as long as the app does, and the kernel's `Drop` closes the socket then.
-export const listener = new Listener();
+///
+/// # One configured route
+///
+/// `id`, `kind`, `server` and `proxy` are the route's **configuration**, and
+/// they are no longer sample text: the same objects are passed to the kernel
+/// below, so the id the panel prints is the id the kernel tags its events with.
+///
+/// The *server* values are still demo addresses. That matters less than it
+/// used to, because the panel no longer prints them as measurements: it prints
+/// them where configuration belongs (the route list and the settings pane).
+type Route = {
+  id: string;
+  kind: "direct" | "proxy" | "relay";
+  server: string;
+  /// A proxy route's HTTP `CONNECT` proxy; `server` stays the tunnel's
+  /// authority. Absent for direct/relay routes.
+  proxy?: string;
+  enabled: boolean;
+};
+
+/// The three routes the reference screen shows, as the kernel runs them.
+///
+/// `Config::normalize` synthesizes one `"default"` route only when the list is
+/// empty, so these reach it as three ids. That is what makes the panel's
+/// per-route 承载/成功/失败 three different readings instead of one aggregate
+/// copied across three rows.
+///
+/// They are demo addresses, and passing them makes them **attempted**
+/// connections. Two of the three cannot work here — `magpie.aiweb.xin:28443`
+/// accepts TCP but negotiates no ALPN (`reply9842/3`), and `127.0.0.1:7890`
+/// has nothing listening — so the honest first reading is `0 承载 · N 失败`.
+/// That is information: the kernel really tried. `spawn` binds the local socket
+/// and validates route *configuration* only; dialing is lazy, per request, so
+/// unreachable routes never stop the client from starting.
+const ROUTES: Route[] = [
+  {
+    id: "默认线路",
+    kind: "direct",
+    server: "magpie.aiweb.xin:28443",
+    enabled: true,
+  },
+  {
+    id: "直达443",
+    kind: "direct",
+    server: "magpie.aiweb.xin:443",
+    enabled: true,
+  },
+  {
+    id: "Clash",
+    kind: "proxy",
+    // The tunnel authority, not the proxy: the proxy only decides *how* the
+    // socket reaches it. Printing `127.0.0.1:7890` here (as before) named the
+    // wrong end of the connection.
+    server: "magpie.aiweb.xin:28443",
+    proxy: "http://127.0.0.1:7890",
+    enabled: true,
+  },
+];
+
+/// A route's configuration in the native module's shape.
+function toSpec(route: Route) {
+  return {
+    id: route.id,
+    kind: route.kind,
+    server: route.server,
+    proxy: route.proxy ?? null,
+    enabled: route.enabled,
+  };
+}
+
+export const listener = new Listener(ROUTES.map(toSpec));
 
 /// The live socket the kernel reported, one **signal per fact**.
 ///
@@ -49,6 +119,50 @@ const running = signal(true);
 const failures = signal(0);
 const lastError = signal("");
 
+/// The counters, one signal per fact the same way the socket facts are.
+///
+/// `null` means **no reading**: nothing has reached an outcome yet, so there
+/// is no denominator and no rate to print. It is not zero — `0%` would claim
+/// every request failed. `carried` and `completed`/`failed` are true zeros
+/// from the start (a counter that has seen nothing really has counted nothing);
+/// only the *rate* has an unknown state.
+const requestsStarted = signal(0);
+const requestsCompleted = signal(0);
+const requestsFailed = signal(0);
+const upRaw = signal(0);
+const downRaw = signal(0);
+const successRate = signal<number | null>(null);
+
+/// Per-route readings, keyed by the route id the kernel tags events with.
+///
+/// One signal holding a plain object, rebuilt in `refresh()` only when a
+/// number changed. The routes are the same three objects the kernel was
+/// configured with, so a key here is a key there — no name mapping, and no
+/// way for a row to read another row's counter.
+type RouteReading = {
+  carried: number;
+  completed: number;
+  failed: number;
+  upRaw: number;
+  downRaw: number;
+  /// `null` before any outcome (`completed + failed == 0`).
+  rate: number | null;
+};
+const routeReadings = signal<Record<string, RouteReading>>(
+  Object.fromEntries(
+    ROUTES.map((route) => [
+      route.id,
+      { carried: 0, completed: 0, failed: 0, upRaw: 0, downRaw: 0, rate: null },
+    ]),
+  ),
+);
+
+/// Reads one route's latest counters. `undefined` only for an id the kernel
+/// was never given, which the panel does not render.
+function routeReading(id: string): RouteReading | undefined {
+  return routeReadings()[id];
+}
+
 /// Writes every fact from the bridge at one instant. Called once a second
 /// while the app runs and immediately after the power button.
 ///
@@ -69,6 +183,49 @@ function refresh(): void {
   if (failures() !== nextFailures) failures.set(nextFailures);
   const nextError = listener.error;
   if (lastError() !== nextError) lastError.set(nextError);
+
+  const nextStarted = listener.requestsStarted;
+  if (requestsStarted() !== nextStarted) requestsStarted.set(nextStarted);
+  const nextCompleted = listener.requestsCompleted;
+  if (requestsCompleted() !== nextCompleted) requestsCompleted.set(nextCompleted);
+  const nextFailed = listener.requestsFailed;
+  if (requestsFailed() !== nextFailed) requestsFailed.set(nextFailed);
+  const nextUp = listener.upRaw;
+  if (upRaw() !== nextUp) upRaw.set(nextUp);
+  const nextDown = listener.downRaw;
+  if (downRaw() !== nextDown) downRaw.set(nextDown);
+  const nextRate = listener.successRate;
+  if (successRate() !== nextRate) successRate.set(nextRate);
+
+  // Per-route readings, one set for the whole map: a row's four numbers are
+  // always from the same instant, never a mix of before and after a request.
+  let changed = false;
+  const next: Record<string, RouteReading> = {};
+  const current = routeReadings();
+  for (const route of ROUTES) {
+    const reading: RouteReading = {
+      carried: listener.routeCarried(route.id),
+      completed: listener.routeCompleted(route.id),
+      failed: listener.routeFailed(route.id),
+      upRaw: listener.routeUpRaw(route.id),
+      downRaw: listener.routeDownRaw(route.id),
+      rate: listener.routeSuccessRate(route.id),
+    };
+    next[route.id] = reading;
+    const before = current[route.id];
+    if (
+      before === undefined ||
+      before.carried !== reading.carried ||
+      before.completed !== reading.completed ||
+      before.failed !== reading.failed ||
+      before.upRaw !== reading.upRaw ||
+      before.downRaw !== reading.downRaw ||
+      before.rate !== reading.rate
+    ) {
+      changed = true;
+    }
+  }
+  if (changed) routeReadings.set(next);
 }
 
 // Seed from the client the module started, so the first frame is already
@@ -99,86 +256,6 @@ refresh();
 /// and the request log has to be re-aggregated to get history. Drawing a
 /// calendar grid would mean inventing the history, so the grid here is a
 /// quality matrix over the metrics that *do* exist, and it says so on screen.
-
-/// One configured route.
-///
-/// Shape mirrors the Go GUI's `route.Snapshot` entry (`internal/route/pick.go`)
-/// field by field, so the two screens can be compared without a translation
-/// table — but the *measurements* are `null`, which is the difference that
-/// matters.
-///
-/// `r9842-client` reports per-request `Event`s; nothing in the app aggregates
-/// them yet, and `Config::new` normalizes an empty route list into one
-/// synthetic `"default"` route, so these three rows have no kernel-side
-/// identity. `null` is therefore the only honest value for a measurement: a
-/// number here would be indistinguishable from a live reading (`ListenCard`'s
-/// port and the capsule's uptime are live, and they look exactly like these
-/// used to).
-///
-/// `id`, `server` and `kind` are still sample *configuration* — the panel
-/// shows them tagged 样本配置, because they describe intended routes rather
-/// than measured ones.
-type Route = {
-  id: string;
-  kind: "direct" | "proxy" | "relay";
-  server: string;
-  enabled: boolean;
-  /// `est_1mb_ms` for the 1 MB probe; `null` until probes exist.
-  latency: number | null;
-  /// `bandwidth_kbps`; `null` until a transfer is measured.
-  throughputKbps: number | null;
-  /// `success_rate`, 0..1; `null` until requests are counted.
-  success: number | null;
-  /// `picked`: requests this route carried; `null` until a counter exists.
-  carried: number | null;
-  /// success / failure counts behind `success`; `null` likewise.
-  ok: number | null;
-  failed: number | null;
-  /// `samples`: how many probes fed the model; `null` until probes exist.
-  samples: number | null;
-};
-
-const ROUTES: Route[] = [
-  {
-    id: "默认线路",
-    kind: "direct",
-    server: "magpie.aiweb.xin:28443",
-    enabled: true,
-    latency: null,
-    throughputKbps: null,
-    success: null,
-    carried: null,
-    ok: null,
-    failed: null,
-    samples: null,
-  },
-  {
-    id: "直达443",
-    kind: "direct",
-    server: "magpie.aiweb.xin:443",
-    enabled: true,
-    latency: null,
-    throughputKbps: null,
-    success: null,
-    carried: null,
-    ok: null,
-    failed: null,
-    samples: null,
-  },
-  {
-    id: "Clash",
-    kind: "proxy",
-    server: "127.0.0.1:7890",
-    enabled: true,
-    latency: null,
-    throughputKbps: null,
-    success: null,
-    carried: null,
-    ok: null,
-    failed: null,
-    samples: null,
-  },
-];
 
 /// Kind badge text: 直连 / 代理 / 中转.
 function kindLabel(kind: Route["kind"]): string {
@@ -214,26 +291,6 @@ function Unwired(props: { note?: string; size?: number; align?: "start" | "end" 
   );
 }
 
-/// Marks what is still sample configuration rather than a live reading.
-///
-/// Route ids, servers and kinds are the Go GUI's sample set for now: this
-/// client's `Config` normalizes an empty route list into one synthetic
-/// `"default"` route, so the three rows have no kernel-side identity yet.
-/// The tag is on the section, because the whole list is sample, not each
-/// cell.
-function SampleTag() {
-  return (
-    <View
-      class="rounded-(--radius-pill) border border-glass-edge px-2"
-      style={{ paddingVertical: 1.5 }}
-    >
-      <Text class="text-muted-foreground" style={{ fontSize: 9.5, letterSpacing: 0.2 }}>
-        样本配置
-      </Text>
-    </View>
-  );
-}
-
 /// The pill row under the title bar: the reference's provider chips.
 ///
 /// In the reference these select which provider's usage is shown (Codex,
@@ -264,7 +321,7 @@ function RoutePills(props: {
             }}
             hoverStyle={{ backgroundColor: token("hover") }}
           >
-            <StatusDot success={route.success} size={7} />
+            <StatusDot success={routeReading(route.id)?.rate ?? null} size={7} />
             <Text
               class={lit ? "text-foreground" : "text-muted-foreground"}
               style={{ fontSize: 12, fontWeight: lit ? 600 : 500 }}
@@ -529,25 +586,40 @@ function Segmented(props: {
 
 /// One metric of the quality matrix.
 ///
-/// `read` returns the number, or `null` when the app has no measurement for
-/// it. That is the whole honesty mechanism of this table: a `null` cell renders
-/// `—` and no bar, so the column cannot be compared until it is real. The
-/// alternative — printing the sample `205 KB/s` in every row — was worse than
-/// blank, because three identical sample values were also a *claim* (that all
-/// routes perform alike).
+/// `read` returns the number, or `null` when nothing measures it. That is the
+/// whole honesty mechanism of this table: a `null` cell renders `—` and no bar,
+/// so the column cannot be compared until it is real. The alternative —
+/// printing the sample `205 KB/s` in every row — was worse than blank, because
+/// three identical sample values were also a *claim* (that all routes perform
+/// alike).
+///
+/// Three of these columns stay `null` forever for now, and each says why:
+/// 带宽 and 采样 need a probe model (`est_1mb_ms`, `bandwidth_kbps`,
+/// `samples`) that does not exist, and inventing it is exactly what this
+/// screen refuses to do. 成功率 is `null` until a request reaches an outcome —
+/// **not** `0%`, which would claim everything failed.
 type Metric = {
   /// Shown under the column.
   label: string;
   /// The number, or `null` when nothing measures it.
-  read: (route: Route) => number | null;
+  read: (reading: RouteReading) => number | null;
   /// The value as a person reads it, unit included; `null` → `—`.
-  text: (route: Route) => string | null;
-  /// Some metrics are better when smaller (latency, failures).
+  text: (reading: RouteReading) => string | null;
+  /// Some metrics are better when smaller (failures).
   invert?: boolean;
 };
 
+/// The zero reading, for a route id the kernel somehow did not report.
+const ZERO: RouteReading = { carried: 0, completed: 0, failed: 0, upRaw: 0, downRaw: 0, rate: null };
+
+/// `completed / (completed + failed)`, or `null` before any outcome.
+function failureRate(reading: RouteReading): number | null {
+  const total = reading.completed + reading.failed;
+  return total === 0 ? null : reading.failed / total;
+}
+
 /// The two sets the segmented control switches between. Both read the same
-/// route records: nothing here is a time series, and nothing is a sample.
+/// per-route counters: nothing here is a time series, and nothing is a sample.
 ///
 /// Latency is deliberately **not** one of these columns: it already has the
 /// card above, which exists to rank it. Putting it in both would print the
@@ -559,23 +631,25 @@ const METRIC_SETS: { id: string; label: string; metrics: Metric[] }[] = [
     metrics: [
       {
         label: "带宽",
-        read: (r) => r.throughputKbps,
-        text: (r) => (r.throughputKbps === null ? null : `${r.throughputKbps} KB/s`),
+        // No probe model: nothing has measured bytes per second.
+        read: () => null,
+        text: () => null,
       },
       {
         label: "成功率",
-        read: (r) => r.success,
-        text: (r) => (r.success === null ? null : `${Math.round(r.success * 100)}%`),
+        read: (r) => r.rate,
+        text: (r) => (r.rate === null ? null : `${Math.round(r.rate * 100)}%`),
       },
       {
         label: "承载",
         read: (r) => r.carried,
-        text: (r) => (r.carried === null ? null : `${r.carried} 次`),
+        text: (r) => `${r.carried} 次`,
       },
       {
         label: "采样",
-        read: (r) => r.samples,
-        text: (r) => (r.samples === null ? null : `${r.samples}`),
+        // Probes, not requests: no probe has run.
+        read: () => null,
+        text: () => null,
       },
     ],
   },
@@ -585,28 +659,28 @@ const METRIC_SETS: { id: string; label: string; metrics: Metric[] }[] = [
     metrics: [
       {
         label: "成功",
-        read: (r) => r.ok,
-        text: (r) => (r.ok === null ? null : `${r.ok}`),
+        read: (r) => r.completed,
+        text: (r) => `${r.completed}`,
       },
       {
         label: "失败",
         read: (r) => r.failed,
-        text: (r) => (r.failed === null ? null : `${r.failed}`),
+        text: (r) => `${r.failed}`,
         invert: true,
       },
       {
         label: "失败率",
-        read: (r) => (r.ok === null || r.failed === null ? null : r.failed / (r.ok + r.failed || 1)),
+        read: failureRate,
         text: (r) => {
-          if (r.ok === null || r.failed === null || r.ok + r.failed === 0) return null;
-          return `${Math.round((r.failed / (r.ok + r.failed)) * 100)}%`;
+          const rate = failureRate(r);
+          return rate === null ? null : `${Math.round(rate * 100)}%`;
         },
         invert: true,
       },
       {
         label: "成功率",
-        read: (r) => r.success,
-        text: (r) => (r.success === null ? null : `${Math.round(r.success * 100)}%`),
+        read: (r) => r.rate,
+        text: (r) => (r.rate === null ? null : `${Math.round(r.rate * 100)}%`),
       },
     ],
   },
@@ -618,13 +692,13 @@ const METRIC_SETS: { id: string; label: string; metrics: Metric[] }[] = [
 ///
 /// `null` when any route in the column has no figure: a bar comparing two
 /// measurements and one blank would rank a missing value as zero.
-function cellStrength(metric: Metric, route: Route): number | null {
-  const values = ROUTES.map(metric.read);
+function cellStrength(metric: Metric, reading: RouteReading): number | null {
+  const values = ROUTES.map((route) => metric.read(routeReading(route.id) ?? ZERO));
   if (values.some((value) => value === null)) return null;
   const measured = values as number[];
   const max = Math.max(...measured);
   if (max <= 0) return metric.invert ? 1 : 0;
-  const raw = (metric.read(route) as number) / max;
+  const raw = (metric.read(reading) as number) / max;
   return Math.max(0, Math.min(1, metric.invert ? 1 - raw : raw));
 }
 
@@ -644,7 +718,7 @@ function RouteRow(props: { route: Route; selected: boolean; onSelect: () => void
       hoverStyle={{ backgroundColor: token("hover") }}
     >
       <View class="flex-row items-center" style={{ gap: 10 }}>
-        <StatusDot success={route.success} size={7} />
+        <StatusDot success={routeReading(route.id)?.rate ?? null} size={7} />
         <Text class="text-card-foreground" style={{ fontSize: 13.5, fontWeight: 600 }}>
           {route.id}
         </Text>
@@ -679,101 +753,80 @@ function RouteRow(props: { route: Route; selected: boolean; onSelect: () => void
   );
 }
 
-/// Totals across all routes, or `null` when nothing is measured.
-///
-/// It used to divide one sample number by another and call the result a
-/// health rate. There is no surplus to draw on now: if no route has carried a
-/// request (`carried` is `null` everywhere) there is no denominator, and the
-/// only correct answer is "unknown" rather than `0%` — `0%` would read as
-/// "everything failed", which is a different and false claim.
-function totals(): {
-  carried: number | null;
-  enabled: number;
-  ok: number | null;
-  failed: number | null;
-  samples: number | null;
-} {
-  const enabled = ROUTES.filter((route) => route.enabled).length;
-  return {
-    carried: sum(ROUTES.map((route) => route.carried)),
-    enabled,
-    ok: sum(ROUTES.map((route) => route.ok)),
-    failed: sum(ROUTES.map((route) => route.failed)),
-    samples: sum(ROUTES.map((route) => route.samples)),
-  };
-}
-
-/// `null` when any route has no figure, so a sum is never quietly short.
-///
-/// A partial sum is worse than no sum: a total printed from two of three
-/// routes would look like a total. Either every route reports, or the total is
-/// unknown.
-///
-/// The weighted success share is **not** computed here any more: it was
-/// `Σ(rate × carried) / Σcarried` over sample numbers, and with no counter
-/// there is no weight. It belongs with the accumulator (next step), not on a
-/// screen that has no requests to weigh.
-function sum(values: (number | null)[]): number | null {
-  if (values.some((value) => value === null)) return null;
-  return (values as number[]).reduce((total, value) => total + value, 0);
+/// How many of the configured routes the kernel may select.
+function enabledRoutes(): number {
+  return ROUTES.filter((route) => route.enabled).length;
 }
 
 /// Card 1: the headline. One number that says whether the thing is healthy
 /// before any table — the role the reference's "每周额度 97%" card plays.
 ///
-/// There is no such number yet, and this is the card where a sample hurts
-/// most: `98.7% 成功` reads as a measurement of right now, and the Owner would
-/// route decisions by it. So the figure, the meter and the traffic triple are
-/// all placeholders with the reason attached; the card keeps its shape and
-/// its height, and fills in the moment the swing is wired to a real counter.
+/// Now backed by the kernel's own `Event`s, with the one rule that keeps it
+/// honest: **a rate with no denominator prints `—`, never `0%`.** Before any
+/// request there is nothing to divide, and `0%` would read as "everything
+/// failed". The moment one request reaches an outcome the figure appears; if
+/// the first outcome was a failure it says `0%`, which is then a real
+/// conclusion rather than an absence.
+///
+/// The meter's fill is that same rate, so an empty track and a `—` head say
+/// the same thing two ways rather than one saying "unknown" and the other
+/// "zero".
 ///
 /// Latency deliberately lives in the chart card instead: it is the figure that
 /// needs a picture beside it, and one fact belongs in one place.
 function HealthCard() {
-  const stats = totals();
-
   return (
     <Card style={{ flex: 1 }}>
       <View class="flex-row items-center">
         <Caption>线路健康度</Caption>
         <View class="flex-1" />
+        {/* "本次运行" says what window the counts describe: they do not decay
+            and nothing resets them but a new app run. Without it a reader
+            could take the numbers for a rolling hour, which this is not. */}
         <Caption>
-          {ROUTES.length} 条线路 · {stats.enabled} 启用
+          本次运行 · {ROUTES.length} 条线路 · {enabledRoutes()} 启用
         </Caption>
       </View>
 
-      {/* The headline slot, at the height the big numeral had: `—` instead of
-          `98.7%`, and the reason where the unit was. */}
+      {/* The headline: the kernel's own success rate, or `—` with its reason
+          while no request has reached an outcome. */}
       <View style={{ marginTop: 6 }}>
-        <Unwired note="未接入请求计数" size={48} />
+        {successRate() === null ? (
+          <Unwired note="尚无请求结果" size={48} />
+        ) : (
+          <BigNumber value={`${Math.round((successRate() as number) * 100)}%`} size={48} />
+        )}
       </View>
 
-      {/* The meter had a fill width derived from the sample success rate.
-          With no rate there is no width to draw: an empty track says "no
-          measurement" without implying 0%. */}
+      {/* An empty track is "no reading", not "reading zero": the same rule the
+          head follows. */}
       <View style={{ marginTop: 12 }}>
-        <Meter value={0} empty />
+        {successRate() === null ? (
+          <Meter value={0} empty />
+        ) : (
+          <Meter value={successRate() as number} />
+        )}
       </View>
 
       <Divider style={{ marginTop: 14 }} />
 
       {/* The three totals, separated by vertical hairlines exactly as the
-          reference separates 最近一天 / 30 天 / 累计 Tokens. Each keeps its
-          caption and loses its number. */}
+          reference separates 最近一天 / 30 天 / 累计 Tokens. They are real
+          counts since the app started: a true `0` is printed as `0`. */}
       <View class="flex-row" style={{ marginTop: 12 }}>
         <View style={{ flex: 1, gap: 2 }}>
           <Caption>承载请求</Caption>
-          <Unwired size={36} />
+          <BigNumber value={String(requestsStarted())} size={36} />
         </View>
         <VDivider />
         <View style={{ flex: 1, gap: 2 }}>
           <Caption>成功</Caption>
-          <Unwired size={36} />
+          <BigNumber value={String(requestsCompleted())} size={36} />
         </View>
         <VDivider />
         <View style={{ flex: 1, gap: 2 }}>
           <Caption>失败</Caption>
-          <Unwired size={36} />
+          <BigNumber value={String(requestsFailed())} size={36} />
         </View>
       </View>
     </Card>
@@ -794,7 +847,6 @@ function HealthCard() {
 /// JSX — the card body runs once, so a hoisted read would freeze the port at
 /// the first render and it would never follow a power press.
 function ListenCard() {
-  const { samples } = totals();
   return (
     <Card style={{ width: 240 }}>
       <View class="flex-row items-center">
@@ -815,9 +867,10 @@ function ListenCard() {
       </View>
 
       {/* The reference's white vendor tile: the transport actually in use,
-          with the sample count beside it. The tile names the *configured*
-          transport (the client's default is `auto`, which lands on TCP here);
-          the probe count is a sample and is not printed. */}
+          with the probe count beside it. The tile names the *configured*
+          transport (the client's default is `auto`, which lands on TCP here).
+          The probe count stays `—`: no probe has run and nothing measures one
+          (the latency card says so too). */}
       <View class="flex-row items-center" style={{ marginTop: 14, gap: 10 }}>
         <View
           class="items-center justify-center rounded-(--radius-control) bg-primary"
@@ -829,17 +882,38 @@ function ListenCard() {
         </View>
         <View style={{ flex: 1 }} />
         <View style={{ alignItems: "flex-end", gap: 1 }}>
-          <Caption>探测样本</Caption>
+          <Caption>上行</Caption>
           <Text
             class="text-foreground"
             style={{ fontSize: 15, fontWeight: 600, fontVariant: ["tabular-nums"] }}
           >
-            {samples === null ? "—" : String(samples)}
+            {formatBytes(upRaw())}
+          </Text>
+        </View>
+        <View style={{ alignItems: "flex-end", gap: 1 }}>
+          <Caption>下行</Caption>
+          <Text
+            class="text-foreground"
+            style={{ fontSize: 15, fontWeight: 600, fontVariant: ["tabular-nums"] }}
+          >
+            {formatBytes(downRaw())}
           </Text>
         </View>
       </View>
     </Card>
   );
+}
+
+/// Bytes as the Go GUI's `humanBytes` prints them: `0 B`, `41 KB`, `2.4 MB`.
+///
+/// Only completed requests contribute, so this is bytes that really moved
+/// (a dial failure carries the body size the client *meant* to send, and is
+/// deliberately left out — see the accumulator's `Failed` arm).
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /// Card 3: the latency ranking.
@@ -945,8 +1019,9 @@ function MatrixCard(props: { set: () => string; onSet: (id: string) => void }) {
               {route.id}
             </Text>
             {metrics().map((metric) => {
-              const strength = cellStrength(metric, route);
-              const text = metric.text(route);
+              const reading = routeReading(route.id) ?? ZERO;
+              const strength = cellStrength(metric, reading);
+              const text = metric.text(reading);
               return (
                 <View style={{ flex: 1, gap: 3 }}>
                   <Text
@@ -1005,7 +1080,9 @@ function MatrixCard(props: { set: () => string; onSet: (id: string) => void }) {
           borderTopColor: token("border"),
         }}
       >
-        <Caption>单次快照 · 条长为同一列内相对强度，不影响旁边的数字</Caption>
+        <Caption>
+          单次快照 · 条长为同一列内相对强度 · 行计数按线路归属，一条请求失败换线会在多条线路各记一次尝试
+        </Caption>
       </View>
     </Card>
   );
@@ -1013,9 +1090,11 @@ function MatrixCard(props: { set: () => string; onSet: (id: string) => void }) {
 
 /// Card 5: the routes themselves.
 ///
-/// The ids, servers and kinds are sample configuration — this client has no
-/// route identity yet — so the section carries 样本配置. The `TCP` tile in
-/// `ListenCard` names the configured transport for the same reason.
+/// The ids and kinds are the kernel's own configuration now (the same objects
+/// `new Listener(routes)` got), so the section no longer carries a
+/// 样本配置 tag: a row's id is the id the kernel tags its events with, and the
+/// counters beside it are read back by that id. The *servers* are still demo
+/// addresses, which the rows print as configuration, not as measurements.
 function RoutesCard(props: {
   selected: () => string;
   onSelect: (id: string) => void;
@@ -1026,10 +1105,9 @@ function RoutesCard(props: {
         <Text class="text-foreground" style={{ fontSize: 13, fontWeight: 600 }}>
           线路
         </Text>
-        <SampleTag />
         <View class="flex-1" />
         <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-          这些线路指向 2 台服务器，delta 基线不共享
+          三行计数按内核返回的线路 id 归属
         </Text>
       </View>
 

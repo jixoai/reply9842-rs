@@ -85,6 +85,9 @@ test("the capsule uptime is the kernel's clock and advances", async () => {
   expect(after).not.toBe(before);
 });
 
+/// The three route ids the kernel is configured with, in panel order.
+const ROUTE_IDS = ["默认线路", "直达443", "Clash"];
+
 /// The demo numerals that used to be printed as if measured.
 ///
 /// This list is the regression guard the Owner asked for: those values were
@@ -123,11 +126,13 @@ test("every unwired figure says why it is empty instead of printing a number", a
   const texts = app.texts();
   // The health card's headline states its own reason on the same line as the
   // dash, so a reader never has to guess whether `—` is a zero or an absence.
-  expect(texts).toContain("未接入请求计数");
+  // The counters *are* wired now, so the reason is the remaining absence:
+  // no request has reached an outcome, which is why the rate has no
+  // denominator. It must not be `0%` or `100%`.
+  expect(texts).toContain("尚无请求结果");
+  // The probe cards have no probe model at all, and still say so.
   expect(texts).toContain("未接入探测");
-  // The route list is sample *configuration* (ids, servers), not a sample
-  // measurement, and says so once for the section.
-  expect(texts).toContain("样本配置");
+  expect(texts).toContain("尚无探测数据 · 最快 / 最慢在测量后出现");
   // The captions stay, so the layout still reads as the same card rather than
   // a blank rectangle.
   for (const caption of ["线路健康度", "承载请求", "成功", "失败"]) {
@@ -135,13 +140,75 @@ test("every unwired figure says why it is empty instead of printing a number", a
   }
 });
 
-test("the health card prints no percentage at all", async () => {
+/// The figures before any request: real zeros and an absent rate.
+///
+/// This is the distinction the whole card turns on. `承载请求 0` is a reading
+/// (the kernel has started nothing), while 成功率 is **not** `0%` — a rate
+/// with no denominator is unknown, and `0%` would claim every request failed.
+test("before any request the counts are 0 and the rate is —, never 0%", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts();
-  // A percentage on this card can only be a sample: there is no counter. This
-  // is the specific claim the Owner flagged (`98.7%` reading as measured).
-  const percents = texts.filter((text) => /^\d+(\.\d+)?%$/.test(text));
-  expect(percents).toEqual([]);
+  const caption = texts.findIndex((text) => text === "承载请求");
+  expect(caption).toBeGreaterThanOrEqual(0);
+  // The three totals are true zeros, printed as numbers.
+  expect(texts[caption + 1]).toBe("0");
+  expect(texts[caption + 3]).toBe("0"); // 成功, past the vertical divider
+  expect(texts[caption + 5]).toBe("0"); // 失败
+  // The rate is an em dash with its reason, and no percentage anywhere.
+  expect(texts).toContain("—");
+  expect(texts.filter((text) => /^\d+(\.\d+)?%$/.test(text))).toEqual([]);
+});
+
+/// A request reaching an outcome must move the card from `—` to a number.
+///
+/// Driven through the native module's own fake, which writes into the **live**
+/// accumulator the kernel feeds: the assertion is about the same code path the
+/// real `Event`s go through, not a second counting implementation.
+test("after events the card shows the rate and the per-route counters", async () => {
+  const app = await open("./App.tsx");
+  expect(app.texts()).toContain("尚无请求结果");
+
+  // One completed request on 直达443, then one failed on 默认线路.
+  await app.fake("reply9842-native/accumulator", "start", ["直达443"]);
+  await app.fake("reply9842-native/accumulator", "complete", ["直达443", 16, 4096]);
+  await app.fake("reply9842-native/accumulator", "start", ["默认线路"]);
+  await app.fake("reply9842-native/accumulator", "fail", ["默认线路", 0, 0]);
+  // The panel re-reads the bridge on its one-second tick.
+  await app.wait(1200);
+
+  const texts = app.texts();
+  // Two outcomes, one completed: the headline is a real 50%, not `—`.
+  expect(texts.find((text) => /^\d+%$/.test(text))).toBe("50%");
+  // Totals: two requests carried, one succeeded, one failed.
+  const caption = texts.findIndex((text) => text === "承载请求");
+  expect(texts[caption + 1]).toBe("2");
+  expect(texts[caption + 3]).toBe("1");
+  expect(texts[caption + 5]).toBe("1");
+
+  // Per-route separation: the same column, three different readings. 直达443
+  // carried one and completed it; 默认线路 carried one and failed it; Clash
+  // was never selected. If the three rows collapsed into one aggregate these
+  // would all read alike.
+  //
+  // The matrix row is the occurrence of the id followed by the metric cells
+  // (带宽, 成功率, 承载, 采样); the id also appears in the chip row and the
+  // route list, so the locator pins the row by its `次` cell.
+  const rowOf = (id: string): string[] => {
+    const texts = app.texts();
+    for (let i = 0; i < texts.length; i += 1) {
+      if (texts[i] === id && texts[i + 3]?.endsWith(" 次")) {
+        return texts.slice(i, i + 4);
+      }
+    }
+    throw new Error(`no matrix row for ${id}`);
+  };
+  const rows = ROUTE_IDS.map(rowOf);
+  // 带宽 stays `—` for all three: no probe model exists.
+  expect(rows.map((row) => row[1])).toEqual(["—", "—", "—"]);
+  // 成功率 separates them: completed / never selected / tried and failed.
+  expect(rows.map((row) => row[2])).toEqual(["0%", "100%", "—"]);
+  // 承载 is one selection each for the two that were tried, zero for Clash.
+  expect(rows.map((row) => row[3])).toEqual(["1 次", "1 次", "0 次"]);
 });
 
 test("panel shows the health headline and every route", async () => {
@@ -149,7 +216,7 @@ test("panel shows the health headline and every route", async () => {
   const texts = app.texts().join("\n");
   expect(texts).toContain("线路健康度");
   expect(texts).toContain("成功");
-  for (const id of ["默认线路", "直达443", "Clash"]) {
+  for (const id of ROUTE_IDS) {
     expect(texts).toContain(id);
   }
 });
@@ -163,10 +230,13 @@ test("the metric table keeps its columns and fills them with dashes", async () =
     const exact = texts.filter((text) => text === caption).length;
     expect(exact).toBe(1);
   }
-  // Twelve cells (three routes × four metrics) and not one of them a number:
-  // the table is structure with no measurement in it yet.
+  // With no traffic the cells are mostly dashes: 带宽 and 采样 have no model,
+  // and 成功率 has no denominator. 承载 is a real zero, printed as a number —
+  // a counter that has seen nothing really has counted nothing, and that is
+  // different from a metric nothing measures.
   const dashes = texts.filter((text) => text === "—").length;
   expect(dashes).toBeGreaterThan(0);
+  expect(texts.filter((text) => text === "0 次")).toHaveLength(3);
 });
 
 test("the tab strip switches between panel and settings", async () => {
