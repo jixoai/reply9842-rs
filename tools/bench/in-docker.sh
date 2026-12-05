@@ -93,6 +93,29 @@ if [[ "${BENCH_OFFLINE:-0}" == "1" ]]; then
   OFFLINE_ENV=(-e CARGO_NET_OFFLINE=true -e GOPROXY=off)
 fi
 
+# Source tree to build and run from, mounted at /src.
+#
+# Default is the repo this script lives in. Set BENCH_SRC_PATH to measure an
+# **exact historical revision** without mutating the work tree: `run.sh` and
+# `in-docker.sh` are resolved relative to the mounted root, and the Rust
+# toolchain file comes from there too. Point it at a repo-external snapshot:
+#
+#   git archive <rev> | tar -x -C "$CACHE/src-<rev>"
+#   BENCH_SRC_PATH="$CACHE/src-<rev>" tools/bench/in-docker.sh ...
+#
+# Why: swapping the work tree's revision per cell would either require
+# `git checkout` (forbidden while other agents share the repo) or leave
+# benchmark results attributable to whatever the tree happened to contain.
+BENCH_SRC="${BENCH_SRC_PATH:-$ROOT}"
+if [[ ! -d "$BENCH_SRC" ]]; then
+  echo "BENCH_SRC_PATH does not exist: $BENCH_SRC" >&2
+  exit 2
+fi
+if [[ ! -f "$BENCH_SRC/tools/bench/run.sh" ]]; then
+  echo "BENCH_SRC_PATH has no tools/bench/run.sh: $BENCH_SRC" >&2
+  exit 2
+fi
+
 if ! $DOCKER image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "building $IMAGE ..."
   $DOCKER build -q -t "$IMAGE" -f "$ROOT/tools/bench/Dockerfile" "$ROOT/tools/bench"
@@ -102,7 +125,7 @@ fi
 # The optional cache mounts are appended before the image name; with none set,
 # the command is byte-identical to the stock invocation.
 exec $DOCKER run --rm \
-  -v "$ROOT:/src" \
+  -v "$BENCH_SRC:/src" \
   -v "$GO_ROOT:/reply9842" \
   -v "$OUT:/out" \
   -w /src \
