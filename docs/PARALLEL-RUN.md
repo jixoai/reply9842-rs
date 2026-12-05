@@ -69,40 +69,88 @@ r9842 -server magpie.aiweb.xin:28444 -transport tcp -listen 127.0.0.1:18899
 
 ---
 
-## 4. 现在的事实（2026-12-05 实测）
+## 4. 新旧版本能混着跑吗（实测，2026-12-05）
+
+**能。客户端和服务端可以分开升级，不必成对替换。** 两个方向都在本机回环上实测过（`git archive` 出两份快照各编一个二进制，第一次请求建基线、第二次才走 dcz2）：
 
 ```
-systemctl is-active reply9842-server reply9842-rs-server
-active
-active
+新客户端(8b9baa6) → 旧服务端(e6f66e9)
+  {"status":200,"enc":"identity","up_wire":1000078}   ← 首次，建基线
+  {"status":200,"enc":"dcz2","base_hit":true,"up_wire":106}   ← dcz2 通过
 
-ss -ltnp
-LISTEN  *:28444   r9842-server        ← Rust
-LISTEN  [::]:28443 reply9842-serve    ← Go
-LISTEN  127.0.0.1:8081                ← Rust healthz
-LISTEN  127.0.0.1:8080                ← Go healthz（原有）
+旧客户端(e6f66e9) → 新服务端(8b9baa6)
+  {"status":200,"enc":"identity","up_wire":1000078}
+  {"status":200,"enc":"dcz2","base_hit":true,"up_wire":103}
 ```
 
-Rust 启动 banner 里保留区那一行（`-idem-dir` 生效的判据）：
+判据是 `enc=dcz2` 而不是 `delta-miss`。**注意**：服务端字典初始为空，第一次 dcz2 必然 `delta-miss`（base 不存在），**必须发两次同一个 body** 才能看到真正的编码器兼容性——别把第一次的 miss 误判成不兼容。
+
+原因是 `8b9baa6` 只改了上行**编码器**（pledge 内容长度，让 zstd 用 single-segment），接受侧（`frame.rs` 的 `enforce_window_limit`、`zstd_stream.rs`、`wire`、`session`）两版**文件级零改动**：
 
 ```
-resume       64 MB of disk (spooled in the idem region)
+git diff --stat e6f66e9 8b9baa6 -- crates/r9842-codec/src/frame.rs \
+    crates/r9842-codec/src/zstd_stream.rs crates/r9842-codec/src/error.rs \
+    crates/r9842-wire/ crates/r9842-session/
+（空）
 ```
 
-`healthz` 返回：`{"status":"ok","uptime_secs":718}`
+两版编码器实际写进帧头的窗口（用探针直接解 descriptor 得到，不是推算）：
 
-一条真实请求穿过 Rust 链路（客户端在本地，经 SSH 转发到 28444）：
+| body | 旧版(无 pledge) | 新版(有 pledge) |
+|---|---|---|
+| 1 B | 非 single-segment, log 23 | single-segment, log 0 |
+| 1 KiB | log 23 | log 10 |
+| 1 MiB | log 23 | **log 20** |
+| 8 MiB | log 23 | log 23 |
+| 32 MiB | log 23 | 非 single-segment, log 23 |
 
-```
-POST /v1/messages  {"model":"auto/claude-sonnet-4-6","max_tokens":8,...}
-→ 200 in 4.46s
-{"content":[{"text":"Hey there. What are you working on?","type":"text"}],
- "model":"group/auto-claude-sonnet-4-6","usage":{"input_tokens":1,"output_tokens":10, ...}}
-```
+接受侧上限：`min(max(23, ceil_log2(max_request_bytes)), 27)`。默认 `max_request_bytes = 32 MiB` → **log 25**，所以新版最小的 log 0 和旧版恒定的 log 23 都在限内。23 是**上界被恰好取到**的那一档（32 MiB body 正好用满），不是随手写的宽松值。
 
 ---
 
-## 5. 重新部署 Rust 那套
+## 5. 现在的事实（2026-12-05 实测，`8b9baa6`）
+
+```
+$ systemctl is-active reply9842-server reply9842-rs-server
+active
+active
+
+$ ss -ltnp | grep -E ':28443 |:28444 |:8081 '
+LISTEN 127.0.0.1:8081  r9842-server      ← Rust healthz
+LISTEN *:28444         r9842-server      ← Rust 隧道
+LISTEN [::]:28443      reply9842-serve   ← Go 隧道（未动）
+```
+
+Rust 启动 banner（`-idem-dir` 生效的判据是 `resume` 那一行）：
+
+```
+idem region  6 entries, 7300 bytes at /var/lib/reply9842-rs/idem
+r9842-server listening on 0.0.0.0:28444
+upstream     http://127.0.0.1:3425,http://127.0.0.1:3426
+uphost       magpie.aiweb.xin (Host header override)
+dictionary   0 bodies, 0 bytes at /var/lib/reply9842-rs/dicts
+max-conns    32
+resume       64 MB of disk (spooled in the idem region)
+quic         off
+health       http://127.0.0.1:8081/healthz
+```
+
+`curl http://127.0.0.1:8081/healthz` → `{"status":"ok","uptime_secs":16}`
+
+一条真实请求穿过 Rust 链路（客户端在本地，经 SSH 转发到 28444），用**错 key** 验证请求头透传：
+
+```
+POST /v1/messages  Authorization: Bearer sk-invalid-8b9baa6
+→ 401 in 0.224s
+{"error":{"code":null,"message":"the API key ending in baa6 is not an enabled magpie
+ gateway key: it is disabled, removed or mistyped","param":null,"type":"authentication_error"}}
+```
+
+上游能报出「结尾 `baa6` 的那把 key」，说明 `Authorization` 头被原样送到了 magpie——如果隧道吞掉或改名了这个头，答案会是「no API key was sent」。换成真 key 的同一请求返回 200（见第 3 节）。
+
+---
+
+## 6. 重新部署 Rust 那套
 
 在本机（`reply9842-rs` 仓库）：
 
@@ -115,14 +163,50 @@ POST /v1/messages  {"model":"auto/claude-sonnet-4-6","max_tokens":8,...}
 
 它只 `restart reply9842-rs-server`，命令里没有 Go 的 unit。
 
+每次部署会把**当前正在跑的二进制**留一份到 `/opt/reply9842-rs/r9842-server.prev`，那是回滚目标。
+
+### 当前版本
+
+`8b9baa6`（`binary_sha256` 前缀 `98203609`），2026-12-05 19:46 部署。
+
+### 回滚：一条命令
+
+```bash
+./scripts/deploy-rust.sh --rollback
+```
+
+它把 `r9842-server.prev` 换回 `r9842-server` 并重启本服务，然后自校验（active / 28444 在听 / healthz 200 / Go 仍在 28443）。不重新编译、不重新传输、不碰 Go、不碰数据目录——字典和幂等区的格式标记在两版之间没有变化，换回旧二进制后仍然有效。
+
+**这条命令实测过**（2026-12-05）：`8b9baa6`(`98203609`) → `--rollback` → `e6f66e9`(`ef13df5`) active 且 healthz 200 → 再 `deploy` 回 `8b9baa6`(`98203609`)。两个方向都验过，不是写在文档里就算数的那种回滚。
+
+**回滚后要检查什么**：`ss -ltnp | grep 28444`、`curl -s http://127.0.0.1:8081/healthz`、`sudo journalctl -u reply9842-rs-server -n 20 --no-pager`。脚本已经自动查了前两项，但看一眼日志总没错。
+
 ---
 
-## 6. 从服务器上删掉 Rust 那套（如果不想并行跑了）
+## 7. 内存现状（别读成「已达标」）
+
+`8b9baa6` 修的是**记账失效**：修之前无 `-idem-dir` 时保留区预算从不生效，RSS 线性涨到 403–417 MB 且不收敛（+181…+203 MB/min）。修之后**预算真的生效**，表现为有界平台：
+
+| 配置 | 峰值 RSS | 末端斜率 |
+|---|---|---|
+| 修前（120 s） | 403.3 / 406.4 / 417.5 MB | +181…+203 MB/min |
+| 修后（120 s） | 260.6 MB | +8.2 MB/min（t≥85 s） |
+| 修后（240 s） | 299.6 MB | +0.8 MB/min（t≥200 s） |
+| 修后 `--resume off`（对照） | 14.9 MB | 0 |
+
+**这是「有界」，不是「达标」。** 64 MB 的进程目标**没有达到**，260–300 MB 与 64 MB 之间的残差来源**未定论**（进程内实测存活堆 20 MB，差额在 RSS 与存活堆之间的分配器/页保留）。详细分析见 `docs/benchmarks/rust-w4-2026-12-05.md` 的 Round 3 节。
+
+**本部署是 `-idem-dir` 路径**（保留体落盘、只留索引），与上表 `--idem-dir off` 的压测形状不同：本次实测 30 秒小流量（含带鉴权的大响应）RSS 稳定在 **4.5 MB**，没有爬升。所以这不是「上面那个 260 MB 会出现在生产」，而是「记账修复保证了无 region 的路径也不会无界；有 region 的生产路径本身就低」。
+
+---
+
+## 8. 从服务器上删掉 Rust 那套（如果不想并行跑了）
 
 ```bash
 sudo systemctl disable --now reply9842-rs-server
-# 二进制和 unit
-sudo rm -f /opt/reply9842-rs/r9842-server /etc/systemd/system/reply9842-rs-server.service
+# 二进制和 unit（连同回滚副本）
+sudo rm -f /opt/reply9842-rs/r9842-server /opt/reply9842-rs/r9842-server.prev \
+            /etc/systemd/system/reply9842-rs-server.service
 sudo systemctl daemon-reload
 # 数据（字典和幂等区，删了就没有 RESUME 历史）
 sudo rm -rf /var/lib/reply9842-rs

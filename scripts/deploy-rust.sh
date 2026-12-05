@@ -33,6 +33,7 @@
 # 用法：
 #   ./scripts/deploy-rust.sh                 # 交叉编译 + 部署到 gaubee-cloud
 #   ./scripts/deploy-rust.sh --build-only    # 只编译 + 打印校验和
+#   ./scripts/deploy-rust.sh --rollback      # 一条命令回滚到上一版（实测过）
 #   ./scripts/deploy-rust.sh --host HOST     # 指定 ssh 别名
 #   SSH_BIND=192.168.1.106 ./scripts/deploy-rust.sh
 #       # 代理 TUN 全局模式会劫持 ssh/scp（kex 阶段断开）；绑到物理网卡即可
@@ -40,9 +41,11 @@ set -euo pipefail
 
 HOST="gaubee-cloud"
 BUILD_ONLY=0
+ROLLBACK=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--build-only) BUILD_ONLY=1; shift ;;
+	--rollback) ROLLBACK=1; shift ;;
 	--host) HOST="${2:?--host 需要值}"; shift 2 ;;
 	*) HOST="$1"; shift ;;
 	esac
@@ -73,6 +76,47 @@ VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo d
 BIN_LOCAL="/tmp/r9842-server-deploy"
 GZ_LOCAL="/tmp/r9842-server-deploy.gz"
 PKG_DIR="/tmp/r9842-server-deploy-pkg"
+
+# ── 回滚分支 ─────────────────────────────────────────────────────────────
+# 只做一件事：把上一次部署保留的 `.prev` 换回 `$REMOTE_BIN`，重启本服务。
+# 不重新编译、不重新传输、不碰 Go、不碰数据目录（字典和幂等区与版本无关，
+# 换回旧二进制后它们仍然有效：spill 的格式标记在两版之间没有变化）。
+#
+# 这条分支是实测过的（2026-12-05：8b9baa6 → e6f66e9 → 8b9baa6 双向切换），
+# 不是写在文档里就算数的那种回滚。
+if [ "$ROLLBACK" = "1" ]; then
+	echo "== 回滚 $SERVICE 到上一版二进制（$REMOTE_BIN.prev）=="
+	"$SSH_BIN" "${SSH_OPTS[@]}" "$HOST" "
+		set -eu
+		if [ ! -f $REMOTE_BIN.prev ]; then
+			echo '❌ 没有 $REMOTE_BIN.prev 可回滚（这台机器还没用本脚本部署过第二版）' >&2
+			exit 1
+		fi
+		echo \"   回滚目标 sha256: \$(sha256sum $REMOTE_BIN.prev | cut -d' ' -f1)\"
+		echo \"   当前版本 sha256: \$(sha256sum $REMOTE_BIN | cut -d' ' -f1)\"
+		sudo install -m 0755 -o root -g root $REMOTE_BIN.prev $REMOTE_BIN
+		sudo systemctl restart $SERVICE
+	" || exit 1
+	sleep 3
+	"$SSH_BIN" "${SSH_OPTS[@]}" "$HOST" "
+		set -eu
+		state=\$(systemctl is-active $SERVICE 2>&1 || true)
+		echo \"   systemctl: \$state\"
+		[ \"\$state\" = active ] || { sudo journalctl -u $SERVICE -n 40 --no-pager >&2; exit 1; }
+		ss -ltnp | grep ':$PORT ' || { echo '❌ 回滚后没有监听 $PORT' >&2; exit 1; }
+		resume_line=\$(sudo journalctl -u $SERVICE --since '2 min ago' --no-pager 2>/dev/null | grep -m1 'resume ' || true)
+		echo \"   resume 行: \$resume_line\"
+		code=\$(curl -s -o /dev/null -w '%{http_code}' http://$HEALTH_ADDR/healthz || true)
+		echo \"   healthz: \$code\"
+		[ \"\$code\" = 200 ] || exit 1
+		echo \"   现在跑的 sha256: \$(sha256sum $REMOTE_BIN | cut -d' ' -f1)\"
+		ss -ltn | grep ':28443 ' >/dev/null || { echo '❌ Go 的 28443 不在监听了' >&2; exit 1; }
+		echo '   ✓ 已回滚，Go 仍在 28443'
+	"
+	echo
+	echo "✅ 回滚完成  service=$SERVICE  port=$PORT"
+	exit 0
+fi
 
 echo "== 1/8 交叉编译 linux/amd64 (glibc 2.17, version=$VERSION) =="
 if ! command -v cargo-zigbuild >/dev/null 2>&1; then
@@ -203,6 +247,14 @@ echo "   ✓ 校验通过"
 	sudo install -m 0600 /opt/reply9842/cert.pem $CERT_DIR/cert.pem
 	sudo install -m 0600 /opt/reply9842/key.pem $CERT_DIR/key.pem
 
+	# Keep the previous binary as the rollback target. One slot is enough: a
+	# rollback restores what was serving immediately before this deploy, which
+	# is the only version an operator can reason about at 3 a.m. Overwriting it
+	# on every deploy is correct — the second-newest is not a useful fallback
+	# once this deploy has proven itself.
+	if [ -f $REMOTE_BIN ]; then
+		sudo cp -p $REMOTE_BIN $REMOTE_BIN.prev
+	fi
 	sudo install -m 0755 -o root -g root /tmp/r9842-rs-deploy/r9842-server $REMOTE_BIN
 	sudo install -m 0644 /tmp/r9842-rs-deploy/$SERVICE.service /etc/systemd/system/$SERVICE.service
 
