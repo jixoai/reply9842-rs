@@ -85,6 +85,170 @@ fn sample(len: usize, salt: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Declared zstd window **size in bytes** of a dcz2 payload's single frame.
+///
+/// Read from the frame header, so it is an exact integer rather than a claim
+/// about zstd's internals. A single-segment frame carries its content size and
+/// uses that as the window; a frame with no content size carries an explicit
+/// window descriptor, decoded here the same way the codec parses it.
+fn declared_window_bytes(payload: &[u8]) -> u64 {
+    let frame = &payload[DCZ2_HEADER_LEN..];
+    assert_eq!(
+        &frame[..4],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        "expected a zstd frame after the dcz2 header"
+    );
+    let descriptor = frame[4];
+    let single = descriptor & 0b0010_0000 != 0;
+    let fcs_len = match descriptor >> 6 {
+        0 => usize::from(single),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let mut pos = 5usize;
+    let mut window = None;
+    if !single {
+        let window_descriptor = frame[pos];
+        pos += 1;
+        let exponent = (window_descriptor >> 3) as u32;
+        let mantissa = u64::from(window_descriptor & 0b111);
+        let window_base = 1u64 << (10 + exponent);
+        window = Some(window_base + (window_base / 8) * mantissa);
+    }
+    pos += match descriptor & 0b11 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    if single {
+        let mut fcs = 0u64;
+        for index in 0..fcs_len {
+            fcs |= (frame[pos + index] as u64) << (8 * index);
+        }
+        if fcs_len == 2 {
+            // Two-byte content sizes carry an implicit +256 offset.
+            fcs += 256;
+        }
+        return fcs;
+    }
+    window.expect("a non-single-segment frame must declare a window")
+}
+
+/// `ceil(log2(n))`, the window log zstd needs to cover `n` bytes.
+fn ceil_log2(n: u64) -> u32 {
+    if n <= 1 {
+        return 0;
+    }
+    u64::BITS - (n - 1).leading_zeros()
+}
+
+/// The encoder must declare the body size, which caps the window at the body.
+///
+/// This is the dcz2 memory gate. `encode_dcz2` used to leave
+/// `Frame_Content_Size` unset, so zstd wrote the compression level's window log
+/// verbatim: level 19 says 23, which is an 8.25 MiB window ring on the decoder
+/// side for a body that may be one megabyte. Pledging the exact length makes
+/// zstd emit a single-segment frame whose window **is** the content size, so
+/// the ring is proportional to the body.
+///
+/// The assertion is the exact header value, not a measurement: a 1 MiB body at
+/// `Level::Best` must declare exactly `2^20` bytes (window log 20). Unfixed,
+/// this frame declares `2^23` — measured on the unfixed encoder, every body
+/// size at level 19 reads window log 23.
+#[test]
+fn the_encoder_declares_a_content_size_so_the_window_tracks_the_body() {
+    const BODY: u64 = 1 << 20; // 1 MiB
+    let base = sample(1 << 20, 5);
+    let body = sample(BODY as usize, 7);
+    for &level in &[Level::Better, Level::Best] {
+        let payload = encode_dcz2(&body, &base, level).expect("encode");
+        let window = declared_window_bytes(&payload);
+        assert_eq!(
+            window, BODY,
+            "a {BODY}-byte body at {level:?} must declare a {BODY}-byte window \
+             (window log {}); the frame declared {window} bytes. Without a \
+             pledged content size zstd writes the level's default 2^23 and \
+             every decode reserves 8.25 MiB",
+            ceil_log2(BODY)
+        );
+        // The frame must still be single-segment (that is *how* the window
+        // became the content size) and must still carry the required checksum.
+        let descriptor = payload[DCZ2_HEADER_LEN + 4];
+        assert!(
+            descriptor & 0b0010_0000 != 0,
+            "a pledged size must produce a single-segment frame, descriptor {descriptor:#x}"
+        );
+        assert!(
+            descriptor & 0b0000_0100 != 0,
+            "the content checksum invariant must survive the pledged size"
+        );
+        assert!(
+            descriptor & 0b0000_0011 == 0,
+            "the frame must still declare no dictionary ID"
+        );
+    }
+}
+
+/// The declared window must match the body size exactly, at every size.
+///
+/// A tiny body must not declare a large window (the hole), and a body must not
+/// declare a window *smaller* than its data (an incorrect frame). zstd caps the
+/// single-segment window at the content size, and the content size is what the
+/// encoder pledged — so the window is exactly `len` bytes.
+#[test]
+fn the_declared_window_matches_the_body_size() {
+    let base = sample(64 * 1024, 9);
+    for &len in &[1u64, 1024, 4096, 1 << 16, 1 << 18, 1 << 20, 8 << 20] {
+        let body = sample(len as usize, (len % 251) as u8);
+        let payload = encode_dcz2(&body, &base, Level::Best).expect("encode");
+        let window = declared_window_bytes(&payload);
+        assert_eq!(
+            window, len,
+            "a {len}-byte body must declare a {len}-byte window, declared {window}"
+        );
+        assert_eq!(
+            ceil_log2(window),
+            ceil_log2(len),
+            "the window log the decoder sizes from must cover the body"
+        );
+    }
+}
+
+/// The acceptance floor must still admit everything this encoder produces.
+///
+/// `MIN_REQUEST_WINDOW_LOG = 23` is an **accept-side** bound: it stops the
+/// server rejecting a frame whose encoder legitimately chose a wide window.
+/// Pledging the content size lowers the *produced* window (to
+/// `min(23, ceil(log2 len))`), so every output this encoder emits must still
+/// declare a log the floor accepts. The widest case is the largest body at the
+/// highest level — 32 MiB, where zstd stops using single-segment and falls back
+/// to a window descriptor — and it must land at exactly 23, never 24.
+#[test]
+fn no_output_of_this_encoder_exceeds_the_acceptance_floor() {
+    const FLOOR: u32 = 23;
+    let base = sample(1 << 20, 11);
+    for &len in &[1u64, 1 << 10, 1 << 20, 8 << 20, 32 << 20] {
+        let body = sample(len as usize, 3);
+        let payload = encode_dcz2(&body, &base, Level::Best).expect("encode");
+        let log = ceil_log2(declared_window_bytes(&payload));
+        assert!(
+            log <= FLOOR,
+            "a {len}-byte body at level 19 declared window log {log}, above the \
+             accept floor {FLOOR}; the server would reject its own encoder's output"
+        );
+        // And the floor itself must be reachable: a 32 MiB body is the shape
+        // that uses it.
+        if len == 32 << 20 {
+            assert_eq!(
+                log, FLOOR,
+                "a 32 MiB body at level 19 must declare exactly window log {FLOOR}"
+            );
+        }
+    }
+}
+
 /// Builds a dcz2 payload around an arbitrary zstd frame.
 fn wrap(base: &[u8], frame: &[u8]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(DCZ2_HEADER_LEN + frame.len());
@@ -382,19 +546,43 @@ fn frame_with_reserved_bit_is_rejected() {
     ));
 }
 
+/// A frame declaring an absurd window must be rejected before decompressing.
+///
+/// The encoder now pledges its content size, which makes its output
+/// **single-segment** — no window descriptor at all, the content size doubles as
+/// the window. A forged frame therefore has to be normalised to the
+/// non-single-segment form first (replacing the header, keeping the blocks and
+/// checksum) and then given an explicit 2^29 window descriptor. That is the
+/// shape an attacker builds by hand; the payload still decodes when nothing
+/// enforces the window, so this cannot pass by the bytes merely being corrupt.
 #[test]
 fn frame_with_oversized_window_is_rejected() {
     let base = b"base for an oversized window declaration";
-    let mut payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
+    let payload = encode_dcz2(b"body", base, Level::Better).expect("encode");
 
-    let frame = &mut payload[DCZ2_HEADER_LEN..];
-    assert_eq!(
-        frame[4] & 0b0010_0000,
-        0,
-        "the Rust encoder must emit a Window_Descriptor"
-    );
+    let frame = &payload[DCZ2_HEADER_LEN..];
+    let descriptor = frame[4];
+    let single = descriptor & 0b0010_0000 != 0;
+    // `single` is asserted separately by the encoder tests; here both shapes
+    // must be normalised, because the frame is rewritten anyway.
+    let fcs_len = match descriptor >> 6 {
+        0 => usize::from(single),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let blocks_at = 5 + usize::from(!single) + fcs_len;
+
+    let mut forged = Vec::with_capacity(frame.len() + 1);
+    forged.extend_from_slice(&frame[..4]);
+    // fcs flag 0 => no content size, which keeps the header minimal.
+    forged.push(0x04);
     // 0x98 => exponent 19 => 2^29 = 512 MiB declared window.
-    frame[5] = 0x98;
+    forged.push(0x98);
+    forged.extend_from_slice(&frame[blocks_at..]);
+
+    let mut payload = payload[..DCZ2_HEADER_LEN].to_vec();
+    payload.extend_from_slice(&forged);
 
     match decode_dcz2(&payload, base) {
         Err(Error::WindowTooLarge {

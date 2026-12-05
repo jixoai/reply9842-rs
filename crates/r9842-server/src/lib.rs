@@ -91,6 +91,16 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often `server-stats.json` is rewritten.
 const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Cadence of the retention store's expiry sweep: a quarter of the TTL.
+///
+/// Bounds how long an expired entry can outlive its deadline, and the clamp
+/// keeps it sane at both ends: a 1 s TTL would otherwise sweep four times a
+/// second, and a 600 s TTL would leave a completed memory-only body resident
+/// for two and a half minutes past its expiry.
+fn expiry_sweep_interval(ttl: Duration) -> Duration {
+    (ttl / 4).clamp(Duration::from_secs(1), Duration::from_secs(60))
+}
+
 /// Upstream pumps that outlived their connection, so shutdown can stop them.
 ///
 /// A retained response keeps pumping after the client disconnects so a later
@@ -267,6 +277,26 @@ impl RelayServer {
                 }
             });
         }
+        // Expiry sweep for retained entries. `insert` drops expired entries
+        // already, so a busy server reclaims on its own; an idle one does not,
+        // and a completed memory-only body would stay resident until the process
+        // ended. A tick costs one lock acquisition and an O(n) scan of the live
+        // entries with no I/O under it (the unlinks in `sweep_expired` run after
+        // the release).
+        //
+        // The loop is a named function so its own behaviour is testable without
+        // a listener (`sweep_expired_entries` below): a test can run it against
+        // a store and assert `len() == 0`, which is the only way to prove
+        // *reclamation* rather than lazy lookup-time expiry.
+        {
+            let store = Arc::clone(&state.store);
+            let interval = expiry_sweep_interval(state.options.resume_ttl);
+            tokio::spawn(sweep_expired_entries(
+                store,
+                interval,
+                shutdown.subscribe(),
+            ));
+        }
         let task = tokio::spawn(accept_loop(listener, acceptor, quic, state, receiver));
 
         Ok(ServerHandle {
@@ -275,6 +305,38 @@ impl RelayServer {
             task: Some(task),
             pumps,
         })
+    }
+}
+
+/// Runs the retention store's expiry sweep until `shutdown` reports `true`.
+///
+/// `insert` drops expired entries, so a busy server reclaims without this; the
+/// whole point of the loop is the **idle** case, where no insert ever runs and
+/// an expired body would otherwise stay resident for the life of the process.
+/// A tick takes the index lock, walks the live entries and returns; the unlinks
+/// for the victims happen after the lock is released
+/// (`docs/concurrency-invariants.md` I1).
+///
+/// Exits when the channel reports `true` or the sender is dropped, so it cannot
+/// outlive the server that spawned it.
+async fn sweep_expired_entries(
+    store: Arc<Store>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                store.sweep_expired(std::time::Instant::now());
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -531,4 +593,92 @@ async fn accept_quic_one(connection: QuicConnection, state: Arc<ServerState>) {
     // The session is over; drop the connection so its remaining streams and
     // UDP resources are released rather than lingering until the idle timeout.
     connection.close(b"session complete");
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use crate::buffer::Retained;
+    use bytes::Bytes;
+
+    /// The idle reclamation the sweep exists for.
+    ///
+    /// `get_live` also drops an expired entry — but only if somebody asks, and
+    /// on an idle server nobody does. The loop must therefore remove the entry
+    /// itself: with **no lookup at all**, `len()` must reach 0 and the charged
+    /// bytes must be released. (A test that asserts a later `RESUME` misses
+    /// would pass even with the loop removed, because the lookup reclaims
+    /// lazily — which is exactly why this one looks at the store.)
+    #[tokio::test]
+    async fn the_sweep_loop_reclaims_expired_entries_with_no_lookup() {
+        let store = Arc::new(Store::default());
+        let buffer = Arc::new(crate::buffer::BufferState::new());
+        buffer.push(Bytes::from(vec![1u8; 1024]));
+        store.insert(
+            [1; 32],
+            Arc::new(Retained::new(buffer, Duration::from_millis(10))),
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.used_bytes(), 1024);
+
+        let (shutdown, receiver) = watch::channel(false);
+        let interval = Duration::from_millis(5);
+        let task = tokio::spawn(sweep_expired_entries(
+            Arc::clone(&store),
+            interval,
+            receiver,
+        ));
+        // Real time, kept tiny: a 10 ms TTL and a 5 ms interval mean the
+        // first sweep after 40 ms must have run several times. The assertion
+        // itself is `len() == 0`, an integer fact; the sleep only decides when
+        // to look. `tokio`'s `test-util` feature is not enabled in this
+        // workspace, so paused time is not available.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert_eq!(
+            store.len(),
+            0,
+            "the sweep must remove the expired entry without any lookup"
+        );
+        assert_eq!(store.used_bytes(), 0, "its bytes must be released");
+
+        shutdown.send(true).expect("the loop must still be listening");
+        task.await.expect("the sweep task must not panic");
+    }
+
+    /// The sweep loop must exit on shutdown rather than outliving the server.
+    #[tokio::test]
+    async fn the_sweep_loop_returns_when_shutdown_is_signalled() {
+        let store = Arc::new(Store::default());
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(sweep_expired_entries(
+            store,
+            Duration::from_secs(600),
+            receiver,
+        ));
+        tokio::task::yield_now().await;
+        shutdown.send(true).expect("send");
+        // No timeout: a loop that ignored the signal would hang the suite.
+        task.await.expect("the sweep task must exit on shutdown");
+    }
+
+    /// The sweep cadence is a quarter of the TTL, clamped at both ends.
+    #[test]
+    fn the_sweep_interval_tracks_the_ttl_within_bounds() {
+        assert_eq!(
+            expiry_sweep_interval(Duration::from_secs(600)),
+            Duration::from_secs(60),
+            "a 600 s TTL must sweep every 60 s"
+        );
+        assert_eq!(
+            expiry_sweep_interval(Duration::from_secs(1)),
+            Duration::from_secs(1),
+            "a 1 s TTL must not sweep more often than once a second"
+        );
+        assert_eq!(
+            expiry_sweep_interval(Duration::from_secs(4)),
+            Duration::from_secs(1),
+            "ttl/4 = 1 s for a 4 s TTL"
+        );
+    }
 }

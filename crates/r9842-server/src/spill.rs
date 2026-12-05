@@ -270,12 +270,19 @@ pub(crate) fn open_body(path: PathBuf, len: u64) -> io::Result<SpillFile> {
 ///   it, and then the response must stop being kept);
 /// * is the body complete, and can it be committed to the region.
 ///
+/// It exists for **every** retained response, including one with no disk
+/// region (`idem` is then `None`). It used to be constructed only when a region
+/// was configured, which is why the memory-only path appended straight into the
+/// buffer with nobody calling [`Store::grow`]: `used_bytes` stayed zero, the
+/// budget never found a victim, and a retained body grew without limit.
+///
 /// The pump owns it for the life of the response; the buffer keeps its
 /// [`SpillFile`] for the writer and for `RESUME`.
 #[derive(Debug)]
 pub(crate) struct Retain {
     index: std::sync::Arc<Store>,
-    idem: std::sync::Arc<IdemStore>,
+    /// Disk region, absent for a memory-only deployment.
+    idem: Option<std::sync::Arc<IdemStore>>,
     key: [u8; 32],
     spill: Option<std::sync::Arc<SpillFile>>,
     /// Cleared when the store drops this entry, so no accounting or commit
@@ -290,15 +297,19 @@ impl Retain {
     /// instead of failing the request: the response still reaches the client,
     /// only its durability across a restart is lost. The region is a cache,
     /// so that is the same trade every other failure there makes.
+    ///
+    /// `idem` is `None` when the deployment has no `-idem-dir`, which is the
+    /// memory-only mode: there is nothing to spool to, so `spill` stays `None`
+    /// and every chunk is charged to the store instead.
     pub(crate) fn new(
         index: std::sync::Arc<Store>,
-        idem: std::sync::Arc<IdemStore>,
+        idem: Option<std::sync::Arc<IdemStore>>,
         key: [u8; 32],
     ) -> Self {
-        let spill = match idem.create_part(&key) {
-            Ok(spill) => Some(std::sync::Arc::new(spill)),
-            Err(_) => None,
-        };
+        let spill = idem
+            .as_ref()
+            .and_then(|idem| idem.create_part(&key).ok())
+            .map(std::sync::Arc::new);
         Self {
             index,
             idem,
@@ -329,6 +340,9 @@ impl Retain {
     /// reader closes it.
     pub(crate) fn append(&self, buffer: &BufferState, data: Bytes) {
         let len = data.len() as u64;
+        if len == 0 {
+            return;
+        }
         if let Some(spill) = &self.spill {
             if spill.append(&data).is_err() {
                 // The disk refused the bytes. Fall back to the resident
@@ -360,7 +374,14 @@ impl Retain {
     /// Runs on the pump task after the upstream ended. `ALIVE` guards the
     /// commit: an evicted body's `.part` is already unlinked, so renaming it
     /// would fail and there is nothing to recover.
+    ///
+    /// A memory-only deployment has no region to hand the body to: the
+    /// in-flight entry **stays** in the store (charged to the RAM ceiling)
+    /// until its TTL expires, which is what keeps it resumable without a disk.
     pub(crate) fn persist(&self, buffer: &BufferState) {
+        let Some(idem) = self.idem.as_ref() else {
+            return;
+        };
         if !self.is_alive() {
             return;
         }
@@ -391,7 +412,7 @@ impl Retain {
                 // copy of this body, and dropping it would turn "disk full"
                 // into "not resumable at all" instead of "not resumable after
                 // a restart".
-                if self.idem.commit_part(meta, spill).is_err() {
+                if idem.commit_part(meta, spill).is_err() {
                     return;
                 }
             }
@@ -402,7 +423,7 @@ impl Retain {
                     let inner = buffer.lock();
                     inner.chunks.clone()
                 };
-                let _ = self.idem.put_chunks(meta, &chunks);
+                let _ = idem.put_chunks(meta, &chunks);
             }
         }
         // The region owns the body now, so the live index entry has nothing
@@ -416,6 +437,7 @@ impl Retain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn appends_are_visible_to_readers_in_order() {
@@ -452,5 +474,129 @@ mod tests {
             path.exists(),
             "a committed body belongs to the region, not to this handle"
         );
+    }
+
+    /// The accounting hole, on the production append path.
+    ///
+    /// `Retain::append` is the only place anything charges a **growing** body
+    /// to the [`Store`]: `insert` sees only the length at insert time, which is
+    /// zero for a response whose upstream has not produced a byte yet. Without
+    /// this call `used_bytes` stays at that zero, so `evict_to_budget` never
+    /// finds a victim and the 8 MiB ceiling evicts nothing — the state that
+    /// measured 403 MB RSS with the budget doing no work at all.
+    ///
+    /// The assertion is the exact integer `used_bytes == N * CHUNK`, not a
+    /// bound: a build that forgets the call reports `0`, and one that charges
+    /// twice reports `2 * N * CHUNK`. `idem = None` is the memory-only
+    /// deployment the hole was in.
+    #[test]
+    fn a_memory_only_append_charges_every_chunk_to_the_store() {
+        const CHUNK: usize = 1024;
+        const N: u64 = 7;
+        let store = std::sync::Arc::new(Store::default());
+        let buffer = std::sync::Arc::new(BufferState::new());
+        let retain = Retain::new(
+            std::sync::Arc::clone(&store),
+            None,
+            [0x5a; 32],
+        );
+        assert!(retain.spill().is_none(), "this is the memory-only mode");
+        let retained = std::sync::Arc::new(crate::buffer::Retained::new(
+            std::sync::Arc::clone(&buffer),
+            Duration::from_secs(600),
+        ));
+        store.insert([0x5a; 32], retained);
+        assert_eq!(store.used_bytes(), 0, "an empty entry charges nothing");
+
+        for _ in 0..N {
+            retain.append(&buffer, Bytes::from(vec![1u8; CHUNK]));
+        }
+        assert_eq!(
+            store.used_bytes(),
+            N * CHUNK as u64,
+            "every appended byte must be charged; a store charged only at \
+             insert time still reports 0 here"
+        );
+        assert!(retain.is_alive(), "the entry fits an unbounded budget");
+        assert_eq!(
+            buffer.lock().total,
+            N * CHUNK as u64,
+            "the buffer's own total must agree with the store's charge"
+        );
+    }
+
+    /// The refused-growth contract: an append over the budget stops the body
+    /// being retained.
+    ///
+    /// `Store::grow` returns `false` and the handle clears `alive`, demoting a
+    /// memory-only buffer to streaming so nothing new accumulates. Asserted on
+    /// the handle's own state rather than on a live response, because the
+    /// writer races the pump there and the observation would be timing
+    /// dependent — while `alive` is not.
+    #[test]
+    fn an_append_past_the_budget_stops_the_body_being_retained() {
+        const CHUNK: usize = 1024;
+        let store = std::sync::Arc::new(Store::with_budget(4 * CHUNK as u64));
+        let buffer = std::sync::Arc::new(BufferState::new());
+        let retain = Retain::new(std::sync::Arc::clone(&store), None, [0x5b; 32]);
+        store.insert(
+            [0x5b; 32],
+            std::sync::Arc::new(crate::buffer::Retained::new(
+                std::sync::Arc::clone(&buffer),
+                Duration::from_secs(600),
+            )),
+        );
+
+        // Four chunks fill the budget exactly.
+        for _ in 0..4 {
+            retain.append(&buffer, Bytes::from(vec![2u8; CHUNK]));
+            assert!(retain.is_alive(), "the entry must still be admitted");
+        }
+        assert_eq!(store.used_bytes(), 4 * CHUNK as u64);
+
+        // The fifth pushes it over: the entry is evicted and the append is
+        // reported as refused.
+        retain.append(&buffer, Bytes::from(vec![2u8; CHUNK]));
+        assert!(
+            !retain.is_alive(),
+            "an append over the budget must stop the body being retained"
+        );
+        assert_eq!(store.len(), 0, "the oversized entry cannot be kept");
+        assert_eq!(store.used_bytes(), 0);
+        assert!(
+            buffer.is_streaming(),
+            "memory-only eviction must demote the buffer so nothing more accumulates"
+        );
+    }
+
+    /// A memory-only retention handle must not unlink or commit anything.
+    ///
+    /// With no region there is nowhere to hand a finished body, so `persist`
+    /// must leave the in-flight entry alone: it is the **only** copy, and
+    /// dropping it at `finish` would turn every memory-only `RESUME` into a
+    /// miss. The entry then lives until its TTL expires, which is what the
+    /// background sweep reclaims.
+    #[test]
+    fn a_memory_only_persist_keeps_the_in_flight_entry() {
+        let store = std::sync::Arc::new(Store::default());
+        let buffer = std::sync::Arc::new(BufferState::new());
+        let retain = Retain::new(std::sync::Arc::clone(&store), None, [0x5c; 32]);
+        store.insert(
+            [0x5c; 32],
+            std::sync::Arc::new(crate::buffer::Retained::new(
+                std::sync::Arc::clone(&buffer),
+                Duration::from_secs(600),
+            )),
+        );
+        retain.append(&buffer, Bytes::from(vec![3u8; 256]));
+        buffer.finish();
+        retain.persist(&buffer);
+        assert_eq!(
+            store.len(),
+            1,
+            "a memory-only completed body must stay in the store; it is the only copy"
+        );
+        assert_eq!(store.used_bytes(), 256);
+        assert!(retain.is_alive());
     }
 }

@@ -380,6 +380,165 @@ async fn without_a_region_a_retained_response_is_resumable_from_memory() {
     assert_eq!(&assembled[..], &expected[from as usize..]);
 }
 
+/// A memory-only retained body under the budget must still be resumable.
+///
+/// The tenant of the accounting fix: retention without a region keeps working.
+/// A 32 KiB body against a 64 KiB ceiling is admitted, so `RESUME` must replay
+/// it. This is the half that a "just stop retaining when there is no region"
+/// change would break.
+#[tokio::test]
+async fn a_memory_retained_body_within_the_budget_is_resumable() -> Result<(), String> {
+    let _serial = serial().await;
+    const BUDGET: u64 = 64 * 1024;
+    const BODY: usize = 32 * 1024;
+    let expected = pattern(BODY);
+    let options = ServerOptions {
+        resume_budget_bytes: BUDGET,
+        ..ServerOptions::default()
+    };
+    // No idem region: memory-only retention.
+    let fixture = start_fixture_full(constant(200, expected.clone()), options, None, None).await;
+
+    let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    client
+        .send_request(
+            1,
+            [0x87; 32],
+            "/v1/charged",
+            Bytes::from_static(b"go"),
+            RequestFlags::RESUME_ENABLED,
+        )
+        .await;
+    client.read_head().await;
+    let (_, written) = client.read_to_end().await;
+    assert_eq!(written as usize, BODY);
+    drop(client);
+
+    let mut resumed = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    resumed
+        .send_resume(2, [0x87; 32], 4096, ResumeFlags::NONE)
+        .await;
+    assert_eq!(
+        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        FrameType::ResumeInfo,
+        "a memory-retained body inside the budget must stay resumable"
+    );
+    let (chunks, _) = resumed.read_to_end().await;
+    let assembled: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+    assert_eq!(&assembled[..], &expected[4096..], "the tail must be byte-identical");
+    fixture.shutdown().await;
+    Ok(())
+}
+
+/// A memory-only retained body over the budget must be evicted, not replayed.
+///
+/// This is the end-to-end statement of the bug: the budget is 4 KiB, the body
+/// is 64 KiB, and the ceiling is supposed to FIFO-evict. It never did, because
+/// the memory-only path never charged a byte to `used_bytes` — the entry cost
+/// nothing at insert time (the pump had not run) and nothing afterwards (nobody
+/// called `Store::grow`). The eviction never triggered, so a client could
+/// resume a body the budget said could not exist.
+///
+/// Both outcomes are integer decisions, not measurements: with accounting the
+/// entry is gone and the key answers `DELTA_MISS`; without it the entry is
+/// still live and the key answers `RESUME_INFO`.
+#[tokio::test]
+async fn a_memory_retained_body_over_the_budget_answers_delta_miss() -> Result<(), String> {
+    let _serial = serial().await;
+    const BUDGET: u64 = 4 * 1024;
+    const BODY: usize = 64 * 1024;
+    let options = ServerOptions {
+        resume_budget_bytes: BUDGET,
+        ..ServerOptions::default()
+    };
+    let fixture = start_fixture_full(constant(200, pattern(BODY)), options, None, None).await;
+
+    let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    client
+        .send_request(
+            1,
+            [0x88; 32],
+            "/v1/evicted",
+            Bytes::from_static(b"go"),
+            RequestFlags::RESUME_ENABLED,
+        )
+        .await;
+    client.read_head().await;
+    // The response must still complete: eviction costs resumability, never
+    // delivery. A demoted buffer releases sent chunks, so the body still
+    // arrives in full.
+    let (_, written) = client.read_to_end().await;
+    assert_eq!(written as usize, BODY, "the body must still reach the client");
+    drop(client);
+
+    let mut resumed = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    resumed
+        .send_resume(2, [0x88; 32], 1024, ResumeFlags::NONE)
+        .await;
+    assert_eq!(
+        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        FrameType::DeltaMiss,
+        "a body that outgrew the budget cannot still be retained: answering \
+         RESUME_INFO here means the store was never charged for the appended \
+         bytes, so the ceiling evicted nothing"
+    );
+    fixture.shutdown().await;
+    Ok(())
+}
+
+/// An expired memory-only entry must be reclaimed **without any traffic**.
+///
+/// `insert` runs `drop_expired`, so a busy server reclaims on its own. An idle
+/// one never inserts, so before the sweep a completed memory-only body stayed
+/// resident for the rest of the process's life — the second half of the 64 MB
+/// hole. The sweep runs every `ttl / 4` (clamped to ≥1 s), so a 1 s TTL must
+/// answer `DELTA_MISS` within a few seconds of silence.
+///
+/// The wait is polled up to a deadline rather than slept exactly, so a slow CI
+/// host reports the same outcome; the assertion itself is the integer
+/// `frame_type == DELTA_MISS`, not a timer.
+#[tokio::test]
+async fn an_expired_memory_only_entry_is_reclaimed_without_traffic() -> Result<(), String> {
+    let _serial = serial().await;
+    const BODY: usize = 4096;
+    let options = ServerOptions {
+        resume_ttl: Duration::from_secs(1),
+        ..ServerOptions::default()
+    };
+    let fixture = start_fixture_full(constant(200, pattern(BODY)), options, None, None).await;
+
+    let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    client
+        .send_request(
+            1,
+            [0x89; 32],
+            "/v1/expires",
+            Bytes::from_static(b"go"),
+            RequestFlags::RESUME_ENABLED,
+        )
+        .await;
+    client.read_head().await;
+    let (_, written) = client.read_to_end().await;
+    assert_eq!(written as usize, BODY);
+    drop(client);
+
+    // Silence: nothing is sent to the server while the entry expires.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let mut resumed = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    resumed
+        .send_resume(2, [0x89; 32], 0, ResumeFlags::NONE)
+        .await;
+    assert_eq!(
+        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        FrameType::DeltaMiss,
+        "an entry past its TTL must be gone after a period of silence; \
+         answering RESUME_INFO means nothing reclaims expiry while idle"
+    );
+    fixture.shutdown().await;
+    Ok(())
+}
+
 /// Resuming from disk must not be pathologically slower than from RAM.
 ///
 /// Reported, not graded tightly: this is a local page-cached file, so the

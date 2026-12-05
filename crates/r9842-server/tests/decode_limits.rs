@@ -569,11 +569,12 @@ async fn a_frame_declaring_an_absurd_window_is_rejected_before_allocating() {
 /// observable, and here `needed_log(64 KiB) = 16`.
 ///
 /// The frame is built to declare exactly 23, which is what forces the floor.
-/// zstd picks the window from a table keyed by compression level, so level 19
-/// plus a dictionary of at least 256 KiB is the smallest combination that
-/// reaches 23 (measured: 314 wire bytes for a 48 KiB body). A smaller
-/// dictionary or level would declare less and the test would pass on a lowered
-/// floor, i.e. guard nothing.
+/// Since the encoder pledges its content size (so its output is single-segment
+/// and declares the *body* size, log 16 for 48 KiB), the header is rewritten to
+/// the non-single-segment shape a peer uses when it cannot state its length —
+/// zstd's level-19 window, no content size. That is the case the floor exists
+/// for, and the blocks are kept so the frame still decodes; without the rewrite
+/// the test would pass vacuously on a lowered floor.
 ///
 /// The dictionary is seeded directly rather than grown through a request: a
 /// 256 KiB base cannot fit a 64 KiB `max_request_bytes`, and a server whose
@@ -611,19 +612,32 @@ async fn a_delta_declaring_window_log_23_survives_a_small_max_request_bytes() {
 
     // 2) A 48 KiB delta body: under the limit, and far smaller on the wire
     //    because it is a prefix of the base with one edited byte.
+    // 2) A 48 KiB delta body: under the limit, and far smaller on the wire
+    //    because it is a prefix of the base with one edited byte.
     let mut body = base[..48 * 1024].to_vec();
     body[0] = body[0].wrapping_add(1);
     let payload = r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Best)
         .expect("dcz2 encode");
 
-    // 3) Prove the frame really reaches the floor. Without these the test could
+    // 3) Rewrite the frame header to declare exactly log 23.
+    //
+    //    This step is what keeps the test honest now that the encoder pledges
+    //    its content size: a pledged frame is single-segment and declares the
+    //    *body* size (log 16 for 48 KiB), so it could not pin a floor of 23 at
+    //    all. Forging the declaration is also closer to what the floor really
+    //    guards — a peer's encoder choosing a wider window than its body, which
+    //    is exactly what level 19 does against a large dictionary when no
+    //    content size is pledged. The blocks and checksum are kept, so the
+    //    frame still decodes; only its header is rewritten.
+    let payload = with_declared_window_log(payload, FLOOR);
+    let declared_log = dcz2_window_log(&payload);
+
+    // 4) Prove the frame really reaches the floor. Without these the test could
     //    pass vacuously (a frame declaring less than the floor cannot detect a
     //    lowered floor).
-    let declared_log = dcz2_window_log(&payload);
     assert_eq!(
         declared_log, FLOOR,
-        "this test only pins the floor if the frame declares exactly log {FLOOR}; \
-         the encoder declared {declared_log}"
+        "the rewritten frame must declare exactly log {FLOOR}; it declares {declared_log}"
     );
     assert!(
         declared_log > OUTPUT_DERIVED_LOG,
@@ -635,8 +649,8 @@ async fn a_delta_declaring_window_log_23_survives_a_small_max_request_bytes() {
         payload.len()
     );
 
-    // 4) It must be served. Lowering the floor below 23 makes the decoder
-    //    reject a frame this project's own encoder produced, which is the
+    // 5) It must be served. Lowering the floor below 23 makes the decoder
+    //    reject a frame declaring log 23 under a 64 KiB limit, which is the
     //    regression this test exists for.
     send_encoded_request(
         &mut client,
@@ -666,6 +680,39 @@ async fn a_delta_declaring_window_log_23_survives_a_small_max_request_bytes() {
     assert_eq!(head.status, 200);
     client.read_to_end().await;
     fixture.shutdown().await;
+}
+
+/// Rewrites a dcz2 payload's frame header so it declares `window_log`.
+///
+/// Produces the non-single-segment shape an encoder emits when it does not know
+/// its body size: no content size, an explicit `Window_Descriptor` with the
+/// requested exponent and a zero mantissa (so the window is exactly
+/// `2^log`). The frame's blocks and checksum are kept, so a decoder that does
+/// not enforce the window still decodes it — which is what makes the floor
+/// testable at all.
+fn with_declared_window_log(payload: Vec<u8>, window_log: u32) -> Vec<u8> {
+    let frame = &payload[r9842_codec::DCZ2_HEADER_LEN..];
+    let descriptor = frame[4];
+    let single = descriptor & 0b0010_0000 != 0;
+    let fcs_len = match descriptor >> 6 {
+        0 => usize::from(single),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let blocks_at = 5 + usize::from(!single) + fcs_len;
+    assert!(
+        window_log >= 10,
+        "a window descriptor cannot declare a log below 10"
+    );
+
+    let mut out = payload[..r9842_codec::DCZ2_HEADER_LEN].to_vec();
+    out.extend_from_slice(&frame[..4]);
+    // fcs flag 0, single-segment 0, checksum 1, no dictionary ID.
+    out.push(0b0000_0100);
+    out.push(((window_log - 10) << 3) as u8);
+    out.extend_from_slice(&frame[blocks_at..]);
+    out
 }
 
 /// Declared zstd window log of a dcz2 payload's single frame.

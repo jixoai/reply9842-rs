@@ -536,13 +536,20 @@ impl Connection {
         // the resident set stays at one chunk, not the whole body.
         let retains = self.options.features.contains(Feature::RESUME)
             && request.flags.contains(RequestFlags::RESUME_ENABLED);
-        let retention = match (retains, self.idem.as_ref()) {
-            (true, Some(region)) => Some(Arc::new(crate::spill::Retain::new(
+        // A retention handle exists for **every** retained response, with or
+        // without a disk region. It is what routes each chunk and keeps the
+        // store's byte accounting current as the body grows; constructing it
+        // only when a region exists left the memory-only path appending
+        // straight into the buffer, so `used_bytes` stayed zero and the RAM
+        // ceiling never evicted anything.
+        let retention = if retains {
+            Some(Arc::new(crate::spill::Retain::new(
                 Arc::clone(&self.store),
-                Arc::clone(region),
+                self.idem.clone(),
                 request.idem_key,
-            ))),
-            _ => None,
+            )))
+        } else {
+            None
         };
         // Spooling can fail (a full disk, a bad directory); then the handle
         // exists but has no file, and the body stays in RAM. `spill()` is the

@@ -401,28 +401,53 @@ impl Retained {
 ///
 /// # What it bounds, and what it does not
 ///
-/// This store indexes the responses that are **still being produced**. Their
-/// bodies live in the disk region (`<idem-dir>/<hex>.<n>.part` while the
-/// upstream is writing, renamed to `<hex>.body` when it ends), so
-/// [`ServerOptions::resume_budget_bytes`](crate::ServerOptions::resume_budget_bytes)
-/// is a **disk** reservation, not a RAM one: it bounds how much concurrent
-/// retention the server keeps, never the process RSS.
+/// This store indexes the responses that are **still being produced** and
+/// bounds their bytes. Which bytes those are depends on the deployment:
 ///
-/// A completed body leaves this index and is owned by the idempotency region,
-/// which charges it against its own disk budget. That split is deliberate:
+/// * **with a disk region** (`-idem-dir`) a retained body is spooled to
+///   `<idem-dir>/<hex>.<n>.part` while the upstream is writing (renamed to
+///   `<hex>.body` when it ends), so
+///   [`ServerOptions::resume_budget_bytes`](crate::ServerOptions::resume_budget_bytes)
+///   is a **disk** reservation: it bounds how much concurrent retention the
+///   server keeps, never the process RSS;
+/// * **without one** there is nothing to spool to, so the body lives in
+///   [`BufferState::chunks`] and the same counter bounds **RAM**. The server
+///   clamps the configured budget to
+///   [`MEMORY_RETENTION_BYTES`](crate::MEMORY_RETENTION_BYTES) at startup,
+///   which is the 8 MiB resident ceiling.
+///
+/// Both arms need the counter to move **as the body grows**, and that is
+/// [`Store::grow`]'s job: `insert` can only charge the length at insert time,
+/// which is zero for a response whose upstream has not produced a byte yet.
+/// The retention handle ([`Retain`](crate::spill::Retain)) calls `grow` from
+/// the pump for every chunk, in both modes; it used to be constructed only
+/// when a region existed, so the memory-only path appended into the buffer with
+/// nobody raising `used_bytes` and the 8 MiB ceiling never evicted anything
+/// (measured: 403 MB RSS on a workload the ceiling was supposed to bound to 64).
+///
+/// A completed body with a region leaves this index and is owned by the
+/// idempotency region, which charges it against its own disk budget. That split
+/// is deliberate:
 ///
 /// * an in-flight body must stay resumable past the `RESUME` share a single
 ///   response may claim, so the per-entry limit cannot exist (a 32 MiB body
 ///   over a 256 KiB share was a *feature removal*, not an optimisation);
 /// * a completed body is immutable and already on disk, so it belongs in the
 ///   region whose restart-recovery index names it anyway;
-/// * both budgets are disk, so no configuration here competes with the 64 MB
-///   process target.
+/// * with a region both budgets are disk, so no configuration here competes
+///   with the 64 MB process target.
+///
+/// Without a region a completed body **stays** in this store until its TTL
+/// expires: it is the only copy, and dropping it at `finish` would make every
+/// memory-only `RESUME` miss.
 ///
 /// Eviction is FIFO by insertion and unlinks the victim's `.part` **outside**
 /// the index lock (`docs/concurrency-invariants.md` I1/I3). An evicted entry
 /// loses only resumability: its writer keeps its open descriptor, so the bytes
-/// already produced still reach the client.
+/// already produced still reach the client. Expired entries are dropped on
+/// `insert` **and** by [`Store::sweep_expired`], which a background task runs
+/// every `ttl / 4` — otherwise an idle server would hold an expired body for
+/// the rest of its lifetime.
 #[derive(Debug, Default)]
 pub(crate) struct Store {
     entries: Mutex<StoreInner>,
@@ -537,6 +562,27 @@ impl Store {
         Self::unlink_victims(victim.into_iter().collect());
     }
 
+    /// Drops every entry that has expired at `now`; returns how many went.
+    ///
+    /// `insert` already runs this, so a busy server reclaims on its own. An
+    /// **idle** one does not: no insert means no sweep, and a completed
+    /// memory-only body would stay resident for the rest of the process's
+    /// lifetime. A background task calls this every `ttl / 4` so expiry is
+    /// honoured without traffic.
+    ///
+    /// Does no filesystem I/O under the lock (`remove_entry` only detaches the
+    /// entry; the unlink in [`Self::unlink_victims`] runs after the lock is
+    /// released). The count is what the caller reports.
+    pub(crate) fn sweep_expired(&self, now: Instant) -> usize {
+        let victims = {
+            let mut inner = self.lock();
+            Self::drop_expired(&mut inner, now)
+        };
+        let reclaimed = victims.len();
+        Self::unlink_victims(victims);
+        reclaimed
+    }
+
     /// Bytes currently charged to the store.
     #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> u64 {
@@ -598,11 +644,26 @@ impl Store {
         victims
     }
 
-    /// Reclaims the disk files of evicted entries, with no lock held.
+    /// Reclaims the memory or disk an evicted entry was holding, with no lock
+    /// held.
+    ///
+    /// Two homes, two reclamations:
+    ///
+    /// * **spilled**: unlink the `.part`, unless the region already owns it. A
+    ///   live reader keeps its open fd, so the response still finishes.
+    /// * **memory-only**: demote the buffer to streaming, so the writer releases
+    ///   the chunks it has already sent. Without this an eviction frees only the
+    ///   *index* entry — the body stays fully resident, because the writer's
+    ///   cursor still points into it and nothing else tells it to stop keeping
+    ///   bytes nobody can resume.
+    ///
+    /// Both are called after the store lock is released, because demoting takes
+    /// the buffer's own lock (`docs/concurrency-invariants.md` I7).
     fn unlink_victims(victims: Vec<std::sync::Arc<Retained>>) {
         for victim in victims {
-            if let Some(spill) = victim.spill() {
-                spill.unlink_if_unowned();
+            match victim.spill() {
+                Some(spill) => spill.unlink_if_unowned(),
+                None => victim.buffer.demote(),
             }
         }
     }
@@ -929,11 +990,62 @@ mod tests {
         );
     }
 
+    /// An idle sweep must drop expired entries and release their bytes.
+    ///
+    /// `insert` is the only other reclamation point, so without a sweep a
+    /// server that stops receiving requests holds an expired body for the rest
+    /// of its lifetime — the shape of the memory-only hole, where a completed
+    /// 1 MiB body had no disk region to move to and no request coming to
+    /// trigger the drop.
+    ///
+    /// `now` is passed in rather than slept for, so the test is a deterministic
+    /// integer comparison instead of a timing measurement.
+    #[test]
+    fn an_idle_sweep_drops_expired_entries_and_releases_their_bytes() {
+        let store = Store::default();
+        let short = retired_with(4096, Duration::from_millis(5));
+        let long = retired_with(4096, Duration::from_secs(600));
+        store.insert([1; 32], short);
+        store.insert([2; 32], long);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.used_bytes(), 2 * 4096);
+
+        let reclaimed = store.sweep_expired(Instant::now() + Duration::from_millis(10));
+        assert_eq!(reclaimed, 1, "only the expired entry may go");
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            store.used_bytes(),
+            4096,
+            "the sweep must release exactly the expired entry's bytes"
+        );
+        assert!(
+            store.get_live(&[1; 32], Instant::now()).is_none(),
+            "the expired key must not be readable"
+        );
+    }
+
+    /// A sweep with nothing expired must not touch anything.
+    #[test]
+    fn a_sweep_with_nothing_expired_is_a_no_op() {
+        let store = Store::default();
+        store.insert([1; 32], retired_with(1024, Duration::from_secs(600)));
+        assert_eq!(store.sweep_expired(Instant::now()), 0);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.used_bytes(), 1024);
+    }
+
     /// Appends `bytes` of plaintext to a fresh buffer.
     fn retained_with(bytes: usize) -> std::sync::Arc<Retained> {
         let buffer = std::sync::Arc::new(BufferState::new());
         buffer.push(Bytes::from(vec![7u8; bytes]));
         std::sync::Arc::new(Retained::new(buffer, Duration::from_secs(600)))
+    }
+
+    /// Same, with an explicit TTL, for expiry tests.
+    fn retired_with(bytes: usize, ttl: Duration) -> std::sync::Arc<Retained> {
+        let buffer = std::sync::Arc::new(BufferState::new());
+        buffer.push(Bytes::from(vec![7u8; bytes]));
+        std::sync::Arc::new(Retained::new(buffer, ttl))
     }
 
     /// The pump must stop reading when the downstream falls behind.

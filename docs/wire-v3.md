@@ -359,6 +359,16 @@ Additional requirements:
   payload (40 bytes with no zstd frame), a truncated frame, or concatenated
   frames are invalid.
 - The zstd frame MUST have `Dict_ID_flag=0` and `Content_Checksum_flag=1`.
+- `Content_Size_flag` may be set or clear. A frame that declares a content size
+  uses zstd's single-segment form, where the content size doubles as the window,
+  so the window is no larger than the plaintext. A frame that declares none
+  leaves the window at the compression level's default: level 19 writes window
+  log 23 regardless of body size, so a decoder must size for that window even
+  when the body is one megabyte. Encoders SHOULD declare the content size when
+  they know it, and decoders MUST accept both forms. This matters for memory,
+  not for compatibility: the declared window is the largest single allocation a
+  request can force, and it is 8 MiB for every dcz2 request whose frame omits
+  the content size.
 - Request decoders MUST enforce a window log ≤ `min(27, max(23, ceil(log2 U)))`,
   where `U` is the effective output limit in bytes: 32 MiB or the negotiated
   `max_request_bytes`, whichever is smaller. The bound tracks `U` instead of

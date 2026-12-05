@@ -54,6 +54,19 @@ pub const DCZ2_HEADER_LEN: usize = 40;
 /// The returned payload is:
 /// `DCZ2_MAGIC || SHA-256(base) || zstd_stream(body, raw_dict = base)`.
 ///
+/// # Declared content size
+///
+/// The encoder pledges the body's exact length, so the frame carries a
+/// `Frame_Content_Size` and zstd switches to its **single-segment** form: the
+/// content size doubles as the window, and the window is
+/// `min(level's windowLog, ceil(log2(len)))`. Without the pledge the frame
+/// declares no content size and writes the compression level's window log
+/// verbatim — level 19 says 23 regardless of a one-megabyte body, so every
+/// dcz2 decode reserves an 8 MiB window ring for content that fits in one
+/// megabyte. `docs/wire-v3.md` §7 allows both shapes; the smaller one is
+/// chosen because the decoder's window is the largest single allocation a
+/// request can force.
+///
 /// # Errors
 ///
 /// Returns [`Error::EmptyDictionary`] for an empty `base`, or
@@ -66,6 +79,7 @@ pub fn encode_dcz2(body: &[u8], base: &[u8], level: Level) -> Result<Vec<u8>> {
     let mut encoder =
         zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), level.zstd(), base)?;
     encoder.include_checksum(true)?;
+    encoder.set_pledged_src_size(Some(body.len() as u64))?;
     encoder.write_all(body)?;
     let compressed = encoder.finish()?;
 
