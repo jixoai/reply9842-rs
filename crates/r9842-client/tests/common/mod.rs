@@ -32,6 +32,8 @@ pub struct ServerLog {
     pub requests: Vec<Request>,
     /// Decoded dcz2 bodies, paired with each dcz2 request by index.
     pub deltas: Vec<DecodedDelta>,
+    /// Decoded plain-zstd bodies, paired with each zstd request by index.
+    pub zstds: Vec<DecodedZstd>,
     /// Every `RESUME` frame received.
     pub resumes: Vec<Resume>,
     /// Every `CANCEL` frame received.
@@ -46,6 +48,19 @@ pub struct DecodedDelta {
     /// Base id that the request named.
     pub base_id: [u8; 32],
     /// Plaintext recovered with that base (or the decoder error text).
+    pub plaintext: Result<Vec<u8>, String>,
+}
+
+/// One plain-zstd request body as the fake server decoded it.
+///
+/// The fake server has no dictionary store, so a `encoding=zstd` body is
+/// self-contained: `r9842_codec::decompress` needs no base and no negotiated
+/// feature. Recording the plaintext here is what lets a test prove that the
+/// no-dictionary fallback is a byte-exact, decodable frame rather than merely
+/// a smaller blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedZstd {
+    /// Plaintext recovered from the frame (or the decoder error text).
     pub plaintext: Result<Vec<u8>, String>,
 }
 
@@ -607,6 +622,22 @@ where
     Ok(())
 }
 
+/// The plaintext a recorded request carried, whatever its wire encoding.
+///
+/// The fake server's base store is content-addressed by plaintext (`base_id`
+/// is BLAKE3 of the decoded body, `docs/wire-v3.md` §4.3), so a request that
+/// arrives as a plain zstd frame must be inflated before it can serve as a
+/// base for a later dcz2 request.
+fn request_plaintext(request: &Request) -> Option<Vec<u8>> {
+    match request.encoding {
+        r9842_wire::RequestEncoding::Identity => Some(request.body.to_vec()),
+        r9842_wire::RequestEncoding::Zstd => r9842_codec::decompress(&request.body).ok(),
+        // A dcz2 body needs a base of its own; the fake server never recurses
+        // into one to answer a later lookup.
+        _ => None,
+    }
+}
+
 async fn read_request<S>(
     stream: &mut S,
     buffer: &mut BytesMut,
@@ -632,8 +663,11 @@ where
     }
     if request.encoding == r9842_wire::RequestEncoding::Dcz2 {
         // A dcz2 body is decoded through the base the request names. The
-        // server keeps the bases it has seen as decoded request plaintexts,
-        // so a second request against the first body must decode.
+        // server keeps the bases it has seen as *decoded request plaintext*,
+        // so a second request against the first body must decode — and so a
+        // base that itself arrived as a zstd frame must still be recoverable.
+        // Hashing `candidate.body` directly would only work while every
+        // earlier request was identity.
         let base = {
             let guard = log
                 .lock()
@@ -643,8 +677,8 @@ where
                 .iter()
                 .rev()
                 .skip(1)
-                .find(|candidate| blake3_id(&candidate.body) == request.base_id)
-                .map(|candidate| candidate.body.to_vec())
+                .filter_map(request_plaintext)
+                .find(|plaintext| blake3_id(plaintext) == request.base_id)
         };
         let decoded = match base {
             Some(base) => {
@@ -657,6 +691,16 @@ where
                 base_id: request.base_id,
                 plaintext: decoded,
             });
+        }
+    }
+    if request.encoding == r9842_wire::RequestEncoding::Zstd {
+        // A plain-zstd body needs no base and no negotiated feature: the
+        // server decodes it with the same codec entry the production server
+        // uses. Recording the plaintext proves the frame is complete and
+        // CRC-valid, not just shorter.
+        let decoded = r9842_codec::decompress(&request.body).map_err(|error| error.to_string());
+        if let Ok(mut guard) = log.lock() {
+            guard.zstds.push(DecodedZstd { plaintext: decoded });
         }
     }
     Ok(request)

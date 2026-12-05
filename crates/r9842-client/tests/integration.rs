@@ -224,22 +224,38 @@ async fn delta_miss_reissues_identity_and_forgets_the_base() {
         .expect("second request completes");
     assert_eq!(second.status, 200);
 
-    // The second logical request produced a dcz2 attempt and then an identity
-    // re-issue on a fresh connection, keeping the idem key.
+    // The second logical request produced a dcz2 attempt and then a
+    // no-base re-issue on a fresh connection, keeping the idem key.
+    //
+    // Both no-base requests (the empty-history warm-up and the post-miss
+    // re-issue) are plain zstd, not identity: the 26 KiB body compresses well
+    // and `RequestEncoding::Zstd` needs no `DELTA` negotiation. The dcz2
+    // attempt in the middle is unchanged.
     let snapshot = server.snapshot();
     assert_eq!(
         snapshot.requests.len(),
         3,
-        "second logical request must produce a delta attempt plus an identity re-issue: {snapshot:?}"
+        "second logical request must produce a delta attempt plus a re-issue: {snapshot:?}"
     );
-    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Identity);
+    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Zstd);
     assert_eq!(snapshot.requests[1].encoding, RequestEncoding::Dcz2);
-    assert_eq!(snapshot.requests[2].encoding, RequestEncoding::Identity);
+    assert_eq!(snapshot.requests[2].encoding, RequestEncoding::Zstd);
     assert_eq!(
         snapshot.requests[1].idem_key, snapshot.requests[2].idem_key,
         "a delta-miss re-issue keeps the logical request identity"
     );
     assert_eq!(snapshot.requests[2].base_id, [0u8; 32]);
+    // The re-issue must be a decodable, byte-exact frame, not just another
+    // blob: this server applies no dictionary, exactly like a peer that
+    // rejected the delta base.
+    assert_eq!(snapshot.zstds.len(), 2, "{snapshot:?}");
+    for decoded in &snapshot.zstds {
+        assert_eq!(
+            decoded.plaintext.as_deref(),
+            Ok(&body[..]),
+            "the no-base fallback must round-trip the plaintext: {snapshot:?}"
+        );
+    }
     let deltas = &snapshot.deltas;
     assert_eq!(deltas.len(), 1, "{snapshot:?}");
     assert_eq!(
@@ -414,7 +430,9 @@ async fn second_identical_body_uses_a_delta_base_and_shrinks_up_wire() {
         String::from_utf8_lossy(&body),
     );
 
-    // First request: empty history, identity, and the body is remembered.
+    // First request: empty history, so no base, and the body is remembered.
+    // With no base and a 26 KiB body the plan is plain zstd, which already
+    // shrinks the upload — the figure the delta below must beat.
     let first = raw_http(handle.local_addr(), &request)
         .await
         .expect("first request completes");
@@ -422,7 +440,12 @@ async fn second_identical_body_uses_a_delta_base_and_shrinks_up_wire() {
     wait_for_history_bodies(dir.path(), 1).await;
     let snapshot = server.snapshot();
     assert_eq!(snapshot.requests.len(), 1);
-    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Identity);
+    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Zstd);
+    assert_eq!(
+        snapshot.zstds[0].plaintext.as_deref(),
+        Ok(&body[..]),
+        "the no-base fallback must be a decodable frame: {snapshot:?}"
+    );
     let identity_wire = wire_len(&snapshot.requests[0]);
 
     // Second request with the same body: a delta base is available.
@@ -451,11 +474,11 @@ async fn second_identical_body_uses_a_delta_base_and_shrinks_up_wire() {
     let delta_wire = wire_len(&snapshot.requests[1]);
     assert!(
         delta_wire < identity_wire,
-        "delta must shrink the upload: identity={identity_wire} delta={delta_wire}"
+        "delta must shrink the upload against the zstd fallback: no-base={identity_wire} delta={delta_wire}"
     );
     assert!(
         delta_wire * 2 < identity_wire,
-        "the repeated JSON body must compress well below half: identity={identity_wire} delta={delta_wire}"
+        "the repeated JSON body must compress well below half the plain-zstd upload: no-base={identity_wire} delta={delta_wire}"
     );
 
     let events = sink.snapshot().await;
@@ -467,9 +490,19 @@ async fn second_identical_body_uses_a_delta_base_and_shrinks_up_wire() {
         })
         .collect();
     assert_eq!(completed.len(), 2, "{events:?}");
-    assert_eq!(completed[0].request_encoding, "identity");
+    assert_eq!(completed[0].request_encoding, "zstd");
     assert_eq!(completed[1].request_encoding, "dcz2");
     assert!(completed[1].delta_reused_bytes > 0, "{:?}", completed[1]);
+    assert_eq!(
+        completed[0].delta_reused_bytes, 0,
+        "a no-base plan must not claim reused bytes: {:?}",
+        completed[0]
+    );
+    assert!(
+        completed[0].up_wire < completed[0].up_raw,
+        "the zstd fallback must be smaller than the plaintext: {:?}",
+        completed[0]
+    );
     assert!(
         completed[1].up_wire < completed[0].up_wire,
         "the delta upload must be smaller: {:?} vs {:?}",
@@ -528,12 +561,21 @@ async fn a_different_body_does_not_use_the_history_base() {
     for request in &snapshot.requests {
         assert_eq!(
             request.encoding,
-            RequestEncoding::Identity,
-            "a body with no reusable block must go out as identity: {snapshot:?}"
+            RequestEncoding::Zstd,
+            "a body with no reusable block must fall back to plain zstd: {snapshot:?}"
         );
         assert_eq!(request.base_id, [0u8; 32]);
     }
     assert!(snapshot.deltas.is_empty(), "{snapshot:?}");
+    // Neither body is a base hit, so neither may claim one: the upload has to
+    // be a frame the peer can inflate with no dictionary at all.
+    assert_eq!(snapshot.zstds.len(), 2, "{snapshot:?}");
+    for decoded in &snapshot.zstds {
+        assert!(
+            decoded.plaintext.is_ok(),
+            "the no-base frame must decode without a dictionary: {snapshot:?}"
+        );
+    }
 
     let addr = handle.local_addr();
     handle.shutdown().await;
@@ -698,8 +740,13 @@ async fn delta_with_unusable_history_directory_degrades_to_identity() {
 #[tokio::test]
 async fn server_without_delta_feature_gets_identity_even_with_delta_on() {
     // The client enables delta and the history has a base ready, but the
-    // server only advertises RESUME. The request must fall back to identity
-    // rather than send a dcz2 body the server cannot decode.
+    // server only advertises RESUME. The request must fall back rather than
+    // send a dcz2 body the server cannot decode.
+    //
+    // The fallback is plain zstd, not identity: `RequestEncoding::Zstd` is the
+    // base wire encoding and needs no `DELTA` negotiation at all, so a peer
+    // that advertises `RESUME` alone still accepts and decodes it. Identity
+    // here would re-send 26 KiB in the clear for no reason.
     let body = delta_body();
     let server = FakeServer::start_with_features(Feature::RESUME, |_| {
         vec![Step::ServeRepeatedly(Response::ok(vec![
@@ -736,10 +783,22 @@ async fn server_without_delta_feature_gets_identity_even_with_delta_on() {
     let snapshot = server.snapshot();
     assert_eq!(snapshot.requests.len(), 2);
     for request in &snapshot.requests {
-        assert_eq!(request.encoding, RequestEncoding::Identity);
+        assert_eq!(
+            request.encoding,
+            RequestEncoding::Zstd,
+            "a peer without DELTA must still take a plain zstd body: {snapshot:?}"
+        );
         assert_eq!(request.base_id, [0u8; 32]);
     }
     assert!(snapshot.deltas.is_empty());
+    assert_eq!(snapshot.zstds.len(), 2, "{snapshot:?}");
+    for decoded in &snapshot.zstds {
+        assert_eq!(
+            decoded.plaintext.as_deref(),
+            Ok(&body[..]),
+            "the no-DELTA fallback must round-trip without a dictionary: {snapshot:?}"
+        );
+    }
 
     let addr = handle.local_addr();
     handle.shutdown().await;
@@ -805,7 +864,10 @@ async fn history_survives_a_client_restart() {
 
     let snapshot = server.snapshot();
     assert_eq!(snapshot.requests.len(), 2, "{snapshot:?}");
-    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Identity);
+    // The first client's empty history means no base, so plain zstd; the
+    // second client's persisted base means dcz2. Both shrink the upload, but
+    // only the second is a delta.
+    assert_eq!(snapshot.requests[0].encoding, RequestEncoding::Zstd);
     assert_eq!(
         snapshot.requests[1].encoding,
         RequestEncoding::Dcz2,
@@ -868,6 +930,276 @@ fn delta_body() -> Vec<u8> {
     }
     body.push_str("]}");
     body.into_bytes()
+}
+
+/// A no-base request goes out as plain zstd and measurably shrinks.
+///
+/// This is the size half of `#9` item 1: a fresh client has no history, so no
+/// base can be picked, and before the fallback the whole body went out in the
+/// clear. The assertions are numeric, not structural — `up_wire` and `up_raw`
+/// from the completion record are what the tunnel actually moved, and the
+/// fake server's decode proves the frame is valid without a dictionary.
+#[tokio::test]
+async fn a_no_base_request_is_zstd_and_shrinks_up_wire() {
+    let body = delta_body();
+    assert!(
+        body.len() >= 16 * 1024,
+        "the fixture must be well above the threshold, got {}",
+        body.len()
+    );
+
+    let server = FakeServer::start_with_features(DELTA_ALL, |_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"ok"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    let dir = history_dir("r9842-no-base-zstd");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::delta_only(),
+            dir.path().to_path_buf(),
+            8 * 1024 * 1024,
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body),
+    );
+    let response = raw_http(handle.local_addr(), &request)
+        .await
+        .expect("request completes");
+    assert_eq!(response.status, 200);
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1, "{snapshot:?}");
+    assert_eq!(
+        snapshot.requests[0].encoding,
+        RequestEncoding::Zstd,
+        "an empty history means no base, so the plan must be plain zstd: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.requests[0].base_id, [0u8; 32],
+        "a zstd plan must not carry a delta base"
+    );
+    // Nothing was remembered before this request, so there is no delta to
+    // decode — only the frame.
+    assert!(snapshot.deltas.is_empty(), "{snapshot:?}");
+    assert_eq!(snapshot.zstds.len(), 1, "{snapshot:?}");
+    assert_eq!(
+        snapshot.zstds[0].plaintext.as_deref(),
+        Ok(&body[..]),
+        "the frame must round-trip the exact plaintext: {snapshot:?}"
+    );
+
+    let events = sink.snapshot().await;
+    let record = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Completed { record } => Some(record.clone()),
+            _ => None,
+        })
+        .expect("the request completed");
+    assert_eq!(record.request_encoding, "zstd");
+    assert_eq!(record.up_raw, body.len() as u64);
+    assert!(
+        record.up_wire < record.up_raw,
+        "the zstd upload must be smaller than the plaintext: up_wire={} up_raw={}",
+        record.up_wire,
+        record.up_raw
+    );
+    // The fixture is redundant JSON, so the real ratio is far below half;
+    // asserting half keeps the test honest about "measurably", not a
+    // threshold-tuning accident.
+    assert!(
+        record.up_wire * 2 < record.up_raw,
+        "plain zstd must at least halve this body: up_wire={} up_raw={}",
+        record.up_wire,
+        record.up_raw
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// A body under the measured threshold stays identity even with no base.
+///
+/// The complement of the test above: the fallback must not fire for a body
+/// short enough that the ~13–14 B zstd frame header dominates. A 2-byte body
+/// is far under [`r9842_client`]'s threshold, so this pins "don't zstd just to
+/// have zstd".
+#[tokio::test]
+async fn a_short_no_base_request_stays_identity() {
+    let server = FakeServer::start_with_features(DELTA_ALL, |_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"ok"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    let dir = history_dir("r9842-no-base-short");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::delta_only(),
+            dir.path().to_path_buf(),
+            8 * 1024 * 1024,
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1, "{snapshot:?}");
+    assert_eq!(
+        snapshot.requests[0].encoding,
+        RequestEncoding::Identity,
+        "a 2-byte body must not be zstd-encoded: {snapshot:?}"
+    );
+    assert_eq!(snapshot.requests[0].body.as_ref(), b"{}");
+    assert!(
+        snapshot.zstds.is_empty(),
+        "no frame may be produced below the threshold: {snapshot:?}"
+    );
+
+    let events = sink.snapshot().await;
+    let record = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Completed { record } => Some(record.clone()),
+            _ => None,
+        })
+        .expect("the request completed");
+    assert_eq!(record.request_encoding, "identity");
+    // `up_wire` is the whole `REQUEST` frame (header included), so it is
+    // `up_raw` plus the fixed frame overhead — never less. Zero compression
+    // means exactly this.
+    assert_eq!(record.up_raw, 2);
+    assert!(
+        record.up_wire >= record.up_raw,
+        "identity must not claim to shrink the body: {record:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// A delta hit on a peer that did not negotiate `DELTA` degrades to plain zstd.
+///
+/// This is the case that is easy to get wrong: `RequestEncoding::Zstd` needs no
+/// `DELTA` negotiation, so a base hit on a `RESUME`-only peer must not silently
+/// become identity. The dcz2 payload is unusable (its frame was compressed
+/// against a dictionary the peer will not apply), so the client re-encodes the
+/// plaintext without one. Asserting `Zstd` *and* a smaller `up_wire` proves the
+/// re-encode actually happened rather than a fallback to the raw body.
+#[tokio::test]
+async fn a_delta_hit_on_a_no_delta_peer_degrades_to_zstd() {
+    let body = delta_body();
+    let server = FakeServer::start_with_features(Feature::RESUME, |_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"ok"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    let dir = history_dir("r9842-nodelta-zstd");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(
+            server.addr,
+            FeaturePolicy::delta_only(),
+            dir.path().to_path_buf(),
+            8 * 1024 * 1024,
+        ),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body),
+    );
+    // Two requests: the first is a no-base zstd, the second is a history hit
+    // that this peer cannot take as dcz2.
+    for _ in 0..2 {
+        let response = raw_http(handle.local_addr(), &request)
+            .await
+            .expect("request completes");
+        assert_eq!(response.status, 200);
+    }
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 2, "{snapshot:?}");
+    for request in &snapshot.requests {
+        assert_eq!(
+            request.encoding,
+            RequestEncoding::Zstd,
+            "a base hit on a no-DELTA peer must still be compressed: {snapshot:?}"
+        );
+        assert_eq!(request.base_id, [0u8; 32]);
+    }
+    assert!(
+        snapshot.deltas.is_empty(),
+        "no dcz2 body may reach a peer that did not negotiate DELTA: {snapshot:?}"
+    );
+    assert_eq!(snapshot.zstds.len(), 2, "{snapshot:?}");
+    for decoded in &snapshot.zstds {
+        assert_eq!(
+            decoded.plaintext.as_deref(),
+            Ok(&body[..]),
+            "every frame must round-trip: {snapshot:?}"
+        );
+    }
+
+    let events = sink.snapshot().await;
+    let completed: Vec<&Record> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Completed { record } => Some(record),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2, "{events:?}");
+    for record in &completed {
+        assert_eq!(record.request_encoding, "zstd");
+        assert!(
+            record.up_wire < record.up_raw,
+            "the degraded hit must still shrink: {record:?}"
+        );
+    }
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
 }
 
 /// Encoded frame length of a request, computed from the canonical encoder.

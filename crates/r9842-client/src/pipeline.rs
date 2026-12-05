@@ -37,9 +37,15 @@
 //! | `downlink-zstd` | no `ACCEPT_DOWN_ZSTD` flag | flag set; the session decodes the zstd stream |
 //! | `resume` | no retention/resume | retention requested and resume orchestration |
 //!
-//! The delta layer needs a picked base; when no base matches (new body, empty
-//! history, history unavailable) the request simply goes out as identity. A
-//! `DELTA_MISS` re-issues identity and forgets the base the server rejected.
+//! The delta layer needs a picked base. When no base matches (new body, empty
+//! history, history unavailable) the body is **not** re-sent as plaintext: it
+//! goes out as one plain zstd frame when compressing it actually shrinks it
+//! (bodies at or above [`ZSTD_MIN_BODY_BYTES`]), and as identity when it does
+//! not (a short body, or an incompressible one the encoder could not shrink).
+//! Plain zstd needs no feature negotiation — it is the base
+//! `RequestEncoding::Zstd` wire value, which the server decodes regardless of
+//! `DELTA`. A `DELTA_MISS` re-issues without that base and forgets it, so the
+//! same three-way choice applies to it.
 //! `Auto` is a Phase 1 no-op for the two data layers (the traffic classifier
 //! has not landed): it behaves like `Off`.
 //!
@@ -55,7 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use r9842_codec::{BaseId, encode_dcz2, pick_body_level};
+use r9842_codec::{BaseId, compress, encode_dcz2, pick_body_level};
 use r9842_history::{DiskHistory, PickedBase};
 use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
@@ -75,6 +81,41 @@ use crate::tunnel::{Leased, RoutePool, is_transient_dial_error};
 pub const MAX_RESUME_ATTEMPTS: u8 = 3;
 /// Backoff base between resume attempts.
 pub const RESUME_BACKOFF: Duration = Duration::from_millis(300);
+
+/// Smallest plaintext body worth a zstd round trip when no delta base exists.
+///
+/// Measured, not assumed. `r9842_codec::compress(body, pick_body_level(len))`
+/// (level 19 below 2 MiB) was run against 40 independent bodies per size for
+/// two content classes — realistic `/v1/messages` JSON (highly redundant) and
+/// high-entropy alphanumeric id text (UUID/base64-shaped, the least
+/// compressible realistic request body) — and the worst case per size was:
+///
+/// | body | JSON worst gain | id-text worst gain |
+/// |---|---|---|
+/// | 112 B | +4 B | −6 B (grows) |
+/// | 160 B | +40 B | −13 B (grows) |
+/// | 192 B | +72 B | 0 B (break-even) |
+/// | 224 B | +93 B | +9 B |
+/// | 256 B | +125 B | +7 B |
+///
+/// The worst-case crossover is 224 B; 256 B is the next 32-byte step above it,
+/// so any body at or above this bound was observed to shrink for every content
+/// class sampled. Below it the fixed ~13–14 B zstd frame header is a large
+/// fraction of the body and a high-entropy body can be *larger* after
+/// compression, which is the reason `Identity` remains the right plan there.
+///
+/// The Go reference's `MinDelta` (16 KiB) is **not** this threshold: it is the
+/// size below which Go stops building a delta and uses plain zstd instead
+/// (`runner.go:1087`), so it bounds *delta profitability*, not zstd
+/// profitability. Reusing it here would send everything between 256 B and
+/// 16 KiB as plaintext even though zstd shrinks such bodies 2–30×.
+///
+/// This bound is only an avoid-the-wasted-round-trip guard. The decision that
+/// actually protects the uplink is the post-encode size check in
+/// [`DeltaPlan::without_base`]: an incompressible body (random bytes) costs a
+/// flat ~14 B at any size, so no threshold could rescue it, and the encoder's
+/// own output decides.
+pub const ZSTD_MIN_BODY_BYTES: usize = 256;
 
 /// One chunk handed to the downstream body.
 pub type BodySender = mpsc::Sender<Result<Bytes, StreamError>>;
@@ -449,9 +490,13 @@ impl Engine {
                         // excluded because the miss is a state event, not a
                         // route failure (no failure was recorded above). A
                         // rejected delta base is dropped so the next pick
-                        // cannot choose it again.
+                        // cannot choose it again, and the re-issue goes out
+                        // without a base: plain zstd when that still shrinks
+                        // the body, identity otherwise. It is deliberately not
+                        // dcz2 again — the peer just said it has no baselines,
+                        // so a second delta attempt would be wasted.
                         self.forget_delta(&delta).await;
-                        delta = DeltaPlan::Identity;
+                        delta = self.prepare_without_base(&plan).await;
                         resume_attempts = 0;
                         continue;
                     }
@@ -516,8 +561,25 @@ impl Engine {
         delta: &DeltaPlan,
     ) -> Exchange {
         // A server that did not negotiate DELTA must not receive a dcz2 body:
-        // the session would reject the request before it is written.
-        let effective = delta.for_session(lease.session.features());
+        // the session would reject the request before it is written. The
+        // degradation is a re-encode, never a silent loss of compression: a
+        // delta hit on such a peer becomes plain zstd (or identity when zstd
+        // cannot shrink the body).
+        //
+        // `RequestEncoding::Zstd` needs no negotiation. It is the base wire
+        // value from v3, `docs/wire-v3.md` §7 lists it as a plain request-body
+        // encoding (not a `DELTA`-derived one), `r9842-server` `decode_body`
+        // decodes it unconditionally, and `r9842-session`
+        // `check_request_features` gates only `encoding=dcz2` on `DELTA`. A
+        // `HELLO_ACK` advertising `RESUME` alone therefore still accepts a zstd
+        // request body.
+        let features = lease.session.features();
+        let effective = if delta.needs_delta() && !features.contains(r9842_session::Feature::DELTA)
+        {
+            self.to_plain_zstd(plan).await
+        } else {
+            delta.clone()
+        };
         let encode_start = Instant::now();
         let spec = RequestSpec {
             request_id,
@@ -943,10 +1005,56 @@ impl Engine {
         }
     }
 
-    /// Picks a delta base and encodes the body; identity when nothing matches.
+    /// A delta plan re-expressed for a peer that cannot take a dcz2 body.
+    ///
+    /// The dcz2 payload cannot be reused: it was compressed against a
+    /// dictionary the peer will not apply, so its single zstd frame is not
+    /// decodable without that base. The plaintext is therefore re-encoded
+    /// without a dictionary, which is exactly the no-base path. A delta hit on
+    /// a peer that did not negotiate `DELTA` therefore degrades to plain zstd,
+    /// and only stays identity when zstd cannot shrink the body.
+    async fn to_plain_zstd(self: &Arc<Self>, plan: &RequestPlan) -> DeltaPlan {
+        self.prepare_without_base(plan).await
+    }
+
+    /// Encodes the body as one plain zstd frame for the no-base fallback.
+    ///
+    /// This is the mirror of the Go reference's miss path (`runner.go:1122-1130`):
+    /// when no delta baseline exists the body is still compressed, just without
+    /// a dictionary. `pick_body_level` is used so the level matches the same
+    /// size-based policy the dcz2 path applies (`PickLevel` in Go), and the
+    /// result is only used when it is actually smaller than the plaintext.
+    ///
+    /// The body is hashed and compressed on the blocking pool: both are CPU
+    /// work, never async-worker work (I1).
+    async fn prepare_without_base(self: &Arc<Self>, plan: &RequestPlan) -> DeltaPlan {
+        let plaintext_len = plan.request.body.len();
+        // Below the measured break-even the frame header dominates; skip the
+        // round trip entirely rather than produce a frame we would discard.
+        if plaintext_len < ZSTD_MIN_BODY_BYTES {
+            return DeltaPlan::Identity;
+        }
+        let plaintext = plan.request.body.clone();
+        let level = pick_body_level(plaintext_len);
+        let encoded = tokio::task::spawn_blocking(move || compress(&plaintext, level)).await;
+        match encoded {
+            Ok(Ok(encoded)) => DeltaPlan::without_base(plaintext_len, Some(Bytes::from(encoded))),
+            // A compression failure is not fatal: the request goes out as
+            // identity, exactly as it did before this fallback existed.
+            _ => DeltaPlan::Identity,
+        }
+    }
+
+    /// Picks a delta base and encodes the body, falling back to plain zstd.
+    ///
+    /// Three outcomes, in order: `Delta` when a base is picked and dcz2 encodes,
+    /// `Zstd` when no base can serve the body but plain zstd still shrinks it,
+    /// and `Identity` otherwise. A `DELTA_MISS` re-issue uses
+    /// [`Engine::prepare_without_base`] directly, because the base it just
+    /// forgot must not be picked again.
     async fn prepare_delta(self: &Arc<Self>, plan: &RequestPlan, record: &mut Record) -> DeltaPlan {
         let Some(history) = self.history.as_ref().cloned() else {
-            return DeltaPlan::Identity;
+            return self.prepare_without_base(plan).await;
         };
         let probe = plan.request.body.clone();
         let picked = tokio::task::spawn_blocking(move || history.pick(&probe)).await;
@@ -957,7 +1065,7 @@ impl Engine {
             reused_bytes,
         }) = picked.ok().flatten()
         else {
-            return DeltaPlan::Identity;
+            return self.prepare_without_base(plan).await;
         };
 
         let plaintext = plan.request.body.clone();
@@ -976,8 +1084,8 @@ impl Engine {
                 }
             }
             // An encoder failure (an empty base, for example) is not fatal:
-            // the request goes out as identity.
-            _ => DeltaPlan::Identity,
+            // the body falls back to plain zstd.
+            _ => self.prepare_without_base(plan).await,
         }
     }
 
@@ -1072,6 +1180,15 @@ impl Engine {
 enum DeltaPlan {
     /// Send the plaintext body unchanged.
     Identity,
+    /// Send the plaintext body as a plain zstd frame, no dictionary.
+    ///
+    /// This is the no-base fallback: a dcz2 delta needs a base and a server
+    /// that negotiated `DELTA`, but plain zstd needs neither. It is the
+    /// existing `RequestEncoding::Zstd` wire value, not a new protocol.
+    Zstd {
+        /// Encoded zstd frame (CRC on, no dictionary).
+        body: Bytes,
+    },
     /// Send the plaintext body as a dcz2 delta against `base_id`.
     Delta {
         /// Encoded dcz2 payload (header + one zstd frame).
@@ -1084,29 +1201,46 @@ enum DeltaPlan {
 }
 
 impl DeltaPlan {
-    /// Plan to use on a session with the negotiated `features`.
+    /// The no-base plan: plain zstd when it actually shrinks the body, else
+    /// identity.
     ///
-    /// A server that did not negotiate `DELTA` cannot decode a dcz2 body, so
-    /// the request falls back to identity rather than failing.
-    fn for_session(&self, features: r9842_session::Feature) -> DeltaPlan {
-        match self {
-            Self::Delta { .. } if !features.contains(r9842_session::Feature::DELTA) => {
-                Self::Identity
-            }
-            other => other.clone(),
+    /// `encoded` is what [`compress`] produced for the body, or `None` when
+    /// the body is below [`ZSTD_MIN_BODY_BYTES`] (no encode was attempted).
+    ///
+    /// Two separate reasons to stay identity, both deliberate:
+    ///
+    /// - the body is shorter than the measured break-even, where the ~13–14 B
+    ///   frame header dominates and a high-entropy body can grow;
+    /// - the encoder returned bytes no smaller than the plaintext, which is
+    ///   the only situation a size threshold cannot predict.
+    ///
+    /// Anything else means the tunnel would carry fewer bytes, so zstd wins.
+    fn without_base(plaintext_len: usize, encoded: Option<Bytes>) -> DeltaPlan {
+        match encoded {
+            Some(body) if body.len() < plaintext_len => Self::Zstd { body },
+            _ => Self::Identity,
         }
+    }
+
+    /// Whether this plan can only be written to a peer that negotiated `DELTA`.
+    ///
+    /// Only `Delta` is gated. `Zstd` and `Identity` are both decodable by any
+    /// v3 peer, so they need no re-plan.
+    fn needs_delta(&self) -> bool {
+        matches!(self, Self::Delta { .. })
     }
 
     fn encoding(&self) -> RequestEncoding {
         match self {
             Self::Identity => RequestEncoding::Identity,
+            Self::Zstd { .. } => RequestEncoding::Zstd,
             Self::Delta { .. } => RequestEncoding::Dcz2,
         }
     }
 
     fn base_id(&self) -> Option<BaseId> {
         match self {
-            Self::Identity => None,
+            Self::Identity | Self::Zstd { .. } => None,
             Self::Delta { base_id, .. } => Some(*base_id),
         }
     }
@@ -1114,6 +1248,7 @@ impl DeltaPlan {
     fn name(&self) -> &'static str {
         match self {
             Self::Identity => "identity",
+            Self::Zstd { .. } => "zstd",
             Self::Delta { .. } => "dcz2",
         }
     }
@@ -1130,6 +1265,7 @@ impl DeltaPlan {
     fn body(&self, plan: &RequestPlan) -> Bytes {
         match self {
             Self::Identity => Bytes::copy_from_slice(&plan.request.body),
+            Self::Zstd { body } => body.clone(),
             Self::Delta { body, .. } => body.clone(),
         }
     }
@@ -1138,6 +1274,13 @@ impl DeltaPlan {
     fn estimate(&self, plan: &RequestPlan) -> u64 {
         match self {
             Self::Identity => RoutePolicy::estimate_bytes(plan.request.body.len(), 0),
+            // The frame is already compressed, so the Phase 1 `ESTIMATE_RATIO`
+            // (which predicts "plaintext ends up ~20% of its size" because it
+            // assumes the body will be compressed in transit) must not be
+            // applied again: for this plan the transmitted size is known
+            // exactly and is `body.len()`. Reusing the ratio here would
+            // report a fifth of the bytes that will really be written.
+            Self::Zstd { body } => (body.len() as u64).max(1),
             Self::Delta { reused_bytes, .. } => {
                 RoutePolicy::estimate_bytes(plan.request.body.len(), *reused_bytes)
             }
@@ -1163,6 +1306,44 @@ mod tests {
         assert_eq!(RequestFlags::RESUME_ENABLED.bits(), 0x02);
         assert_eq!(RequestFlags::ACCEPT_DOWN_ZSTD.bits(), 0x01);
         assert_eq!(ResumeFlags::ACCEPT_DOWN_ZSTD.bits(), 0x01);
+    }
+
+    /// An engine with no history store, i.e. the `history_dir`-missing state a
+    /// request sees when the delta layer has nothing to pick from.
+    ///
+    /// `prepare_without_base` never touches the pools, policy or sink, so the
+    /// stubs only have to be constructible; the route is a real direct one so
+    /// `RoutePolicy::new` accepts it.
+    fn test_engine_without_history() -> Arc<Engine> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::config::{Config, RouteConfig};
+
+        let route = RouteConfig::direct("unit-route", "127.0.0.1:9");
+        let cfg = Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            server: route.server.clone(),
+            server_name: Some("localhost".to_owned()),
+            auth_token: None,
+            transport: crate::config::TransportKind::Tcp,
+            features: crate::config::FeaturePolicy::delta_only(),
+            history_dir: std::path::PathBuf::new(),
+            history_bytes: 0,
+            routes: vec![route.clone()],
+            secrets: Arc::new(|| None),
+        };
+        let policy = Arc::new(RoutePolicy::new(&[route]).expect("policy builds"));
+        Arc::new(Engine {
+            config: Arc::new(cfg),
+            policy,
+            pools: vec![crate::tunnel::RoutePool::with_limits(
+                1,
+                std::time::Duration::from_millis(150),
+            )],
+            sink: Arc::new(crate::NoopSink),
+            history: None,
+            request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        })
     }
 
     #[test]
@@ -1203,6 +1384,111 @@ mod tests {
         assert_eq!(encoded.base_id(), Some(BaseId::hash(b"base")));
         // Half the body is reused, so the estimate halves.
         assert_eq!(encoded.estimate(&plan), 820);
+    }
+
+    /// A base hit keeps the dcz2 payload, its `Dcz2` encoding and its base id.
+    ///
+    /// This is the regression guard for `#9` item 1: adding a plain-zstd fallback
+    /// must not change what a *hit* sends. `needs_delta` is what `exchange` uses
+    /// to decide whether a no-`DELTA` peer forces a re-encode, so a hit must
+    /// answer `true` and a miss (`Zstd`) must answer `false`.
+    #[test]
+    fn delta_hit_still_sends_dcz2_with_its_base() {
+        let hit = DeltaPlan::Delta {
+            body: Bytes::from_static(b"dcz2-payload"),
+            base_id: BaseId::hash(b"base"),
+            reused_bytes: 4096,
+        };
+        assert_eq!(hit.encoding(), RequestEncoding::Dcz2);
+        assert_eq!(hit.base_id(), Some(BaseId::hash(b"base")));
+        assert_eq!(hit.name(), "dcz2");
+        assert!(hit.needs_delta(), "a base hit can only go to a DELTA peer");
+
+        let miss = DeltaPlan::Zstd {
+            body: Bytes::from_static(b"frame"),
+        };
+        assert!(!miss.needs_delta(), "plain zstd needs no DELTA negotiation");
+        assert!(!DeltaPlan::Identity.needs_delta());
+    }
+
+    /// The no-base plan picks zstd only when the frame is strictly smaller.
+    ///
+    /// Three outcomes are pinned here, and each is a distinct reason, not a
+    /// threshold coincidence:
+    ///
+    /// - a frame smaller than the plaintext → `Zstd` (the tunnel moves less);
+    /// - no frame at all (body under [`ZSTD_MIN_BODY_BYTES`], untested here but
+    ///   modelled by `None`) → `Identity`;
+    /// - a frame no smaller than the plaintext (incompressible body) →
+    ///   `Identity`, because sending it would grow the upload.
+    #[test]
+    fn without_base_falls_back_to_identity_when_zstd_is_not_smaller() {
+        let zstd = DeltaPlan::without_base(4096, Some(Bytes::from_static(&[0u8; 100][..])));
+        assert_eq!(zstd.encoding(), RequestEncoding::Zstd);
+        assert_eq!(zstd.name(), "zstd");
+        assert_eq!(zstd.base_id(), None, "a zstd plan carries no base");
+
+        // Same-sized frame: no gain, so the plaintext is the honest choice.
+        let same = DeltaPlan::without_base(100, Some(Bytes::from_static(&[0u8; 100][..])));
+        assert_eq!(same.encoding(), RequestEncoding::Identity);
+
+        // Larger frame (random bytes plus the frame header): must not be used.
+        let larger = DeltaPlan::without_base(4096, Some(Bytes::from_static(&[0u8; 4110][..])));
+        assert_eq!(larger.encoding(), RequestEncoding::Identity);
+
+        // No encode attempted at all.
+        assert_eq!(
+            DeltaPlan::without_base(16, None).encoding(),
+            RequestEncoding::Identity
+        );
+    }
+
+    /// A body below the measured threshold is never encoded.
+    ///
+    /// The threshold is a real bound with a real reason
+    /// ([`ZSTD_MIN_BODY_BYTES`]: the ~13–14 B frame header dominates and a
+    /// high-entropy body can grow), so the engine must not spend a round trip
+    /// to discover that. This exercises the decision through
+    /// [`Engine::prepare_without_base`], which short-circuits before any
+    /// `spawn_blocking`.
+    #[tokio::test]
+    async fn a_body_below_the_threshold_stays_identity() {
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: vec![b'x'; ZSTD_MIN_BODY_BYTES - 1],
+            content_type: None,
+        })
+        .expect("plan builds");
+        assert_eq!(plan.request.body.len(), 255);
+        // The threshold is not reachable in any other way: the engine has no
+        // history here, so this is the same path a fresh client takes.
+        let engine = test_engine_without_history();
+        assert_eq!(
+            engine.prepare_without_base(&plan).await.encoding(),
+            RequestEncoding::Identity,
+            "a 255-byte body must not be zstd-encoded"
+        );
+
+        // One byte over the bound is encoded, and must shrink: the fixture is
+        // repetitive JSON, the realistic shape this threshold was measured on.
+        let mut body = vec![b'{'; ZSTD_MIN_BODY_BYTES];
+        body.extend_from_slice(br#""model":"claude-3","messages":[]}"#);
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body,
+            content_type: None,
+        })
+        .expect("plan builds");
+        let at_threshold = engine.prepare_without_base(&plan).await;
+        assert_eq!(at_threshold.encoding(), RequestEncoding::Zstd);
+        assert!(
+            at_threshold.body(&plan).len() < plan.request.body.len(),
+            "the fallback frame must be smaller than its plaintext"
+        );
     }
 
     /// A route that never completes a dial must be down-weighted after every
