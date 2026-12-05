@@ -167,7 +167,9 @@ POST /v1/messages  Authorization: Bearer sk-invalid-8b9baa6
 
 ### 当前版本
 
-`8b9baa6`（`binary_sha256` 前缀 `98203609`），2026-12-05 19:46 部署。
+`27f7b89`（`binary_sha256` 前缀 `3a4e0193`），2026-12-05 22:23 部署；`.prev` 是上一版 `8b9baa6`（`98203609`）。
+
+这一版修的是**读窗口被钉住**：`hyper` 的 `read_mem` 返回的是连接读窗口的一片视图，一个 139 B 的 SSE 帧就能钉住整块 8 KiB 窗口，且父缓冲不再是唯一所有者、每次 read 都重新分配。修法是进入保留区（`chunks`）的 chunk 必须是唯一所有者且容量恰等于长度，共享的做一次 payload 大小的 memcpy；流式缓冲不复制、立即释放。`--idem-dir off` 路径的压测从 **260.6 MB 峰值降到 30.3 MB**（稳态 21.6 MB，末段斜率 −0.12 MB/min）。
 
 ### 回滚：一条命令
 
