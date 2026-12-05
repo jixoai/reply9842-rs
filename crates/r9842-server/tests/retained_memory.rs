@@ -48,13 +48,18 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
 
 /// Serialises the tests in this file; see the module docs.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// A `tokio::sync::Mutex`, not `std::sync::Mutex`: the guard has to be held
+/// for the *whole* test body (the allocator counter it protects is
+/// process-wide), and that body is full of awaits. A `std` guard held across
+/// an await is exactly what `clippy::await_holding_lock` forbids — and here
+/// the forbid is right, because the test would otherwise be showing a pattern
+/// the server must never use. An async mutex is the honest representation:
+/// waiting for it yields, and holding it across an await is its contract.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    match SERIAL.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
 }
 
 unsafe impl GlobalAlloc for TrackingAlloc {
@@ -132,7 +137,7 @@ fn idem_in(dir: &std::path::Path) -> Arc<IdemStore> {
 /// buffer, not this process's heap.
 #[tokio::test]
 async fn a_retained_response_with_a_stalled_client_does_not_hold_its_body() {
-    let _serial = serial();
+    let _serial = serial().await;
     const BODY: usize = 32 * 1024 * 1024;
     let idem_dir = tempfile::tempdir().expect("idem dir");
     let idem = idem_in(idem_dir.path());
@@ -193,7 +198,7 @@ async fn a_retained_response_with_a_stalled_client_does_not_hold_its_body() {
 /// accident. Only a non-zero offset proves the cursor really is a byte offset.
 #[tokio::test]
 async fn a_retained_response_over_the_old_ram_budget_is_still_resumable() {
-    let _serial = serial();
+    let _serial = serial().await;
     const BODY: usize = 16 * 1024 * 1024;
     const FROM: u64 = 8 * 1024 * 1024;
     // Deliberately far above the old 8 MiB RAM reservation.
@@ -264,7 +269,7 @@ async fn a_retained_response_over_the_old_ram_budget_is_still_resumable() {
 /// — where no fixture noise exists.
 #[tokio::test]
 async fn ten_large_retained_bodies_live_on_disk() {
-    let _serial = serial();
+    let _serial = serial().await;
     const ENTRY: usize = 4 * 1024 * 1024;
     const COUNT: usize = 10;
     let idem_dir = tempfile::tempdir().expect("idem dir");
@@ -334,7 +339,7 @@ async fn ten_large_retained_bodies_live_on_disk() {
 /// ceiling rather than the disk budget.
 #[tokio::test]
 async fn without_a_region_a_retained_response_is_resumable_from_memory() {
-    let _serial = serial();
+    let _serial = serial().await;
     const BODY: usize = 2 * 1024 * 1024;
     let expected = pattern(BODY);
     let fixture = start_fixture_full(
@@ -384,7 +389,7 @@ async fn without_a_region_a_retained_response_is_resumable_from_memory() {
 /// of the whole body, or a full-body copy on the resume path.
 #[tokio::test]
 async fn a_disk_resume_is_not_pathologically_slower_than_a_memory_resume() {
-    let _serial = serial();
+    let _serial = serial().await;
     const BODY: usize = 8 * 1024 * 1024;
     const FROM: u64 = 1024;
     let expected = pattern(BODY);

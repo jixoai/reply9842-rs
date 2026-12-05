@@ -984,7 +984,9 @@ mod tests {
     async fn a_release_advances_the_change_watch() {
         let buffer = BufferState::streaming();
         buffer.push(chunk(1024 * 1024, 5));
-        let mut changed = buffer.subscribe();
+        // `Receiver::has_changed` takes `&self`; the receiver is the evidence
+        // the watch advanced, never updated by this test.
+        let changed = buffer.subscribe();
         {
             let inner = buffer.lock();
             assert_eq!(inner.unread, 1024 * 1024);
@@ -1176,7 +1178,9 @@ mod tests {
         for index in 0..COUNT {
             let path = dir.path().join(format!("{index}.part"));
             let spill = std::sync::Arc::new(crate::spill::create_part(path).expect("create"));
-            spill.append(&vec![0u8; 16]).expect("append");
+            // The 16 bytes are never read: this test only cares that the store
+            // holds a spilled entry per insert, so a temporary array is enough.
+            spill.append(&[0u8; 16]).expect("append");
             let buffer = std::sync::Arc::new(BufferState::spilled(std::sync::Arc::clone(&spill)));
             buffer.publish_spilled(ENTRY_LEN);
             let mut key = [1u8; 32];
@@ -1239,7 +1243,13 @@ mod tests {
             peak <= crate::options::MEMORY_BUDGET_BYTES,
             "the derived peak must fit the target without the disk reservation: {peak}"
         );
-        assert!(
+        // Compile-time, like the two gates above: this is a relation between
+        // two constants, so a build that ships a smaller disk reservation must
+        // fail to compile rather than fail at test time. It pins the premise
+        // of the runtime check above — the disk budget is as large as the whole
+        // process target, which is why a peak that fits *while holding it* can
+        // only be one that leaves it out.
+        const _: () = assert!(
             crate::options::DEFAULT_RESUME_BUDGET_BYTES >= crate::options::MEMORY_BUDGET_BYTES,
             "the disk reservation must be at least as large as the process target for \
              the check above to be conclusive"
