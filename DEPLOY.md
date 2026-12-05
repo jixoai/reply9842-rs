@@ -163,10 +163,32 @@ alone.) `the_worst_case_is_far_above_the_target` asserts that figure, on
 purpose: it passes today and is meant to fail the day someone adds admission
 control, at which point this section — not the test — is what gets rewritten.
 
-The measured W4 runs in `docs/benchmarks/rust-w4-2026-12-05.md` landed at
-55–71 MB, which is consistent with the single-request model *only because that
-workload used 1 MiB bodies*. A deployment that accepts large bodies must
-either keep `-max-conns` small or wait for an in-flight byte budget to land.
+What the current build measures on 1 MiB bodies sits well under that ceiling:
+**30.3 MB** peak and **21.5 MB** plateau median (t≥85) on the memory-retention
+path (`--idem-dir off`, 120 s; Round 4, "Measured: the same cell, 260.6 MB →
+30.3 MB", in `docs/benchmarks/rust-w4-2026-12-05.md`), and **16.3 and 22.6 MB**
+across the two runs of the production configuration (`idem on`, `-idem-dir`,
+300 s) — the `jixoai/reply9842-rs#7` comment that reports the full-load cells
+with tail slope 0.00. §2 carries both readings in full; they appear here only
+as readings, never as bounds, and the distinction is load-bearing: the
+benchmark warns against carrying 30.3 MB into a claim about the deployed
+`-idem-dir on` server.
+
+Round 1's 55.1–71.4 MB band is not a third data point for the current build.
+The same record calls that band an artifact, under "Runtime, memory and disk:
+memory retention is unbounded when bodies are unique" — "an artifact of the
+7-distinct-body generator": `DiskHistory::remember` and the Go `Finder` dedupe
+by content hash, so seven bodies filled the budget once and the trailer only
+looked stable. Round 1 predates both fixes, and the generator's dedupe hid the
+growth those fixes addressed.
+
+None of those readings makes the single-request model a process bound, because
+**all of them used 1 MiB bodies**. The same `#7` comment measured 8 MiB request
+bodies: **95.0 MB peak / 53.5 MB plateau mean** on the disk path (cell C), and
+**6.1 MB peak / 5.9 MB plateau mean** at `conc 1` (cell G, memory path). The
+issue attributes that plateau to request plaintext (`并发 × 8 MiB`), not to
+retention. So a deployment that accepts large bodies must either keep
+`-max-conns` small or wait for an in-flight byte budget to land.
 
 **NOT READY:** an admission-control budget on total in-flight plaintext.
 Until it exists, size `-max-conns` against the largest body you expect, not
