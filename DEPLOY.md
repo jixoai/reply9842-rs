@@ -96,8 +96,9 @@ peak is 16.3 / 22.6 MB with tail slope 0.00 — `jixoai/reply9842-rs#7`.
 The flag is what makes the disk region real: `RESUME` can attach to a retained
 response across a restart, whereas the memory path loses it, and the region is
 a file you can audit and delete. Long-run evidence is still thin: the disk path
-has one 2.78 h run and the memory path one 35.8 min run, and the second of those
-ended in an `oom-kill` — see the next section and "Before production", item 1.
+has one 3.025 h run that completed normally and the memory path one 35.8 min
+run, and the second of those ended in an `oom-kill` — see the next section and
+"Before production", item 1.
 
 ### The second reason, and it is not the bug: page cache shares the cgroup
 
@@ -123,9 +124,30 @@ of the 3 h run reported in `jixoai/reply9842-rs#7`, from each cell's own
 | `-idem-dir` | **on** (disk) | **off** (RAM) |
 | cgroup | `--memory 64m` (67,108,864 B) | same |
 | load | 1 MiB body, `--conc 10`, SSE 64 KiB/req | same |
-| how long it ran | **10,007 s ≈ 2.78 h, still running at the last sample** (plan window closed, not an interruption) | **killed by the kernel at 35.8 min** |
-| requests | **17,549, all 200** | 7,714 at 200, then **923,856 at 502** |
+| how long it ran | **10,890 s ≈ 3.025 h, ran the full 3 h and completed normally** (`cell main complete; containers removed`) | **killed by the kernel at 35.8 min** |
+| requests | **19,100, all 200** | 7,714 at 200, then **923,856 at 502** |
 | OOM | `failcnt=0`, `under_oom=0` | **`Killed process 13920 (r9842-server)`** |
+
+`main`'s RSS in 30 min segments (least squares, MB/min; full 10,890 s run,
+`main`'s `sample.csv`, n=10,880):
+
+| window | n | min | max | mean | slope |
+|---|---|---|---|---|---|
+| 0–30m | 1,799 | 4.074 | 15.453 | 14.189 | +0.04465 |
+| 30–60m | 1,797 | 12.480 | 16.961 | 14.736 | +0.02792 |
+| 60–90m | 1,798 | 15.949 | 18.297 | 17.872 | +0.04912 |
+| 90–120m | 1,798 | 18.180 | 18.996 | 18.866 | +0.00582 |
+| **120–150m** | 1,799 | 18.887 | 18.891 | **18.887** | **−0.00002** |
+| 150–180m | 1,799 | 18.570 | 18.887 | 18.720 | −0.01545 |
+| 180–182.5m | 90 | 18.570 | 18.863 | 18.844 | +0.07276 |
+
+The 120–150m segment moves **0.004 MB in 30 minutes** with a slope of
+−0.00002 MB/min: not a slow climb, but no change at all. Trailing windows,
+measured back from the end of the 10,890 s run rather than on the 30 min
+boundaries above: last 30 min median 18.793 (slope −0.01252), last 60 min
+median 18.887 (−0.00578), last 120 min median 18.887 (+0.00776 — that window
+still contains the tail of the warm-up rise, so it is not the flat one to
+quote).
 
 `control`'s `dmesg`:
 
@@ -166,9 +188,10 @@ the process**, and when that total is at the ceiling the kernel's answer is a
 
 ```
 first sample 4.074 MB   peak 18.996 MB
-MB/min by 30 min segment: 0-30m +0.0447 | 60-90m +0.0491 | 90-120m +0.0058
-                          120-150m -0.00002 | last 60min -0.00134
-RSS constant at 18.887 MB from t=7200 (fluctuation ±0.004)
+MB/min by 30 min segment: 0-30m +0.04465 | 60-90m +0.04912 | 90-120m +0.00582
+                          120-150m -0.00002 | 150-180m -0.01545
+last 30min -0.01252 | last 60min -0.00578 | last 120min +0.00776
+RSS flat across 120-150m: min 18.887 max 18.891 (spread 0.004 MB)
 ```
 
 `main` ran the same load under the same 64 MB ceiling and logged `failcnt=0`,
@@ -421,18 +444,19 @@ The list above is the honest one; here it is in one place.
    What is *not* established is steady state: the post-fix memory path has
    been measured for 120 s only (and separately, a 35.8 min run that ended in
    an `oom-kill`, see the note below), and the production path for 300 s and
-   2.78 h. A 3 h run at this load shape is still outstanding — `main` stopped at
-   10,007 s because the plan window closed, not because it had proved anything
-   past that — and 300 s of flat slope does not prove 3 h of it. Until that
-   lands, deploy with `-idem-dir` rather than running the memory path and
+   3.025 h. A 3 h run at this load shape has now landed — `main` ran the full
+   10,890 s and completed normally (`cell main complete; containers removed`),
+   with `failcnt=0` — but 300 s of flat slope in production does not
+   substitute for that one containerised run. Until the memory path has its
+   own long run, deploy with `-idem-dir` rather than running the memory path and
    calling it 64 MB.
    **The long memory-path run is negative for a different reason:** §2's
    `control` cell held a flat 23.96 MB RSS and was still `oom-killed` at
    35.8 min under `--memory 64m`, because page cache and dirty writeback share
    the cgroup with the process. That is not this defect returning; it is the
    memory path's 64 MB cgroup budget being insufficient regardless of the fix.
-   The disk path's 2.78 h run (§2's `main` cell) is `failcnt=0`, but it is one
-   run at one body size.
+   The disk path's 3.025 h run (§2's `main` cell) is `failcnt=0` and
+   completed normally, but it is one run at one body size.
 2. **In-flight plaintext has no global budget.** §4:
    `ServerOptions::worst_case_composition()` is **1044 MiB** at the defaults
    (`1,094,713,344` bytes, 16.3× the target), not the 52 MiB the
