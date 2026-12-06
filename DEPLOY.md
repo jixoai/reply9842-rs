@@ -146,8 +146,8 @@ The 120–150m segment moves **0.004 MB in 30 minutes** with a slope of
 measured back from the end of the 10,890 s run rather than on the 30 min
 boundaries above: last 30 min median 18.793 (slope −0.01252), last 60 min
 median 18.887 (−0.00578), last 120 min median 18.887 (+0.00776 — that window
-still contains the tail of the warm-up rise, so it is not the flat one to
-quote).
+still contains the tail of the idem-index fill described below, so it is not
+the flat one to quote).
 
 `control`'s `dmesg`:
 
@@ -187,12 +187,45 @@ the process**, and when that total is at the ceiling the kernel's answer is a
 `main` at steady state, for contrast (`main`'s `sample.csv`):
 
 ```
-first sample 4.074 MB   peak 18.996 MB
+first sample 4.074 MB   peak 18.996 MB (t=5509.7)
 MB/min by 30 min segment: 0-30m +0.04465 | 60-90m +0.04912 | 90-120m +0.00582
                           120-150m -0.00002 | 150-180m -0.01545
 last 30min -0.01252 | last 60min -0.00578 | last 120min +0.00776
 RSS flat across 120-150m: min 18.887 max 18.891 (spread 0.004 MB)
 ```
+
+The peak above is a 1 Hz point sample, so a spike between two ticks would not
+appear in it. `VmHWM` closes that gap: it is the kernel's cumulative
+high-water mark, so any reading is a floor on the true peak, and the highest
+reading ever taken is the peak up to that moment. Across the whole 10,890 s
+run, `main`'s `VmHWM` never read above 19.00 MB.
+
+```
+$ grep "main hwm" vmhwm.log | grep -oE "hwm_kb=[0-9]+" | sort | uniq -c | sort -rn
+    358 hwm_kb=19452      ← 19,452 KB = 19.00 MB, the value seen most often
+     94 hwm_kb=18736
+     87 hwm_kb=16588
+     29 hwm_kb=16920
+```
+
+`19,452 KB` and `18.9961 MB` are the same value (19,452 / 1024 = 18.9961).
+**From start to finish the process never exceeded 19.00 MB**: the 1 Hz sampling
+has a blind spot, the high-water mark does not, and the two agree.
+
+**What the rise is, mechanically: the idem index filling — not a warm-up.** The
+`-idem-mb 512` budget reaches a steady state of **8,192** entries
+(`idem/*.meta` counted at the end of the run), each costing ≈504 B of resident
+index:
+
+```
+8,192 × 504 B ≈ 3.94 MB
+```
+
+From **15.17 MB at t≈1600** to **18.996 MB at t=5509.7** is **+3.83 MB**, the
+same magnitude — that is the index filling up. Once the budget filled, eviction
+began and the entry count was pinned, so the fill stopped: 90–120m is already
+down to +0.00582 MB/min and 120–150m reads 18.887 at −0.00002. Bounded by the
+budget — not a start-up transient, not a leak.
 
 `main` ran the same load under the same 64 MB ceiling and logged `failcnt=0`,
 `under_oom=0` for the whole run: the kernel never had to kill it there. Both
