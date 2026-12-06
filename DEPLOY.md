@@ -125,7 +125,7 @@ of the 3 h run reported in `jixoai/reply9842-rs#7`, from each cell's own
 | cgroup | `--memory 64m` (67,108,864 B) | same |
 | load | 1 MiB body, `--conc 10`, SSE 64 KiB/req | same |
 | how long it ran | **10,890 s ≈ 3.025 h, ran the full 3 h and completed normally** (`cell main complete; containers removed`) | **killed by the kernel at 35.8 min** |
-| requests | **19,100, all 200** | 7,714 at 200, then **923,856 at 502** |
+| requests | **19,100, all 200** | 3,857 at 200, then **923,856 at 502** |
 | OOM | `failcnt=0`, `under_oom=0` | **`Killed process 13920 (r9842-server)`** |
 
 `main`'s RSS in 30 min segments (least squares, MB/min; full 10,890 s run,
