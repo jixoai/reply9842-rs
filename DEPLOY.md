@@ -95,8 +95,97 @@ peak is 16.3 / 22.6 MB with tail slope 0.00 — `jixoai/reply9842-rs#7`.
 **Set `-idem-dir` anyway** — this recommendation does not depend on the bug.
 The flag is what makes the disk region real: `RESUME` can attach to a retained
 response across a restart, whereas the memory path loses it, and the region is
-a file you can audit and delete. Long-run evidence is still thin on both paths
-(see "Before production", item 1).
+a file you can audit and delete. Long-run evidence is still thin: the disk path
+has one 2.78 h run and the memory path one 35.8 min run, and the second of those
+ended in an `oom-kill` — see the next section and "Before production", item 1.
+
+### The second reason, and it is not the bug: page cache shares the cgroup
+
+The recommendation above is about durability. There is a **separate, unrelated**
+reason the flag is mandatory under a 64 MB limit, and it is stronger: on the
+memory path the kernel kills the process. This is **not** the 403.3 MiB defect
+carrying on after its fix. The `control` cell's RSS was flat at 23.96 MB, which
+is what the *fixed* memory path looks like — the pre-fix build climbed past
+400 MB in 120 s, so it could not have held 23.96 MB for 35 minutes. The
+mechanism here is a property of the container rather than of the retention code:
+everything a process touches is charged to the same cgroup, so the page cache
+of `dicts/` competes with the process's own anonymous pages for one 64 MB
+allowance.
+
+**The controlled experiment.** Same host, same load, same cgroup; only the
+flag differed. 1 MiB bodies, `--conc 10`, 64 KiB SSE per request, `--memory 64m`
+(67,108,864 B hard limit in both cells). Source: the `main` and `control` cells
+of the 3 h run reported in `jixoai/reply9842-rs#7`, from each cell's own
+`sample.csv`, `dmesg` and `run.log`.
+
+| | `main` cell | `control` cell |
+|---|---|---|
+| `-idem-dir` | **on** (disk) | **off** (RAM) |
+| cgroup | `--memory 64m` (67,108,864 B) | same |
+| load | 1 MiB body, `--conc 10`, SSE 64 KiB/req | same |
+| how long it ran | **10,007 s ≈ 2.78 h, still running at the last sample** (plan window closed, not an interruption) | **killed by the kernel at 35.8 min** |
+| requests | **17,549, all 200** | 7,714 at 200, then **923,856 at 502** |
+| OOM | `failcnt=0`, `under_oom=0` | **`Killed process 13920 (r9842-server)`** |
+
+`control`'s `dmesg`:
+
+```
+tokio-rt-worker invoked oom-killer: gfp_mask=0x6000c0(GFP_KERNEL), nodemask=(null), order=0, oom_score_adj=0
+[  pid  ]  uid  tgid total_vm  rss pgtables_bytes swapents oom_score_adj name
+Killed process 13920 (r9842-server) total-vm:412828kB, anon-rss:22128kB, file-rss:2940kB, shmem-rss:0kB
+```
+
+pid 13920 is `control`'s server — its `run.log` records
+`server container pid=13920`. Started 22:58:21 UTC, died 23:34:10 UTC:
+**t = 2,149 s = 35.8 min**. The 923,856 is a client retry storm after the
+server vanished, not 923,856 distinct failures.
+
+**The mechanism, at 1 Hz right before the kill** (`control`'s `sample.csv`):
+
+```
+t=2091  rss=23.96MB  cg=63.9MB  cache=42.5MB  dirty=20.1MB
+t=2100  rss=23.96MB  cg=63.9MB  cache=42.5MB  dirty=29.9MB
+t=2151  rss=23.96MB  cg=64.0MB  cache=42.6MB  dirty=39.8MB
+```
+
+**`rss` is 23.96 MB at t=2091, at t=2100 and at t=2151 — not one byte of growth.**
+`cg` sits pinned at 63.9–64.0 MB of the 64 MB limit the whole time, and the kernel
+killed it with `anon-rss` at 22.1 MB. So the kill was not driven by the process's
+own anonymous memory: something charged to the same cgroup, outside RSS, held the
+remaining ~40 MB. `dicts/` holds 257 MB of bodies whose page cache is charged to
+this cgroup, and on the memory path the retention reservation also sits in RAM
+(`resume 64 MB of RAM (clamped, no -idem-dir)`) instead of being written to disk.
+The `dirty` column is the tell: it climbs 20.1 → 29.9 → 39.8 MB across the last
+60 s while both `rss` and `cache` hold still, so the charge being added on top of
+the process was writeback that could not be dropped, and `cg` had no headroom left
+to absorb it. **Page cache and dirty pages are counted against the same 64 MB as
+the process**, and when that total is at the ceiling the kernel's answer is a
+`oom-kill`, not a page-cache eviction.
+
+`main` at steady state, for contrast (`main`'s `sample.csv`):
+
+```
+first sample 4.074 MB   peak 18.996 MB
+MB/min by 30 min segment: 0-30m +0.0447 | 60-90m +0.0491 | 90-120m +0.0058
+                          120-150m -0.00002 | last 60min -0.00134
+RSS constant at 18.887 MB from t=7200 (fluctuation ±0.004)
+```
+
+`main` ran the same load under the same 64 MB ceiling and logged `failcnt=0`,
+`under_oom=0` for the whole run: the kernel never had to kill it there. Both
+cells filled the cgroup; only one had a process that could not give the pages
+back. In `main` the retained bytes went to the idem region on disk, so what the
+cgroup was holding was reclaimable file cache — which is exactly what the flag
+buys, and it is not a statement about the retention code being buggy.
+
+**What this means for deployment.** Setting `-idem-dir` does not make the
+64 MB limit generous — it takes the retention reservation out of the process's
+own anonymous memory and puts the retained bytes in a file the kernel can
+reclaim, which is why one cell logged `failcnt=0` and the other was killed.
+**A 64 MB cgroup is not enough for the memory retention path**, even on the fixed
+build with a flat 23.96 MB RSS. Pass `-idem-dir`; or size the container above
+the limit you actually intend the process to honour, and accept that "64 MB"
+then means page cache included rather than RSS.
 
 Without it the server cannot spool a retained response, so retention falls
 back to holding the body in RAM and the startup banner says so:
@@ -318,7 +407,8 @@ The client side of that swap is `r9842` (the CLI) or the nsh GUI app in
 
 The list above is the honest one; here it is in one place.
 
-1. **The memory-only retention path is fixed, but not yet verified long-run.**
+1. **The memory-only retention path's leak is fixed; the memory path is still
+   not deployable under a 64 MB cgroup.**
    §2: without `-idem-dir` the pre-fix peak was **403.3 MiB and still rising**
    at the end of a 120 s run, against 33.0 MiB with the flag. That growth is
    **diagnosed and fixed** — `8b9baa6` made the retention path account for
@@ -329,10 +419,20 @@ The list above is the honest one; here it is in one place.
    **30.3 MB peak, 21.5 MB plateau median (t≥85), +0.87 MB/min tail slope**;
    in production (`idem on`, 300 s) **16.3 / 22.6 MB peak with slope 0.00**.
    What is *not* established is steady state: the post-fix memory path has
-   been measured for 120 s only, and the production path for 300 s only — a
-   3 h run is still outstanding on both, and 300 s of flat slope does not
-   prove 3 h of it. Until those land, deploy with `-idem-dir` rather than
-   running the memory path and calling it 64 MB.
+   been measured for 120 s only (and separately, a 35.8 min run that ended in
+   an `oom-kill`, see the note below), and the production path for 300 s and
+   2.78 h. A 3 h run at this load shape is still outstanding — `main` stopped at
+   10,007 s because the plan window closed, not because it had proved anything
+   past that — and 300 s of flat slope does not prove 3 h of it. Until that
+   lands, deploy with `-idem-dir` rather than running the memory path and
+   calling it 64 MB.
+   **The long memory-path run is negative for a different reason:** §2's
+   `control` cell held a flat 23.96 MB RSS and was still `oom-killed` at
+   35.8 min under `--memory 64m`, because page cache and dirty writeback share
+   the cgroup with the process. That is not this defect returning; it is the
+   memory path's 64 MB cgroup budget being insufficient regardless of the fix.
+   The disk path's 2.78 h run (§2's `main` cell) is `failcnt=0`, but it is one
+   run at one body size.
 2. **In-flight plaintext has no global budget.** §4:
    `ServerOptions::worst_case_composition()` is **1044 MiB** at the defaults
    (`1,094,713,344` bytes, 16.3× the target), not the 52 MiB the
