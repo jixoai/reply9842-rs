@@ -71,9 +71,19 @@ pub struct RouteSpec {
     kind: String,
     /// Tunnel `host:port` this route dials.
     server: String,
-    /// Proxy URL (`http://127.0.0.1:7890`); a proxy route without one will
+    /// TLS SNI (and certificate name) to present, when it differs from
+    /// `server`'s host. The SSH-tunnelled deployment needs exactly this:
+    /// `server` is `127.0.0.1:28445` but the certificate is issued to
+    /// `magpie.aiweb.xin`, and the kernel's default SNI would be `127.0.0.1`
+    /// (which no server answers). Empty or absent means "the host part of
+    /// `server`", the kernel's own default.
+    server_name: Option<String>,
+    /// Proxy URL (`http://127.0.0.1:17890`); a proxy route without one will
     /// fail to dial, and that failure is counted.
     proxy: Option<String>,
+    /// Skip certificate verification; absent means verify. Only the
+    /// self-signed/loopback-tunnel deployments need `true`.
+    insecure: Option<bool>,
     /// Whether the kernel may select it; absent means enabled, as `Route` in
     /// the Go GUI defaults it.
     enabled: Option<bool>,
@@ -83,6 +93,12 @@ impl RouteSpec {
     /// The kernel's route, or `None` when the spec cannot be one: `spawn`
     /// then reports the configuration failure instead of starting, which the
     /// panel shows as a failed start with its message.
+    ///
+    /// `server_name` and `insecure` are copied into the kernel route rather
+    /// than left at `RouteConfig`'s defaults: a route to a *loopback* address
+    /// whose certificate belongs to another name cannot be dialled with the
+    /// default SNI, and the panel would then be showing a route that looks
+    /// enabled and can never succeed.
     fn to_route(&self) -> Option<RouteConfig> {
         if self.id.is_empty() || self.server.is_empty() {
             return None;
@@ -93,6 +109,8 @@ impl RouteSpec {
         } else {
             RouteConfig::direct(self.id.clone(), self.server.clone())
         };
+        route.server_name = self.server_name.clone().filter(|name| !name.is_empty());
+        route.insecure = self.insecure.unwrap_or(false);
         route.enabled = self.enabled.unwrap_or(true);
         if route.enabled {
             Some(route)
@@ -164,6 +182,14 @@ struct Counters {
     failed: u64,
     up_raw: u64,
     down_raw: u64,
+    /// The last failed request, as the kernel described it: its route and its
+    /// `Record::err`. This is the only thing on the panel that can explain a
+    /// request that came back as a 502 — the counters say *that* it failed,
+    /// this says *why* (`tls handshake eof`, `no route could reach …`).
+    ///
+    /// Empty when no request has failed yet, which is distinct from "failed
+    /// with no message".
+    last_failure: Option<(String, String)>,
     routes: HashMap<String, RouteCounters>,
 }
 
@@ -225,6 +251,7 @@ impl Accumulator {
             }
             Event::Failed { record } => {
                 state.failed = state.failed.saturating_add(1);
+                state.last_failure = Some((record.route.clone(), record.err.clone()));
                 let row = state.routes.entry(record.route.clone()).or_default();
                 row.failed = row.failed.saturating_add(1);
             }
@@ -266,6 +293,11 @@ static LAST: Mutex<Option<Weak<Accumulator>>> = Mutex::new(None);
 /// The `RoutePolicy` of the most recently started `Listener`, for the test
 /// recorder's `sample` method. Weak, same reason as `LAST`.
 static LAST_POLICY: Mutex<Option<Weak<RoutePolicy>>> = Mutex::new(None);
+/// The `RouteConfig`s of the most recently started `Listener`, cloned once at
+/// construction, for the test recorder's `routes` method. The same objects the
+/// kernel runs with, so a test asserts what *reached* the kernel rather than
+/// what the app meant to send.
+static LAST_ROUTES: Mutex<Option<Vec<RouteConfig>>> = Mutex::new(None);
 static FAKE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Feeds the live accumulator from `app.fake(...)` in headless tests.
@@ -275,6 +307,58 @@ impl nsh_core::fake::Fake for Recorder {
     fn install(&self) {}
 
     fn call(&self, method: &str, args: &[nsh_core::JsonValue]) -> Result<nsh_core::JsonValue, String> {
+        // `routes`: what the kernel was actually configured with, one object
+        // per route — `{ id, server, sni, insecure, enabled, proxy }`. No route
+        // id argument: the point is the whole configuration, so a test can
+        // check that every field the app set arrived under its JS name.
+        //
+        // This is the assertion a screen cannot make. `toSpec` once spelled
+        // `server_name` where the `JsObject` derive expects `serverName`; the
+        // key was ignored, the SNI defaulted to the loopback host, and every
+        // request failed its TLS handshake (a `502` from a route that looked
+        // right on screen). Reading the kernel's own routes catches that class
+        // of mistake where the panel cannot.
+        if method == "routes" {
+            let routes = LAST_ROUTES
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .ok_or_else(|| "no Listener is running".to_owned())?;
+            let rows: Vec<nsh_core::JsonValue> = routes
+                .iter()
+                .map(|route| {
+                    // The fake's answer is JSON. Keys are inserted in a fixed
+                    // order so the answer is one shape, and a direct route's
+                    // proxy is `null` rather than `""`: "no proxy" and "an
+                    // empty proxy" are different configurations.
+                    let proxy = match &route.target {
+                        r9842_client::RouteTarget::Proxy { proxy } => {
+                            nsh_core::JsonValue::String(proxy.clone())
+                        }
+                        r9842_client::RouteTarget::Direct { .. } => nsh_core::JsonValue::Null,
+                    };
+                    nsh_core::JsonValue::Object(
+                        [
+                            ("id", nsh_core::JsonValue::String(route.id.clone())),
+                            ("server", nsh_core::JsonValue::String(route.server.clone())),
+                            (
+                                "sni",
+                                nsh_core::JsonValue::String(
+                                    route.sni().unwrap_or_default(),
+                                ),
+                            ),
+                            ("insecure", nsh_core::JsonValue::Bool(route.insecure)),
+                            ("enabled", nsh_core::JsonValue::Bool(route.enabled)),
+                            ("proxy", proxy),
+                        ]
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                    )
+                })
+                .collect();
+            return Ok(nsh_core::JsonValue::Array(rows));
+        }
         let accumulator = LAST
             .lock()
             .ok()
@@ -404,6 +488,14 @@ impl RouteQuality {
 pub struct Listener {
     handle: Mutex<Option<ClientHandle>>,
     started: Instant,
+    /// The local address every start asks for. `127.0.0.1:0` unless the
+    /// constructor was given a port, in which case that port is the app's
+    /// fixed address, so an ordinary client can be pointed at the GUI once
+    /// instead of re-reading a port the OS picked.
+    listen: std::net::SocketAddr,
+    /// Whether the running listener had to take an ephemeral port because the
+    /// requested one was taken. Cleared on every start, set by `ensure`.
+    fallback: Mutex<bool>,
     /// How many times the kernel refused or the socket failed, so the panel
     /// can tell "not started yet" apart from "started and failed".
     failures: AtomicU64,
@@ -426,16 +518,25 @@ pub struct Listener {
 
 #[class]
 impl Listener {
-    /// Starts the client on `localhost:0` and returns once the socket is bound.
+    /// Starts the client on `127.0.0.1:port` and returns once the socket is
+    /// bound.
     ///
-    /// The OS picks the port: the panel shows the port the kernel actually
-    /// bound, which is why `:0` is safe here. `routes` are the panel's route
-    /// definitions; without them the kernel synthesizes one `"default"` route
-    /// and every event would land there. A bind or configuration failure is
-    /// not thrown: the object records it (`failures` and `error`) and reports
-    /// no address, so the panel can show the failure as a failure instead of
-    /// disappearing. Dropping the object shuts the client down.
-    pub fn new(routes: Option<Vec<RouteSpec>>) -> Self {
+    /// `port` absent or `0` lets the OS pick, which is why the panel reads
+    /// `port` rather than remembering one. A real port makes this listener
+    /// **findable**: a client that has to point at a number can be pointed at
+    /// this app instead of at whatever ephemeral port it happened to get.
+    ///
+    /// A port already in use is not a panic and not a failed start: the
+    /// requested port is tried, and if another process holds it this listener
+    /// starts on an ephemeral one and reports that through `port_fallback`. A
+    /// second instance of the app is a real case, and refusing to start would
+    /// be a worse answer than starting somewhere and saying where — as long as
+    /// it says so, which `port_fallback` is for.
+    ///
+    /// `routes` are the panel's route definitions; without them the kernel
+    /// synthesizes one `"default"` route and every event would land there.
+    /// Dropping the object shuts the client down.
+    pub fn new(routes: Option<Vec<RouteSpec>>, port: Option<u16>) -> Self {
         let started = Instant::now();
         let specs = routes.unwrap_or_default();
         let routes: Vec<RouteConfig> = specs.iter().filter_map(RouteSpec::to_route).collect();
@@ -444,9 +545,14 @@ impl Listener {
         if let Ok(mut last) = LAST.lock() {
             *last = Some(Arc::downgrade(&stats));
         }
+        if let Ok(mut last) = LAST_ROUTES.lock() {
+            *last = Some(routes.clone());
+        }
         let listener = Self {
             handle: Mutex::new(None),
             started,
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(0))),
+            fallback: Mutex::new(false),
             failures: AtomicU64::new(0),
             error: Mutex::new(None),
             routes,
@@ -468,7 +574,11 @@ impl Listener {
     pub fn address(&self) -> String {
         match self.port() {
             0 => String::new(),
-            port => format!("{}{port}", self.host()),
+            // The colon was missing before this: `host()` is `127.0.0.1` and
+            // the format glued the port on as `127.0.0.155402`. The getter had
+            // no caller in the panel, so nothing caught it until a test read
+            // the value.
+            port => format!("{}:{port}", self.host()),
         }
     }
 
@@ -507,6 +617,29 @@ impl Listener {
         self.started.elapsed().as_secs()
     }
 
+    /// The port this listener asks for; `0` when it takes whatever the OS
+    /// gives.
+    ///
+    /// Not the bound port (`port` is): this is the *requested* one, so a
+    /// failed start can still say which number it was trying to take.
+    #[getter]
+    pub fn listen_port(&self) -> u16 {
+        self.listen.port()
+    }
+
+    /// Whether the running listener is on an ephemeral port because the
+    /// requested one was taken (`false` while not running).
+    ///
+    /// The panel prints this beside the port: a second instance of the app
+    /// takes a random port, and a client pointed at `18901` would then reach
+    /// the *first* instance. Saying so is the difference between a fixed
+    /// address and a promise the app cannot keep.
+    #[getter]
+    pub fn port_fallback(&self) -> bool {
+        self.bound().is_some()
+            && self.fallback.lock().map(|slot| *slot).unwrap_or(false)
+    }
+
     /// Whether the client is running and the socket is bound.
     #[getter]
     pub fn running(&self) -> bool {
@@ -520,12 +653,52 @@ impl Listener {
     }
 
     /// The last start failure, empty when there was none.
+    ///
+    /// Start failures only. A *request* that failed is a different fact and
+    /// has its own getters (`last_failure` / `last_failure_route`): a panel
+    /// that showed a dial error from one request as the client's start error
+    /// would say the socket was never bound when it is listening fine.
     #[getter]
     pub fn error(&self) -> String {
         self.error
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+
+    /// The route whose attempt failed last, empty when no request failed yet.
+    #[getter]
+    pub fn last_failure_route(&self) -> String {
+        self.stats
+            .state()
+            .last_failure
+            .as_ref()
+            .map(|(route, _)| route.clone())
+            .unwrap_or_default()
+    }
+
+    /// The kernel's own description of the last failed request
+    /// (`tls handshake eof`, `all routes failed: …`), empty when none failed.
+    ///
+    /// This is what turns a bare `502` back into a diagnosis: the status code
+    /// tells a caller the request did not get through, and this says why.
+    #[getter]
+    pub fn last_failure(&self) -> String {
+        self.stats
+            .state()
+            .last_failure
+            .as_ref()
+            .map(|(route, err)| {
+                // The route is part of the message because with several
+                // routes "handshake failed" does not say which one was
+                // tried, and the answer that matters is which row to fix.
+                if route.is_empty() {
+                    err.clone()
+                } else {
+                    format!("{route}: {err}")
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -686,10 +859,10 @@ impl Listener {
     /// Starts the client again, returning whether it is now running.
     ///
     /// A no-op returning `true` when the client already runs, so a double
-    /// press cannot leak a second socket. Binds `127.0.0.1:0` again: the OS
-    /// may hand a *different* port than before, which is exactly why the panel
-    /// must read `port` rather than remember one. The counters keep counting:
-    /// they describe the app's run, not one socket's.
+    /// press cannot leak a second socket. Binds the address the constructor
+    /// asked for — the fixed port when one was given, `127.0.0.1:0` otherwise
+    /// — so a restart lands where the panel says it will. The counters keep
+    /// counting: they describe the app's run, not one socket's.
     pub fn start(&self) -> bool {
         self.ensure()
     }
@@ -698,6 +871,21 @@ impl Listener {
     ///
     /// Shared by the constructor and `start` so there is one place that
     /// decides what configuration the client runs with.
+    ///
+    /// # The fixed port, and what happens when it is taken
+    ///
+    /// A requested port is tried first, and for a moment after a `stop` (the
+    /// previous handle is dropped on its own thread, so its socket can still be
+    /// bound for a few milliseconds — a stop/start press must not need two
+    /// presses).
+    ///
+    /// If the port is still taken it falls back to `:0`, and the panel says so
+    /// (`port_fallback`): a second instance of this app is a real case (the
+    /// Owner's `.app` is already running while a new build starts, and the
+    /// headless tests open two apps at once), and a second instance that
+    /// refused to start would be a worse answer than one that listens
+    /// somewhere and says where. The fallback is never silent, because the one
+    /// thing a fixed port exists for is a client pointing at that number.
     fn ensure(&self) -> bool {
         let mut slot = match self.handle.lock() {
             Ok(slot) => slot,
@@ -706,34 +894,74 @@ impl Listener {
         if slot.is_some() {
             return true;
         }
-        let mut cfg = r9842_client::Config::new(
-            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            self.upstream_host(),
-        );
-        cfg.routes = self.routes.clone();
-        match r9842_client::spawn(cfg, Arc::new(AccumulatorSink(Arc::clone(&self.stats))) as Arc<dyn EventSink>)
-        {
-            Ok(handle) => {
-                // One clone per start, from the handle's own `Arc`: the fit
-                // this panel reads is the fit the kernel makes.
-                let policy = Arc::clone(handle.policy());
-                if let Ok(mut slot) = self.policy.lock() {
-                    *slot = Some(Arc::clone(&policy));
+        if let Ok(mut slot) = self.fallback.lock() {
+            *slot = false;
+        }
+        let requested = self.listen;
+        let mut addr = requested;
+        let mut last_error = None;
+        // One attempt at the requested port, then a short retry for the
+        // closing socket of a previous start, then the ephemeral fallback.
+        //
+        // The retry is short on purpose. `stop()` drops the handle on a
+        // thread of its own, and hyper's `graceful_shutdown` closes the
+        // **listener** before it drains in-flight connections — so the socket
+        // is free within a millisecond or two (measured: a stop→start cycle
+        // on a fixed port rebinds in 1.6 ms), and the kernel's 2 s drain runs
+        // behind it without holding the port. 12 × 25 ms is 300 ms: long
+        // enough for that handoff on a loaded machine, short enough that this
+        // never blocks a press — `start` runs on the UI's call, so a multi-
+        // second wait here would freeze the window it is supposed to update.
+        const RETRY_MS: u64 = 25;
+        const RETRIES: u8 = 12;
+        let attempts: u8 = if requested.port() == 0 { 1 } else { RETRIES };
+        for attempt in 0..=attempts {
+            if attempt > 0 {
+                // After the retries are spent, ask the OS for any port.
+                if attempt == attempts {
+                    addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+                } else {
+                    std::thread::sleep(Duration::from_millis(RETRY_MS));
                 }
-                if let Ok(mut last) = LAST_POLICY.lock() {
-                    *last = Some(Arc::downgrade(&policy));
-                }
-                *slot = Some(handle);
-                true
             }
-            Err(error) => {
-                self.failures.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut slot) = self.error.lock() {
-                    *slot = Some(error.to_string());
+            let mut cfg = r9842_client::Config::new(addr, self.upstream_host());
+            cfg.routes = self.routes.clone();
+            match r9842_client::spawn(
+                cfg,
+                Arc::new(AccumulatorSink(Arc::clone(&self.stats))) as Arc<dyn EventSink>,
+            ) {
+                Ok(handle) => {
+                    // One clone per start, from the handle's own `Arc`: the fit
+                    // this panel reads is the fit the kernel makes.
+                    let policy = Arc::clone(handle.policy());
+                    if let Ok(mut slot) = self.policy.lock() {
+                        *slot = Some(Arc::clone(&policy));
+                    }
+                    if let Ok(mut last) = LAST_POLICY.lock() {
+                        *last = Some(Arc::downgrade(&policy));
+                    }
+                    *slot = Some(handle);
+                    // `addr.port() == 0` means the attempt already asked for an
+                    // ephemeral port; anything else that differs from the
+                    // requested one is the fallback.
+                    let fell_back = requested.port() != 0 && addr != requested;
+                    if let Ok(mut slot) = self.fallback.lock() {
+                        *slot = fell_back;
+                    }
+                    return true;
                 }
-                false
+                // The retries of one start are not several failures: a press
+                // that waited out a still-closing socket and then bound is a
+                // press that succeeded, and the panel's count is starts that
+                // failed, not attempts within one start.
+                Err(error) => last_error = Some(error.to_string()),
             }
         }
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = last_error;
+        }
+        false
     }
 
     /// The `Host` the kernel forwards upstream: the first enabled route's
@@ -768,7 +996,9 @@ mod tests {
             id: id.to_owned(),
             kind: kind.to_owned(),
             server: server.to_owned(),
+            server_name: None,
             proxy: None,
+            insecure: None,
             enabled: None,
         }
     }
@@ -861,11 +1091,14 @@ mod tests {
 
     #[test]
     fn a_listener_passes_three_routes_and_keeps_them_apart() {
-        let listener = Listener::new(Some(vec![
-            spec("默认线路", "127.0.0.1:1", "direct"),
-            spec("直达443", "127.0.0.1:2", "direct"),
-            spec("Clash", "127.0.0.1:3", "proxy"),
-        ]));
+        let listener = Listener::new(
+            Some(vec![
+                spec("默认线路", "127.0.0.1:1", "direct"),
+                spec("直达443", "127.0.0.1:2", "direct"),
+                spec("Clash", "127.0.0.1:3", "proxy"),
+            ]),
+            None,
+        );
         assert!(listener.running());
         assert_eq!(
             listener.route_ids(),
@@ -911,9 +1144,163 @@ mod tests {
         // `spawn` must still start, because dialing is lazy.
         let mut clash = spec("Clash", "127.0.0.1:3", "proxy");
         clash.proxy = None;
-        let listener = Listener::new(Some(vec![clash]));
+        let listener = Listener::new(Some(vec![clash]), None);
         assert!(listener.running(), "{:?}", listener.error());
         assert_eq!(listener.route_ids(), vec!["Clash"]);
+        listener.stop();
+    }
+
+    /// The tunnel deployment's shape: `server` is loopback, SNI is the
+    /// certificate's name, and verification is off.
+    ///
+    /// This is the regression the acceptance run exposed: with only
+    /// `server`/`proxy`/`enabled` passed, the kernel defaulted the SNI to the
+    /// host part of `server` (`127.0.0.1`), which the server's certificate
+    /// does not cover, so every attempt failed with `tls handshake eof`
+    /// downstream as a 502. The spec's `server_name`/`insecure` must reach
+    /// `RouteConfig`, or the panel can configure a route it cannot dial.
+    #[test]
+    fn a_spec_s_server_name_and_insecure_reach_the_kernel_route() {
+        let mut tunnel = spec("本地隧道(Rust)", "127.0.0.1:28445", "direct");
+        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
+        tunnel.insecure = Some(true);
+        let route = tunnel.to_route().expect("a valid spec");
+        assert_eq!(route.server, "127.0.0.1:28445");
+        assert_eq!(
+            route.server_name.as_deref(),
+            Some("magpie.aiweb.xin"),
+            "the SNI must be the certificate's name, not the loopback host"
+        );
+        assert!(route.insecure, "verification must be off for this tunnel");
+        // And the kernel's own view agrees: `sni()` prefers `server_name`.
+        assert_eq!(route.sni().unwrap(), "magpie.aiweb.xin");
+    }
+
+    /// Absent fields keep the kernel defaults rather than becoming `""`/`true`.
+    #[test]
+    fn absent_server_name_and_insecure_keep_the_kernel_defaults() {
+        let route = spec("直达", "example.com:28443", "direct")
+            .to_route()
+            .expect("a valid spec");
+        assert_eq!(route.server_name, None);
+        assert!(!route.insecure);
+        // With no explicit name, the SNI is the server's host — unchanged.
+        assert_eq!(route.sni().unwrap(), "example.com");
+    }
+
+    /// An empty string is "not given", not a name: `""` as SNI would be
+    /// rejected by the TLS layer, so it must not survive as `Some("")`.
+    #[test]
+    fn an_empty_server_name_is_the_default_not_an_empty_sni() {
+        let mut route = spec("x", "example.com:28443", "direct");
+        route.server_name = Some(String::new());
+        let route = route.to_route().expect("a valid spec");
+        assert_eq!(route.server_name, None);
+        assert_eq!(route.sni().unwrap(), "example.com");
+    }
+
+    /// A fixed port is the app's address: the constructor binds it and every
+    /// getter reports it, so a client can be pointed at the GUI once.
+    ///
+    /// `:0` still works and is still tested above (two apps must disagree);
+    /// this is the other half — a number that was asked for is the number
+    /// bound.
+    #[test]
+    fn a_fixed_port_is_the_port_the_kernel_binds() {
+        // 0 lets the OS pick; the assertion is about the *requested* port
+        // being honoured, so an ephemeral port is not a failure of this test
+        // as long as it is what came back. To test a real fixed port without
+        // guessing a free one, the test picks one by binding `:0` first and
+        // reading it, then asks for that same port.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+        let port = probe.local_addr().expect("a bound addr").port();
+        drop(probe);
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(port));
+        assert!(listener.running(), "{:?}", listener.error());
+        assert_eq!(listener.port(), port, "the requested port must be the bound one");
+        assert_eq!(listener.address(), format!("127.0.0.1:{port}"));
+
+        // A restart asks for the same port again, not a new ephemeral one:
+        // that is what makes the address stable across a power press.
+        listener.stop();
+        // `stop` asks a thread to drop the handle; wait for the socket to be
+        // free again before rebinding, and retry briefly for the same reason.
+        let mut started = false;
+        for _ in 0..50 {
+            if listener.start() {
+                started = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started, "{:?}", listener.error());
+        assert_eq!(listener.port(), port, "a restart must land on the same port");
+        listener.stop();
+    }
+
+    /// A failure from a request is reported with its route, separately from
+    /// the start error — a dial failure is not "the socket never bound".
+    #[test]
+    fn a_request_failure_is_reported_with_its_route_not_as_a_start_error() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        assert_eq!(listener.error(), "", "a running client has no start error");
+        assert_eq!(listener.last_failure(), "", "nothing failed yet");
+
+        listener.stats.emit(&Event::Failed {
+            record: Record {
+                route: "x".to_owned(),
+                err: "tls handshake eof".to_owned(),
+                ..Record::default()
+            },
+        });
+        // Still running: a request failure changes no socket.
+        assert!(listener.running());
+        assert_eq!(listener.error(), "");
+        assert_eq!(listener.last_failure_route(), "x");
+        assert_eq!(
+            listener.last_failure(),
+            "x: tls handshake eof",
+            "the message must name the route, and must be the kernel's words"
+        );
+        listener.stop();
+    }
+
+    /// A port that is taken is not fatal, and not silent.
+    ///
+    /// A second instance of the app is a real case, so the start succeeds on an
+    /// ephemeral port — and `port_fallback` says so, because a client pointed
+    /// at the requested number would otherwise reach the *other* instance and
+    /// the panel would be claiming an address this process does not hold.
+    #[test]
+    fn a_taken_port_falls_back_to_an_ephemeral_one_and_says_so() {
+        // Hold a port for the whole test, so every attempt at it meets it.
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+        let taken = held.local_addr().expect("a bound addr").port();
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(taken));
+        assert!(listener.running(), "{:?}", listener.error());
+        assert_eq!(listener.listen_port(), taken, "the requested port is still reported");
+        assert_ne!(listener.port(), taken, "the requested port was held by someone else");
+        assert!(listener.port_fallback(), "a fallback must be visible");
+        assert_eq!(listener.failures(), 0, "a fallback start is not a failed start");
+        // The address getter names the port really bound, not the requested one.
+        assert_eq!(
+            listener.address(),
+            format!("127.0.0.1:{}", listener.port())
+        );
+        listener.stop();
+    }
+
+    /// When the requested port is free, it is the one bound, and there is no
+    /// fallback to report.
+    #[test]
+    fn a_free_requested_port_is_bound_and_reports_no_fallback() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+        let port = probe.local_addr().expect("a bound addr").port();
+        drop(probe);
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(port));
+        assert!(listener.running(), "{:?}", listener.error());
+        assert_eq!(listener.port(), port);
+        assert!(!listener.port_fallback());
         listener.stop();
     }
 }

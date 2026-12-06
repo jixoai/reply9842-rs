@@ -30,10 +30,21 @@ type Route = {
   id: string;
   kind: "direct" | "proxy" | "relay";
   server: string;
+  /// TLS SNI (and the name the certificate must carry) when it differs from
+  /// `server`'s host. The loopback tunnel needs this: the socket is
+  /// `127.0.0.1:28445` but the certificate is issued to `magpie.aiweb.xin`,
+  /// and the kernel's default SNI would be `127.0.0.1`.
+  serverName?: string;
   /// A proxy route's HTTP `CONNECT` proxy; `server` stays the tunnel's
   /// authority. Absent for direct/relay routes.
   proxy?: string;
+  /// Skip certificate verification. Only the SSH-tunnel deployment needs it;
+  /// absent means verify, which is the only safe default.
+  insecure?: boolean;
   enabled: boolean;
+  /// When `enabled` is false, why — shown beside the row so a disabled route
+  /// is a stated fact rather than a silence. Absent for an enabled route.
+  disabledWhy?: string;
 };
 
 /// The three routes the reference screen shows, as the kernel runs them.
@@ -43,50 +54,98 @@ type Route = {
 /// per-route 承载/成功/失败 three different readings instead of one aggregate
 /// copied across three rows.
 ///
-/// They are demo addresses, and passing them makes them **attempted**
-/// connections. Two of the three cannot work here — `magpie.aiweb.xin:28443`
-/// accepts TCP but negotiates no ALPN (`reply9842/3`), and `127.0.0.1:7890`
-/// has nothing listening — so the honest first reading is `0 承载 · N 失败`.
-/// That is information: the kernel really tried. `spawn` binds the local socket
-/// and validates route *configuration* only; dialing is lazy, per request, so
-/// unreachable routes never stop the client from starting.
+/// # Only one of them is enabled, and that is the honest set
+///
+/// The routes were **demo addresses** before this change and two of them could
+/// never work: `magpie.aiweb.xin:28443` accepts TCP but negotiates the Go
+/// server's ALPN, not this client's `reply9842/3` (measured: `No ALPN
+/// negotiated`), and `127.0.0.1:7890` had nothing listening. Printing three
+/// green pills over three dead routes is the failure this fixes. What is
+/// enabled now is the route that **was measured working**:
+///
+/// * `本地隧道(Rust)` — `127.0.0.1:28445` is the SSH tunnel to the Rust
+///   server, `serverName` is the certificate's name (the tunnel's certificate
+///   does carry `magpie.aiweb.xin`, so verification stays **on** in this list;
+///   `insecure` is kept as a per-route switch and exercised by the native
+///   tests, but the tunnel needs no exception).
+///
+/// The other two are kept **disabled and labelled**, not deleted: they are
+/// real endpoints the Owner's Go client uses, and a reader comparing the two
+/// GUIs should see why this one does not dial them. `RoutePolicy::new` keeps
+/// only enabled routes, and `Config::normalize` rejects a list with no enabled
+/// route, so exactly one enabled route is both valid and sufficient.
 const ROUTES: Route[] = [
   {
-    id: "默认线路",
+    id: "本地隧道(Rust)",
     kind: "direct",
-    server: "magpie.aiweb.xin:28443",
+    server: "127.0.0.1:28445",
+    // The certificate the tunnel presents is for this name; without it the
+    // kernel sends SNI `127.0.0.1` and the handshake fails.
+    serverName: "magpie.aiweb.xin",
     enabled: true,
   },
   {
-    id: "直达443",
+    id: "Go 28443",
     kind: "direct",
-    server: "magpie.aiweb.xin:443",
-    enabled: true,
+    server: "118.26.39.57:28443",
+    enabled: false,
+    // Rust ALPN is `reply9842/3`; the Go server negotiates `/1`,`/2`. Measured:
+    // both ALPN offers get `No ALPN negotiated` and the TCP connect succeeds,
+    // so the failure is at the handshake, not at reachability.
+    disabledWhy: "Go 服务端只支持 reply9842/1、/2，本客户端用 /3，握手必失败",
   },
   {
     id: "Clash",
     kind: "proxy",
     // The tunnel authority, not the proxy: the proxy only decides *how* the
-    // socket reaches it. Printing `127.0.0.1:7890` here (as before) named the
-    // wrong end of the connection.
-    server: "magpie.aiweb.xin:28443",
-    proxy: "http://127.0.0.1:7890",
-    enabled: true,
+    // socket reaches it.
+    server: "127.0.0.1:28445",
+    serverName: "magpie.aiweb.xin",
+    // Measured: 17890 (the port `all_proxy`/`https_proxy` name) answers
+    // CONNECT and completes `reply9842/3` to this tunnel; 7890 has no
+    // listener. Kept disabled because it reaches the same place as the
+    // direct route through a proxy the app cannot promise is running — the
+    // panel must not show an enabled route whose proxy may be absent.
+    proxy: "http://127.0.0.1:17890",
+    enabled: false,
+    disabledWhy: "走同一个隧道，多一层代理；需要 Clash 在 17890 上运行时才启用",
   },
 ];
 
+/// The port this app listens on, fixed so a client can be pointed at it.
+///
+/// `18900` was already taken by the Owner's `r9842` CLI client and `28445` by
+/// the SSH tunnel, so this is the next free number, checked with
+/// `lsof -nP -iTCP:18901 -sTCP:LISTEN` before the change. It is passed to the
+/// kernel rather than left to the OS: the panel's 监听 card then names an
+/// address that stays the same across a power press, which is what makes it
+/// usable as a client endpoint.
+const LISTEN_PORT = 18901;
+
 /// A route's configuration in the native module's shape.
+///
+/// The object keys are **camelCase** (`serverName`, not `server_name`): the
+/// `JsObject` derive names every field as JS spells it, and the generated
+/// `reply9842-native.d.ts` says so. An earlier version of this function wrote
+/// Rust's spelling, and the field was silently absent — the kernel then
+/// defaulted the SNI to the loopback host, every request failed its handshake,
+/// and the GUI answered `502` while the same route worked under the CLI. The
+/// type checker could not catch it (the object is structurally assignable
+/// either way); the test that does is
+/// `the route spec carries the SNI the tunnel needs`.
 function toSpec(route: Route) {
   return {
     id: route.id,
     kind: route.kind,
     server: route.server,
+    serverName: route.serverName ?? null,
     proxy: route.proxy ?? null,
+    insecure: route.insecure ?? false,
     enabled: route.enabled,
   };
 }
 
-export const listener = new Listener(ROUTES.map(toSpec));
+export const listener = new Listener(ROUTES.map(toSpec), LISTEN_PORT);
 
 /// The live socket the kernel reported, one **signal per fact**.
 ///
@@ -118,6 +177,20 @@ const uptime = signal(0);
 const running = signal(true);
 const failures = signal(0);
 const lastError = signal("");
+/// The kernel's own words for the last **request** that failed
+/// (`本地隧道(Rust): tls handshake eof`, or a failover's final reason), empty
+/// while none has.
+///
+/// Separate from `lastError`, which is start failures only. A dial failure is
+/// not "the socket was never bound": the panel has to be able to say a request
+/// failed without claiming the listener is down, and a 502 a caller saw in
+/// `curl` is explained here and nowhere else.
+const lastFailure = signal("");
+/// Whether the running listener is on an ephemeral port because `18901` was
+/// taken (`false` while stopped). The panel prints the reason beside the port;
+/// without it a second instance would look fixed while a client pointed at
+/// `18901` reached the other one.
+const portFallback = signal(false);
 
 /// The counters, one signal per fact the same way the socket facts are.
 ///
@@ -221,6 +294,10 @@ function refresh(): void {
   if (failures() !== nextFailures) failures.set(nextFailures);
   const nextError = listener.error;
   if (lastError() !== nextError) lastError.set(nextError);
+  const nextFailure = listener.lastFailure;
+  if (lastFailure() !== nextFailure) lastFailure.set(nextFailure);
+  const nextFallback = listener.portFallback;
+  if (portFallback() !== nextFallback) portFallback.set(nextFallback);
 
   const nextStarted = listener.requestsStarted;
   if (requestsStarted() !== nextStarted) requestsStarted.set(nextStarted);
@@ -393,15 +470,26 @@ function RoutePills(props: {
             }}
             hoverStyle={{ backgroundColor: token("hover") }}
           >
-            <StatusDot success={routeReading(route.id)?.rate ?? null} size={7} />
+            {/* A disabled route has no health at all: the kernel never
+                selects it, so `routeReading` is a true zero everywhere and a
+                green/amber/red dot would be coloured from a rate that can
+                never move. `null` draws the muted dot, which is the honest
+                state for "configured, not used". */}
+            <StatusDot
+              success={route.enabled ? routeReading(route.id)?.rate ?? null : null}
+              size={7}
+            />
             <Text
               class={lit ? "text-foreground" : "text-muted-foreground"}
               style={{ fontSize: 12, fontWeight: lit ? 600 : 500 }}
             >
               {route.id}
             </Text>
+            {/* 直连/代理/中转, and 已停用 for a route the panel lists but does
+                not run. The distinction matters more than the kind: a reader
+                must not count three live routes where one is enabled. */}
             <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-              {kindLabel(route.kind)}
+              {route.enabled ? kindLabel(route.kind) : "已停用"}
             </Text>
           </View>
         );
@@ -817,7 +905,10 @@ function RouteRow(props: { route: Route; selected: boolean; onSelect: () => void
       hoverStyle={{ backgroundColor: token("hover") }}
     >
       <View class="flex-row items-center" style={{ gap: 10 }}>
-        <StatusDot success={routeReading(route.id)?.rate ?? null} size={7} />
+        <StatusDot
+          success={route.enabled ? routeReading(route.id)?.rate ?? null : null}
+          size={7}
+        />
         <Text class="text-card-foreground" style={{ fontSize: 13.5, fontWeight: 600 }}>
           {route.id}
         </Text>
@@ -826,7 +917,7 @@ function RouteRow(props: { route: Route; selected: boolean; onSelect: () => void
           style={{ paddingVertical: 1 }}
         >
           <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-            {kindLabel(route.kind)}
+            {route.enabled ? kindLabel(route.kind) : "已停用"}
           </Text>
         </View>
         <View class="flex-1" />
@@ -841,13 +932,24 @@ function RouteRow(props: { route: Route; selected: boolean; onSelect: () => void
           all routes on the same columns, which is what a side-by-side of
           three routes is for. Repeating them here would be the same numbers
           twice on one screen, so this row carries identity and actions only.
-          The address is the one thing the table cannot show. */}
+          The address is the one thing the table cannot show — and for a
+          disabled route, so is the reason. */}
       <Text
         class="text-muted-foreground"
         style={{ fontSize: 11, marginTop: 6, marginLeft: 17, fontVariant: ["tabular-nums"] }}
       >
         {route.server}
+        {route.serverName ? ` · SNI ${route.serverName}` : ""}
+        {route.proxy ? ` · 代理 ${route.proxy}` : ""}
       </Text>
+      {route.disabledWhy ? (
+        <Text
+          class="text-muted-foreground"
+          style={{ fontSize: 10.5, lineHeight: 14, marginTop: 3, marginLeft: 17 }}
+        >
+          未启用：{route.disabledWhy}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -964,6 +1066,56 @@ function ListenCard() {
         <View class="flex-1" />
         <BigNumber value={port() ? String(port()) : "—"} size={27} />
       </View>
+
+      {/* The port is a *requested* fixed number (`LISTEN_PORT`). When another
+          instance already holds it the kernel takes an ephemeral one, and
+          saying so is the whole difference between an address and a promise:
+          a client pointed at 18901 would reach the other instance. Nothing is
+          printed when the requested port is the bound one — that case needs no
+          explanation, and a caption on every healthy start would read as a
+          warning. */}
+      {portFallback() ? (
+        <Text
+          class="text-muted-foreground"
+          style={{ fontSize: 10.5, lineHeight: 14, marginTop: 4 }}
+        >
+          18901 已被占用，本次为临时端口；指向 18901 的客户端会连到另一个实例
+        </Text>
+      ) : null}
+
+      {/* The two failures this panel can show, and the reason they are here:
+          `lastError` and `failures` were written by `refresh()` and read by
+          nothing, so a start that failed and a request that 502'd both left the
+          screen looking healthy. The 监听 card is where a socket's state
+          belongs, so both sit here rather than in a new panel or a toast that
+          would be gone by the next screenshot.
+
+          Start failures first (they explain an absent port). A request failure
+          is *not* a start failure: the card keeps saying 本机 while this line
+          explains why a caller got a 502. */}
+      {lastError() ? (
+        <Text
+          style={{
+            fontSize: 10.5,
+            lineHeight: 14,
+            marginTop: 6,
+            // A theme token rather than `text-danger`: the danger colour is
+            // present in both appearances (`#e03131` / `#ed413b`), and this is
+            // the one line on the card that must not read as ordinary text.
+            color: token("danger"),
+          }}
+        >
+          启动失败 {failures()} 次 · {lastError()}
+        </Text>
+      ) : null}
+      {lastFailure() ? (
+        <Text
+          class="text-muted-foreground"
+          style={{ fontSize: 10.5, lineHeight: 14, marginTop: 4 }}
+        >
+          最近失败：{lastFailure()}
+        </Text>
+      ) : null}
 
       {/* The reference's white vendor tile: the transport actually in use,
           beside the bytes that really moved. The tile names the *configured*
@@ -1346,7 +1498,7 @@ function Panel(props: {
   );
 }
 
-function SettingsPane(props: { selected: () => string }) {
+function SettingsPane(props: { selected: () => string; onClose: () => void }) {
   const route = ROUTES.find((candidate) => candidate.id === props.selected()) ?? ROUTES[0];
 
   return (
@@ -1363,7 +1515,18 @@ function SettingsPane(props: { selected: () => string }) {
           {[
             { label: "名称", value: route.id },
             { label: "服务器", value: route.server },
-            { label: "类型", value: kindLabel(route.kind) },
+            // The two fields the kernel has always had and this panel never
+            // showed: without the SNI a loopback tunnel cannot handshake, and
+            // without 证书校验 the same route would be either unsafe or
+            // undialable. Both are configuration, so they are shown here rather
+            // than in a status card.
+            { label: "SNI", value: route.serverName ?? `（默认：${route.server}的主机名）` },
+            { label: "证书校验", value: route.insecure ? "关闭（insecure）" : "开启" },
+            { label: "代理", value: route.proxy ?? "（无）" },
+            {
+              label: "类型",
+              value: route.enabled ? kindLabel(route.kind) : `${kindLabel(route.kind)} · 已停用`,
+            },
           ].map((field) => (
             <View style={{ gap: 4 }}>
               <Caption>{field.label}</Caption>
@@ -1379,15 +1542,47 @@ function SettingsPane(props: { selected: () => string }) {
           ))}
         </View>
 
+        {route.disabledWhy ? (
+          <Text
+            class="text-muted-foreground"
+            style={{ fontSize: 10.5, lineHeight: 14, marginTop: 10 }}
+          >
+            未启用的原因：{route.disabledWhy}
+          </Text>
+        ) : null}
+
         <Divider style={{ marginTop: 16 }} />
 
-        <View class="flex-row" style={{ gap: 8, marginTop: 14 }}>
+        {/* Both buttons used to be decoration: 立即应用 had no handler and
+            取消 had none either, so a press did nothing and the primary fill
+            claimed an action that did not exist. The routes above are not
+            editable fields — they are this build's configuration — so
+            "applying" can only mean one thing that really happens: the client
+            is restarted, which re-reads the configuration from the top and
+            rebinds the same port. 取消 goes back to the panel, where the
+            selected route's facts are. */}
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, marginTop: 10 }}>
+          「立即应用」会重启客户端并按上方配置重新监听；线路列表不是本界面的可编辑字段。
+        </Text>
+
+        <View class="flex-row" style={{ gap: 8, marginTop: 10 }}>
           <View
             role="button"
             accessibilityLabel="立即应用"
             class="rounded-(--radius-control) bg-primary px-4"
             style={{ paddingVertical: 7 }}
             activeStyle={{ backgroundColor: token("selected") }}
+            onPress={() => {
+              // Stop and start in one press: the kernel runs on its own thread,
+              // so this blocks only for the rebind. The previous socket's drain
+              // is bounded at 2 s by the kernel, and `ensure` retries the
+              // requested port for about that long before considering the
+              // fallback — so a press lands on the same port, and if it cannot,
+              // the card says why.
+              listener.stop();
+              listener.start();
+              refresh();
+            }}
           >
             <Text class="text-primary-foreground" style={{ fontSize: 12, fontWeight: 600 }}>
               立即应用
@@ -1399,6 +1594,7 @@ function SettingsPane(props: { selected: () => string }) {
             class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-4"
             style={{ paddingVertical: 7 }}
             hoverStyle={{ backgroundColor: token("hover") }}
+            onPress={() => props.onClose()}
           >
             <Text class="text-foreground" style={{ fontSize: 12 }}>
               取消
@@ -1433,7 +1629,10 @@ function App() {
   const tab = signal<"panel" | "settings">("panel");
   // Selection lives here, not in the tabs: the settings tab edits the route
   // the panel selected, so both need the same signal.
-  const selected = signal<string>("默认线路");
+  // The panel opens on the enabled route, so the first screen reports the
+  // route that can actually answer: selecting a disabled one would open on
+  // details of a line nothing is sent through.
+  const selected = signal<string>(ROUTES[0].id);
   const metricSet = signal<string>("quality");
   // The wall clock, re-read once a second. `updated` is `Date.now()`; it is a
   // signal because a footer stamp that never moves claims a freshness the
@@ -1533,7 +1732,7 @@ function App() {
               onSet={metricSet.set}
             />
           ) : (
-            <SettingsPane selected={selected} />
+            <SettingsPane selected={selected} onClose={() => tab.set("panel")} />
           )}
         </Scroll>
 
