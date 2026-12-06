@@ -225,8 +225,14 @@ fn a_truncated_body_is_treated_as_a_miss_and_dropped() {
 /// fixed first; this is the same fix for the same reason.
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
-    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
+
+    // The idem lock tests inject a delay into their own store and run their
+    // own busy threads; the shared mutex keeps this test's 8 ms window, and
+    // the CPU it needs to measure it, to itself. See
+    // `idem_tests::LOCK_DISCIPLINE` for both mechanisms.
+    let _exclusive = crate::idem_tests::lock_discipline_guard();
+    let _reset = DelayReset;
 
     let dir = temp_dir("dict-lock");
     let store = Arc::new(Dictionary::open(dir.path().to_path_buf(), 8 << 20).expect("open"));
@@ -238,9 +244,9 @@ fn the_index_lock_is_not_held_across_file_io() {
     }
 
     // Every real IO in the store now costs 8 ms.
-    crate::dictionary::set_io_delay(8);
+    const INJECTED_MS: u64 = 8;
+    crate::dictionary::set_io_delay(INJECTED_MS);
 
-    let max_wait_ns = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
 
     // Contend: readers call `get` (which reads a file) and sample the lock
@@ -252,38 +258,56 @@ fn the_index_lock_is_not_held_across_file_io() {
         let ids = ids.clone();
         let stop = Arc::clone(&stop);
         let reads = Arc::clone(&reads);
-        let max_wait_ns = Arc::clone(&max_wait_ns);
         handles.push(std::thread::spawn(move || {
+            let mut samples = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 for id in &ids {
                     let _ = store.get(id);
                     reads.fetch_add(1, Ordering::Relaxed);
-                    let wait = store.lock_wait();
-                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
+                    samples.push(store.lock_wait().as_nanos() as u64);
                 }
             }
+            samples
         }));
     }
 
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
+    let mut samples = Vec::new();
     for handle in handles {
-        handle.join().expect("reader thread");
+        samples.extend(handle.join().expect("reader thread"));
     }
-    crate::dictionary::set_io_delay(0);
 
     let total = reads.load(Ordering::Relaxed);
     assert!(total > 0, "the readers must have run");
-    // Each get does one 8 ms read outside the lock. The bound sits well below
-    // that: it cannot be met if the delay ever runs while the lock is held,
-    // and it is loose enough for scheduler noise on the microseconds that
-    // remain.
-    let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
+
+    // Each `get` does one 8 ms read outside the lock, so a correct build
+    // samples the microsecond lock while IO runs beside it. The bound is on
+    // the *90th percentile*, not the maximum, for the reason spelled out in
+    // the idem sibling: a maximum is also red for a reader the OS merely
+    // descheduled, which is noise rather than a lock held across IO. A read
+    // moved inside the lock is systematic and moves every percentile, p90
+    // included, to the injected delay.
+    let p90 = crate::idem_tests::p90_ns(&mut samples);
+    let max = *samples.last().expect("samples");
     assert!(
-        worst < Duration::from_millis(4),
-        "the index lock was held across file IO: worst lock wait {worst:?} \
-         approached the injected 8 ms IO delay, over {total} gets"
+        p90 < INJECTED_MS * 1_000_000 / 4,
+        "the index lock was held across file IO: p90 lock wait {:?} \
+         approached the injected {INJECTED_MS} ms IO delay, over {total} \
+         gets (max sample {:?})",
+        Duration::from_nanos(p90),
+        Duration::from_nanos(max),
     );
+}
+
+/// Clears the injected IO delay when the test ends, red or green. See the
+/// idem sibling: a panicking test must not leave 8 ms baked into the process.
+struct DelayReset;
+
+impl Drop for DelayReset {
+    fn drop(&mut self) {
+        crate::dictionary::set_io_delay(0);
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

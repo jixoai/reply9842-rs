@@ -1,10 +1,68 @@
 //! Behaviour the disk-backed idempotency region must guarantee.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::idem::{IdemStore, Meta, set_io_delay, unix_now};
+
+/// Serialises the tests that measure the index lock's timing.
+///
+/// Two harness effects make these tests hostile to each other, and neither is
+/// a lock regression:
+///
+/// * `set_io_delay` is one process-wide switch. While one test measures with a
+///   20 ms delay injected, a sibling that is finishing stores `0` and the
+///   delay vanishes mid-measurement. A failing run counted 13 056 gets in a
+///   300 ms window — roughly 100x what a 20 ms delay allows — so the delay had
+///   been cleared underneath it. A test holding the switch alone counts 128.
+/// * Each test runs four busy threads. Overlapping tests put twelve runnable
+///   threads on eight cores, and a worker descheduled for a few milliseconds
+///   lands in the sample list as one enormous `lock_wait` on a healthy build.
+///   With the delay set to **zero** — no IO can run under the lock — the
+///   `max` sample still reached 35.6 ms.
+///
+/// Both are measurement artefacts, not defects. Taking this lock makes the
+/// injected delay, and the machine's timing, exclusive to one test at a time.
+pub(crate) static LOCK_DISCIPLINE: Mutex<()> = Mutex::new(());
+
+/// Blocks until no other lock-discipline test is running.
+pub(crate) fn lock_discipline_guard() -> MutexGuard<'static, ()> {
+    // A poison means an earlier run already failed; recovering keeps one red
+    // from cascading into every test that follows it.
+    LOCK_DISCIPLINE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The 90th-percentile sample, sorting in place.
+///
+/// This is the load-proof half of the bound. IO held under the lock is
+/// *systematic*: every acquire waits out the injected delay, so every
+/// percentile climbs to the delay — including p90. Scheduler noise is the
+/// opposite: it inflates a handful of tail samples (the `max`) while p90 stays
+/// in the microsecond range. On this machine, with eight threads deliberately
+/// hogging eight cores and the injected delay at **zero**, `max` reached
+/// 17.2 ms while p90 stayed at 417 ns. A `max`-based bound reported a lock
+/// defect that could not exist; a p90-based bound does not.
+pub(crate) fn p90_ns(samples: &mut [u64]) -> u64 {
+    assert!(!samples.is_empty(), "a run with no samples proves nothing");
+    samples.sort_unstable();
+    samples[(samples.len() - 1) * 9 / 10]
+}
+
+/// Clears the injected IO delay when the test ends, red or green.
+///
+/// Without it a panicking test — the very case a red run is — leaves 20 ms
+/// baked into the store for every test that runs afterwards in the same
+/// process. That is the same process-wide switch this file's mutex protects,
+/// so it gets the same teardown guarantee.
+struct DelayReset;
+
+impl Drop for DelayReset {
+    fn drop(&mut self) {
+        set_io_delay(0);
+    }
+}
 
 fn temp_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -402,6 +460,9 @@ fn meta_strings_are_escaped() {
 /// injected delay.
 #[test]
 fn the_spool_paths_do_not_hold_the_index_lock_across_io() {
+    let _exclusive = lock_discipline_guard();
+    let _reset = DelayReset;
+
     let dir = temp_dir("idem-spool-lock");
     let store = Arc::new(IdemStore::open(dir.path().to_path_buf(), 8 << 20).expect("open"));
 
@@ -419,50 +480,56 @@ fn the_spool_paths_do_not_hold_the_index_lock_across_io() {
         keys.push(key(seed));
     }
 
-    set_io_delay(20);
+    const INJECTED_MS: u64 = 20;
+    set_io_delay(INJECTED_MS);
 
-    let max_wait_ns = Arc::new(AtomicU64::new(0));
     let ops = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let store = Arc::clone(&store);
         let keys = keys.clone();
         let stop = Arc::clone(&stop);
         let ops = Arc::clone(&ops);
-        let max_wait_ns = Arc::clone(&max_wait_ns);
         handles.push(std::thread::spawn(move || {
+            let mut samples = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 for idem_key in &keys {
                     // A real open: the body path a restart resume takes.
                     let _ = store.open_body(idem_key);
                     ops.fetch_add(1, Ordering::Relaxed);
-                    let wait = store.lock_wait();
-                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
+                    samples.push(store.lock_wait().as_nanos() as u64);
                 }
             }
+            samples
         }));
     }
 
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
+    let mut samples = Vec::new();
     for handle in handles {
-        handle.join().expect("worker");
+        samples.extend(handle.join().expect("worker"));
     }
-    set_io_delay(0);
 
     let total = ops.load(Ordering::Relaxed);
     assert!(total > 0, "the workers must have run");
-    let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
+    let p90 = p90_ns(&mut samples);
     assert!(
-        worst < Duration::from_millis(10),
-        "the index lock was held across spool IO: worst lock wait {worst:?} \
-         approached the injected 20 ms delay, over {total} opens"
+        p90 < INJECTED_MS * 1_000_000 / 4,
+        "the index lock was held across spool IO: p90 lock wait \
+         {:?} approached the injected {INJECTED_MS} ms delay, over {total} \
+         opens (max sample {:?})",
+        Duration::from_nanos(p90),
+        Duration::from_nanos(*samples.last().expect("samples")),
     );
 }
 
 #[test]
 fn the_index_lock_is_not_held_across_file_io() {
+    let _exclusive = lock_discipline_guard();
+    let _reset = DelayReset;
+
     let dir = temp_dir("idem-lock");
     let store = Arc::new(IdemStore::open(dir.path().to_path_buf(), 8 << 20).expect("open"));
 
@@ -477,11 +544,11 @@ fn the_index_lock_is_not_held_across_file_io() {
 
     // Every real IO in the store now costs 20 ms. Nothing about the store
     // changes but the duration of those calls.
-    set_io_delay(20);
+    const INJECTED_MS: u64 = 20;
+    set_io_delay(INJECTED_MS);
 
-    let max_wait_ns = Arc::new(AtomicU64::new(0));
     let ops = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::new();
     // Four workers do real gets so the IO path keeps running and contends;
@@ -491,36 +558,44 @@ fn the_index_lock_is_not_held_across_file_io() {
         let keys = keys.clone();
         let stop = Arc::clone(&stop);
         let ops = Arc::clone(&ops);
-        let max_wait_ns = Arc::clone(&max_wait_ns);
         handles.push(std::thread::spawn(move || {
+            let mut samples = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 for idem_key in &keys {
                     let _ = store.get(idem_key);
                     ops.fetch_add(1, Ordering::Relaxed);
-                    let wait = store.lock_wait();
-                    max_wait_ns.fetch_max(wait.as_nanos() as u64, Ordering::Relaxed);
+                    samples.push(store.lock_wait().as_nanos() as u64);
                 }
             }
+            samples
         }));
     }
 
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
+    let mut samples = Vec::new();
     for handle in handles {
-        handle.join().expect("worker");
+        samples.extend(handle.join().expect("worker"));
     }
-    set_io_delay(0);
 
     let total = ops.load(Ordering::Relaxed);
     assert!(total > 0, "the workers must have run");
-    // Each get does one 20 ms read outside the lock. The bound sits well
-    // below that: it cannot be met if the delay ever runs while the lock is
-    // held, and it is loose enough for scheduler noise on the microseconds
-    // that remain.
-    let worst = Duration::from_nanos(max_wait_ns.load(Ordering::Relaxed));
+
+    // Each `get` does one 20 ms read outside the lock, so a correct build
+    // samples the microsecond lock while IO runs beside it. The bound is on
+    // the *90th percentile*, not the maximum: if the read ever moved inside
+    // the lock, essentially every acquire would wait out the 20 ms and p90
+    // would sit at the delay, far above the 5 ms bound. A maximum would also
+    // be red for a worker the OS simply descheduled — measured here at 17.2 ms
+    // with the delay set to zero — which is noise, not a lock defect.
+    let p90 = p90_ns(&mut samples);
+    let max = *samples.last().expect("samples");
     assert!(
-        worst < Duration::from_millis(10),
-        "the index lock was held across file IO: worst lock wait {worst:?} \
-         approached the injected 20 ms IO delay, over {total} gets"
+        p90 < INJECTED_MS * 1_000_000 / 4,
+        "the index lock was held across file IO: p90 lock wait \
+         {:?} approached the injected {INJECTED_MS} ms IO delay, over {total} \
+         gets (max sample {:?})",
+        Duration::from_nanos(p90),
+        Duration::from_nanos(max),
     );
 }
