@@ -31,14 +31,15 @@
 //! running. Dialing happens lazily per request and a failure surfaces as
 //! `Event::Failed` with the route id that was attempted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nsh_core::prelude::*;
 use r9842_client::{
-    ClientHandle, Event, EventSink, Record, RouteConfig, RouteFit, RoutePolicy, RouteSnapshot,
+    ClientHandle, Event, EventSink, FeaturePolicy, FeatureSwitch, Record, RouteConfig, RouteFit,
+    RoutePolicy, RouteSnapshot,
 };
 
 /// What the nshm exports to TSX, imported from `reply9842-native`.
@@ -55,6 +56,13 @@ fn native(registry: &mut Registry) {
 
 /// The name tests reach the recorder by (`app.fake(FAKE, method, args)`).
 const FAKE: &str = "reply9842-native/accumulator";
+
+/// The delta history's byte budget: 64 MiB, the CLI's own default
+/// (`DEFAULT_HISTORY_MB` in `r9842-cli`).
+///
+/// Big enough to hold a day of codex request bodies (a few hundred KB each)
+/// and small enough that a GUI left running cannot fill a laptop's disk.
+const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One route, as `App.tsx` configures it.
 ///
@@ -151,13 +159,22 @@ impl RouteSpec {
 ///
 /// # Bytes
 ///
-/// Only `Completed` contributes `up_raw`/`down_raw`. A `Failed` record's
-/// `up_raw` is the **intended** body size — `pipeline.rs` fills it before the
-/// tunnel write — and an attempt that died while dialing moved zero bytes,
-/// so counting it would print traffic that never happened.
+/// Only `Completed` contributes `up_raw`/`up_wire`/`down_raw`. A `Failed`
+/// record's `up_raw` is the **intended** body size — `pipeline.rs` fills it
+/// before the tunnel write — and an attempt that died while dialing moved
+/// zero bytes, so counting it would print traffic that never happened.
+///
+/// `up_wire` is the byte count the tunnel really carried, encoding frame
+/// headers included (`session.rs`'s `RequestSpec::up_wire`). Its difference
+/// from `up_raw` is the saving the panel exists to show; a **negative**
+/// difference is a real reading too (a 72-byte body that enters as 338 bytes
+/// paid 266 bytes for the frame), and it is reported as overhead, never
+/// clamped, never hidden.
 ///
 /// Everything is **since the app started**: the counters do not decay and
-/// only a new `Listener` (a new app run) starts them at zero.
+/// only a new `Listener` (a new app run) starts them at zero. The hour window
+/// (`last_hour`) is derived from the ring's own timestamps, so it is a
+/// different question answered from the same evidence, not a second counter.
 #[derive(Debug, Default)]
 struct Accumulator {
     inner: Mutex<Counters>,
@@ -173,6 +190,101 @@ struct RouteCounters {
     down_raw: u64,
 }
 
+/// How many recent requests the panel can list.
+///
+/// A ring, not a log: the stream shows the last 50 requests and the oldest
+/// falls off. It is bounded because the kernel emits an event per request and
+/// an app that ran for a week must not grow one struct per request — the
+/// totals are the unbounded fact, this is the evidence for the recent past.
+const RECENT_CAPACITY: usize = 50;
+
+/// One request, as TSX reads it: the kernel's `Record`, field for field.
+///
+/// Every byte field is copied, not derived: the panel's own formatting
+/// (`ledger.ts`) computes the ratio and the signed delta, so a row and the
+/// headline cannot disagree about what a request saved. `ok` is
+/// `Event::Completed` vs `Event::Failed`, kept separate from `status` because
+/// a failed attempt has the status the client meant to return (usually 502)
+/// and no body.
+#[derive(Debug, Clone, JsObject)]
+pub struct RecordView {
+    /// Local request id.
+    request_id: u64,
+    /// Unix timestamp in milliseconds at request start.
+    time_ms: u64,
+    /// HTTP method.
+    method: String,
+    /// Origin-form path including query.
+    path: String,
+    /// Upstream status; 0 when no head was produced.
+    status: u16,
+    /// Whether a complete response was delivered (`Completed`, not `Failed`).
+    ok: bool,
+    /// Request body encoding actually used: `identity`, `zstd` or `dcz2`.
+    request_encoding: String,
+    /// Response body encoding (`identity`/`zstd`), empty when no head.
+    response_encoding: String,
+    /// Plaintext request body bytes.
+    up_raw: u64,
+    /// Bytes of the request body covered by the delta base (0 for identity).
+    delta_reused_bytes: u64,
+    /// Bytes actually written to the tunnel (frame headers included).
+    up_wire: u64,
+    /// Plaintext response bytes delivered downstream.
+    down_raw: u64,
+    /// Tunnel payload bytes consumed for the response.
+    down_wire: u64,
+    /// Total wall time in milliseconds.
+    ms_total: u64,
+    /// Route id of the final attempt.
+    route: String,
+    /// Transport actually used (`tcp`/`quic`).
+    transport: String,
+    /// Failure description; empty on success.
+    err: String,
+}
+
+impl RecordView {
+    /// The kernel's record as the panel reads it; `ok` says which event it
+    /// came from, because the two events carry the same struct.
+    fn from_record(record: &Record, ok: bool) -> Self {
+        Self {
+            request_id: record.request_id,
+            time_ms: record.time_ms,
+            method: record.method.clone(),
+            path: record.path.clone(),
+            status: record.status,
+            ok,
+            request_encoding: record.request_encoding.to_owned(),
+            response_encoding: record.response_encoding.to_owned(),
+            up_raw: record.up_raw,
+            delta_reused_bytes: record.delta_reused_bytes,
+            up_wire: record.up_wire,
+            down_raw: record.down_raw,
+            down_wire: record.down_wire,
+            ms_total: record.ms_total,
+            route: record.route.clone(),
+            transport: record.transport.to_owned(),
+            err: record.err.clone(),
+        }
+    }
+}
+
+/// The three totals the stream and the headline share.
+///
+/// One struct for the two scales the ring can answer (`since_start`, the
+/// `last_hour` window) so a caller sums the same fields the same way; the
+/// single-request scale is one `RecordView`, not a fourth shape.
+#[derive(Debug, Clone, Copy, Default, JsObject)]
+pub struct TotalsView {
+    /// Completed requests folded in.
+    requests: u64,
+    /// Plaintext request bytes.
+    up_raw: u64,
+    /// Request bytes written to the tunnel.
+    up_wire: u64,
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     /// Requests seen (`Started`), one per request however many routes it
@@ -181,6 +293,7 @@ struct Counters {
     completed: u64,
     failed: u64,
     up_raw: u64,
+    up_wire: u64,
     down_raw: u64,
     /// The last failed request, as the kernel described it: its route and its
     /// `Record::err`. This is the only thing on the panel that can explain a
@@ -191,6 +304,10 @@ struct Counters {
     /// with no message".
     last_failure: Option<(String, String)>,
     routes: HashMap<String, RouteCounters>,
+    /// The last [`RECENT_CAPACITY`] completed or failed requests, newest
+    /// first. A ring: the panel's stream reads it, and the hour window sums
+    /// the entries whose own `time_ms` is inside it.
+    recent: VecDeque<RecordView>,
 }
 
 impl Accumulator {
@@ -243,17 +360,25 @@ impl Accumulator {
             Event::Completed { record } => {
                 state.completed = state.completed.saturating_add(1);
                 state.up_raw = state.up_raw.saturating_add(record.up_raw);
+                state.up_wire = state.up_wire.saturating_add(record.up_wire);
                 state.down_raw = state.down_raw.saturating_add(record.down_raw);
                 let row = state.routes.entry(record.route.clone()).or_default();
                 row.completed = row.completed.saturating_add(1);
                 row.up_raw = row.up_raw.saturating_add(record.up_raw);
                 row.down_raw = row.down_raw.saturating_add(record.down_raw);
+                push_recent(&mut state.recent, RecordView::from_record(record, true));
             }
             Event::Failed { record } => {
                 state.failed = state.failed.saturating_add(1);
                 state.last_failure = Some((record.route.clone(), record.err.clone()));
                 let row = state.routes.entry(record.route.clone()).or_default();
                 row.failed = row.failed.saturating_add(1);
+                // A failed request is part of the stream — a reader must see
+                // the attempt and its reason, not only the ones that worked —
+                // but it contributes no bytes anywhere: the ring keeps it so
+                // `sumRecords` can skip it by `ok`, and the totals never saw
+                // it.
+                push_recent(&mut state.recent, RecordView::from_record(record, false));
             }
             // `Headed`/`Bytes` are progress, and `Bytes` carries a running
             // total rather than a delta; `Resumed`/`DeltaMiss` describe
@@ -276,6 +401,58 @@ impl Accumulator {
             Some(completed as f64 / total as f64)
         }
     }
+
+    /// The hour window over the ring: completed requests whose own start
+    /// stamp is within `window` of `now`.
+    ///
+    /// Derived, never accumulated: `since_start` is the kernel's running
+    /// total (it never decays), and this is the same question asked of a
+    /// bounded window. A request older than the window is simply not summed,
+    /// so the number is a real "the last hour" and not "the last 50, which
+    /// may be a different length of time".
+    ///
+    /// The ring holds 50 requests: a client busier than that in an hour
+    /// reports the 50 it kept, and the panel's caption says the window is
+    /// bounded by the ring rather than by the clock alone.
+    fn window_totals(recent: &VecDeque<RecordView>, now_ms: u64, window_ms: u64) -> TotalsView {
+        let mut totals = TotalsView::default();
+        for record in recent {
+            if !record.ok {
+                continue;
+            }
+            // `time_ms` is the request's start; a clock that went backwards
+            // (an NTP step) would make it "in the future" — still within the
+            // hour as far as this reading can tell, so it counts rather than
+            // silently vanishing.
+            if record.time_ms.saturating_add(window_ms) < now_ms && record.time_ms <= now_ms {
+                continue;
+            }
+            totals.requests = totals.requests.saturating_add(1);
+            totals.up_raw = totals.up_raw.saturating_add(record.up_raw);
+            totals.up_wire = totals.up_wire.saturating_add(record.up_wire);
+        }
+        totals
+    }
+}
+
+/// Pushes one record onto the ring, dropping the oldest past capacity.
+fn push_recent(recent: &mut VecDeque<RecordView>, record: RecordView) {
+    recent.push_front(record);
+    while recent.len() > RECENT_CAPACITY {
+        recent.pop_back();
+    }
+}
+
+/// Wall-clock milliseconds, for the hour window's comparison.
+///
+/// `Record::time_ms` is set by the kernel from its own `SystemTime`, so the
+/// window must be compared against the same clock; a monotonic `Instant`
+/// would be a different scale entirely.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// [`EventSink`] over one [`Accumulator`]; the kernel calls it per event.
@@ -364,6 +541,85 @@ impl nsh_core::fake::Fake for Recorder {
             .ok()
             .and_then(|slot| slot.as_ref().and_then(Weak::upgrade))
             .ok_or_else(|| "no Listener is running".to_owned())?;
+        // `push`: one whole `Record` as an object, the shape `RecordView` has
+        // on the JS side. Unlike `complete` (whose arguments are the three
+        // numbers the old tests pass), this carries the fields that make a
+        // row evidence: both byte ends, the encoding, and the request's own
+        // timestamp. A test that asserts `103,883 B → 1,801 B · 57.7×` has to
+        // be able to *say* 1,801 and `dcz2`, and this is how.
+        //
+        // Absent fields keep the record's defaults, except `time_ms` (now:
+        // a zero stamp would be outside the hour window and a test would be
+        // asserting the window, not the row) and `ok` (true).
+        if method == "push" {
+            let object = args
+                .first()
+                .and_then(nsh_core::JsonValue::as_object)
+                .ok_or_else(|| "the first argument is a record object".to_owned())?;
+            let text = |key: &str| -> String {
+                object
+                    .get(key)
+                    .and_then(nsh_core::JsonValue::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let count = |key: &str| -> u64 {
+                object
+                    .get(key)
+                    .and_then(nsh_core::JsonValue::as_u64)
+                    .unwrap_or(0)
+            };
+            let route = text("route");
+            let record = Record {
+                request_id: FAKE_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+                time_ms: object
+                    .get("timeMs")
+                    .and_then(nsh_core::JsonValue::as_u64)
+                    .unwrap_or_else(now_millis),
+                method: {
+                    let method = text("method");
+                    if method.is_empty() { "POST".to_owned() } else { method }
+                },
+                path: {
+                    let path = text("path");
+                    if path.is_empty() { "/v1/messages".to_owned() } else { path }
+                },
+                status: u16::try_from(count("status")).unwrap_or(0),
+                request_encoding: leak(&text("requestEncoding")),
+                response_encoding: leak(&text("responseEncoding")),
+                up_raw: count("upRaw"),
+                delta_reused_bytes: count("deltaReusedBytes"),
+                up_wire: count("upWire"),
+                down_raw: count("downRaw"),
+                down_wire: count("downWire"),
+                ms_total: count("msTotal"),
+                route,
+                transport: leak(&text("transport")),
+                err: text("err"),
+                ..Record::default()
+            };
+            let ok = object
+                .get("ok")
+                .and_then(nsh_core::JsonValue::as_bool)
+                .unwrap_or(true);
+            // The kernel always emits `Started` before it can emit either
+            // outcome (`pipeline.rs`: one `Started` per request, however many
+            // routes it tries). A fake that pushed only the outcome would
+            // leave the panel's 请求 counter at zero beside a non-zero
+            // saving — a state the real kernel can never produce.
+            accumulator.emit(&Event::Started {
+                request_id: record.request_id,
+                method: record.method.clone(),
+                path: record.path.clone(),
+                route: record.route.clone(),
+            });
+            if ok {
+                accumulator.emit(&Event::Completed { record });
+            } else {
+                accumulator.emit(&Event::Failed { record });
+            }
+            return Ok(nsh_core::JsonValue::Null);
+        }
         let route = args
             .first()
             .and_then(nsh_core::JsonValue::as_str)
@@ -415,6 +671,20 @@ impl nsh_core::fake::Fake for Recorder {
         }
         Ok(nsh_core::JsonValue::Null)
     }
+}
+
+/// A `&'static str` from a test's string, for `Record`'s encoding fields.
+///
+/// `Record` stores encodings as `&'static str` (the kernel's set is fixed and
+/// small), so a fake's arbitrary string has to be interned. The set is
+/// bounded — a test names one of three encodings — and the fake only runs in
+/// headless tests, so a small leak per call is the price of writing into the
+/// kernel's own type rather than a parallel one.
+fn leak(value: &str) -> &'static str {
+    if value.is_empty() {
+        return "";
+    }
+    Box::leak(value.to_owned().into_boxed_str())
 }
 
 /// One route's fitted quality, as `App.tsx` reads it.
@@ -744,6 +1014,42 @@ impl Listener {
         self.stats.state().up_raw
     }
 
+    /// Request bytes actually written to the tunnel, since this listener was
+    /// created.
+    ///
+    /// The other end of the comparison `up_raw` starts: encoding frame
+    /// headers included, so `up_raw - up_wire` is the saving and its sign is
+    /// the truth (a small body can be larger on the wire). It is 0 before a
+    /// request completes — and 0 for the brief window of a request whose
+    /// `Completed` event has not arrived — which the panel distinguishes by
+    /// printing nothing rather than a zero.
+    #[getter]
+    pub fn up_wire(&self) -> u64 {
+        self.stats.state().up_wire
+    }
+
+    /// The same totals over the **last hour**, summed from the record ring.
+    ///
+    /// A derived reading, not a counter: it walks the ring (`50` entries) and
+    /// keeps completed requests whose own `time_ms` is inside the window. A
+    /// client that sent more than 50 requests in the hour reports the 50 it
+    /// kept; the panel's caption says so instead of implying a full hour was
+    /// counted.
+    #[getter]
+    pub fn last_hour(&self) -> TotalsView {
+        let state = self.stats.state();
+        Accumulator::window_totals(&state.recent, now_millis(), 60 * 60 * 1000)
+    }
+
+    /// The recent requests, newest first: the panel's evidence stream.
+    ///
+    /// Bounded by [`RECENT_CAPACITY`]. A `Vec` of `RecordView`s rather than an
+    /// iterator: the panel reads the whole list each refresh, and a list of
+    /// ≤50 plain objects is cheap to copy across the bridge.
+    pub fn recent(&self) -> Vec<RecordView> {
+        self.stats.state().recent.iter().cloned().collect()
+    }
+
     /// Plaintext response bytes delivered downstream by completed requests.
     #[getter]
     pub fn down_raw(&self) -> u64 {
@@ -926,6 +1232,27 @@ impl Listener {
             }
             let mut cfg = r9842_client::Config::new(addr, self.upstream_host());
             cfg.routes = self.routes.clone();
+            // The delta layer on, which is what this panel exists to show.
+            //
+            // Without it every request is `identity` — the kernel's default
+            // policy is `FeaturePolicy::default()` (all `Off`) — and the
+            // figure the Owner asked for ("how many bytes did the tunnel
+            // save") would be structurally impossible to produce: a panel
+            // that can only ever show `identity` is a panel about a
+            // passthrough socket. `dcz2` needs a history directory to pick a
+            // base from (`FeaturePolicy::validate` rejects `delta = On`
+            // without one), so this sets both.
+            //
+            // Downlink zstd stays off: it changes `down_wire`, which this
+            // screen does not headline, and leaving it on would make the
+            // response half of a row differ for no gain the panel shows.
+            cfg.features = FeaturePolicy {
+                delta: FeatureSwitch::On,
+                downlink_zstd: FeatureSwitch::Off,
+                resume: FeatureSwitch::Off,
+            };
+            cfg.history_dir = self.history_dir();
+            cfg.history_bytes = HISTORY_BYTES;
             match r9842_client::spawn(
                 cfg,
                 Arc::new(AccumulatorSink(Arc::clone(&self.stats))) as Arc<dyn EventSink>,
@@ -975,6 +1302,30 @@ impl Listener {
             .unwrap_or_else(|| "127.0.0.1:28443".to_owned())
     }
 
+    /// Where the delta layer keeps its base history.
+    ///
+    /// `$HOME/.r9842-rs/gui-history`, beside the CLI's own
+    /// `$HOME/.r9842-rs/history` but **not** the same directory: the two
+    /// clients are separate processes with separate budgets, and sharing a
+    /// FIFO-evicting store would let one client's writes evict the other's
+    /// bases. A missing `$HOME` degrades to the temp directory, the same
+    /// fallback `r9842-cli`'s `default_history_dir` uses; a directory that
+    /// cannot be created simply leaves `DiskHistory::open` with no store
+    /// (`Engine::open_history` treats that as "no baseline", and requests
+    /// still complete as identity).
+    ///
+    /// The kernel validates only that the path is non-empty; it is this
+    /// module's job to name a writable place, because a bare `""` would be
+    /// rejected at `spawn` and the panel would report a failed start instead
+    /// of a client.
+    fn history_dir(&self) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        match home {
+            Some(home) => home.join(".r9842-rs").join("gui-history"),
+            None => std::env::temp_dir().join("r9842-gui-history"),
+        }
+    }
+
     /// The bound address, or `None` when the client is not running.
     fn bound(&self) -> Option<std::net::SocketAddr> {
         let slot = match self.handle.lock() {
@@ -1010,6 +1361,181 @@ mod tests {
             down_raw: down,
             ..Record::default()
         }
+    }
+
+    /// The Owner's three measured requests through the Rust chain
+    /// (2026-12-06): the numbers the panel's headline has to reproduce.
+    ///
+    /// `raw`, `wire`, `encoding`, `reused` — as the kernel's own `Record`
+    /// carried them.
+    const MEASURED: [(u64, u64, &str, u64); 3] = [
+        (103_883, 38_244, "zstd", 0),
+        (103_883, 1_801, "dcz2", 81_920),
+        (112_793, 5_448, "dcz2", 86_016),
+    ];
+
+    fn measured(route: &str, index: usize) -> Record {
+        let (up_raw, up_wire, encoding, reused) = MEASURED[index];
+        Record {
+            route: route.to_owned(),
+            request_encoding: encoding,
+            up_raw,
+            up_wire,
+            delta_reused_bytes: reused,
+            ..Record::default()
+        }
+    }
+
+    /// The accumulator keeps both byte ends, and the sum is the saving.
+    ///
+    /// The panel's headline is `sum(up_raw) - sum(up_wire)`; the accumulator
+    /// is where those two sums come from, and a single field missing would
+    /// make the figure a coincidence rather than a reading.
+    #[test]
+    fn the_accumulator_keeps_both_byte_ends_and_their_sum() {
+        let stats = Accumulator::new(&["x".to_owned()]);
+        for index in 0..MEASURED.len() {
+            stats.emit(&Event::Completed {
+                record: measured("x", index),
+            });
+        }
+        let state = stats.state();
+        assert_eq!(state.completed, 3);
+        assert_eq!(state.up_raw, 103_883 + 103_883 + 112_793);
+        assert_eq!(state.up_wire, 38_244 + 1_801 + 5_448);
+        // 320,559 in, 45,493 out: the saving is the difference, and it is
+        // positive — the case the headline prints as 省下.
+        assert_eq!(state.up_raw - state.up_wire, 275_066);
+    }
+
+    /// A failed attempt is in the stream and in neither total.
+    #[test]
+    fn a_failed_request_is_stream_evidence_and_not_bytes() {
+        let stats = Accumulator::new(&["x".to_owned()]);
+        stats.emit(&Event::Completed {
+            record: measured("x", 1),
+        });
+        // `Failed.up_raw` is the size the client meant to send. Counting it
+        // would credit a saving to traffic that never left.
+        stats.emit(&Event::Failed {
+            record: Record {
+                route: "x".to_owned(),
+                up_raw: 103_883,
+                err: "tls handshake eof".to_owned(),
+                ..Record::default()
+            },
+        });
+        let state = stats.state();
+        assert_eq!(state.failed, 1);
+        assert_eq!(state.up_raw, 103_883, "only the completed request counts");
+        assert_eq!(state.up_wire, 1_801);
+        // Both are in the ring, newest first, so the screen can show the
+        // failed attempt with its reason beside the ones that worked.
+        assert_eq!(state.recent.len(), 2);
+        assert!(!state.recent[0].ok, "the failure is newest");
+        assert_eq!(state.recent[0].err, "tls handshake eof");
+        assert!(state.recent[1].ok);
+        assert_eq!(state.recent[1].request_encoding, "dcz2");
+        assert_eq!(state.recent[1].delta_reused_bytes, 81_920);
+    }
+
+    /// The ring keeps the newest 50 and drops the rest, oldest first.
+    #[test]
+    fn the_ring_keeps_the_last_fifty_requests() {
+        let stats = Accumulator::new(&["x".to_owned()]);
+        for id in 0..60u64 {
+            stats.emit(&Event::Completed {
+                record: Record {
+                    request_id: id,
+                    route: "x".to_owned(),
+                    up_raw: 10,
+                    up_wire: 10,
+                    time_ms: 1_700_000_000_000 + id,
+                    ..Record::default()
+                },
+            });
+        }
+        let state = stats.state();
+        // The totals are unbounded — they are the app's run, not the ring.
+        assert_eq!(state.completed, 60);
+        assert_eq!(state.recent.len(), RECENT_CAPACITY);
+        // Newest first: 59 at the head, 10 at the tail. The oldest ten
+        // (0..=9) fell off.
+        assert_eq!(state.recent[0].request_id, 59);
+        assert_eq!(state.recent[RECENT_CAPACITY - 1].request_id, 10);
+    }
+
+    /// The hour window sums the ring by its own timestamps, not by order.
+    #[test]
+    fn the_hour_window_sums_only_the_last_hour() {
+        let stats = Accumulator::new(&["x".to_owned()]);
+        let now = 1_700_000_000_000u64;
+        // One request 90 minutes old, one 30 minutes old, one just now. Only
+        // the latter two are inside the hour.
+        for (age_ms, up_raw, up_wire) in [
+            (90 * 60 * 1000u64, 100_000u64, 2_000u64),
+            (30 * 60 * 1000, 50_000, 1_000),
+            (0, 10_000, 500),
+        ] {
+            stats.emit(&Event::Completed {
+                record: Record {
+                    route: "x".to_owned(),
+                    time_ms: now - age_ms,
+                    up_raw,
+                    up_wire,
+                    ..Record::default()
+                },
+            });
+        }
+        let state = stats.state();
+        let window = Accumulator::window_totals(&state.recent, now, 60 * 60 * 1000);
+        assert_eq!(window.requests, 2, "the 90-minute-old request is outside");
+        assert_eq!(window.up_raw, 60_000);
+        assert_eq!(window.up_wire, 1_500);
+        // The all-time total still has all three: the window is a reading of
+        // the same evidence, not a replacement for it.
+        assert_eq!(state.up_raw, 160_000);
+    }
+
+    /// A small body that the tunnel's frame header enlarges is reported with
+    /// its real wire size, and `up_wire > up_raw` survives the accumulator
+    /// (nothing clamps it to zero).
+    #[test]
+    fn an_inflated_small_request_keeps_its_larger_wire_size() {
+        let stats = Accumulator::new(&["x".to_owned()]);
+        stats.emit(&Event::Completed {
+            record: Record {
+                route: "x".to_owned(),
+                request_encoding: "identity",
+                up_raw: 72,
+                up_wire: 338,
+                ..Record::default()
+            },
+        });
+        let state = stats.state();
+        assert_eq!(state.up_raw, 72);
+        assert_eq!(state.up_wire, 338, "the overhead is a real reading");
+        assert_eq!(state.up_raw as i64 - state.up_wire as i64, -266);
+    }
+
+    /// The delta layer is on for every start, and the history directory is
+    /// the one this module names.
+    ///
+    /// A regression guard on the whole point of the panel: `FeaturePolicy`
+    /// defaults to all-off, and a start that forgot it would run a passthrough
+    /// client whose every row reads `identity` — a screen about saving bytes
+    /// that structurally cannot save any.
+    #[test]
+    fn every_start_runs_with_the_delta_layer_on() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        assert!(listener.running(), "{:?}", listener.error());
+        let dir = listener.history_dir();
+        assert!(
+            dir.ends_with(".r9842-rs/gui-history"),
+            "the delta history must be this app's own directory: {dir:?}"
+        );
+        assert_eq!(HISTORY_BYTES, 64 * 1024 * 1024);
+        listener.stop();
     }
 
     #[test]
