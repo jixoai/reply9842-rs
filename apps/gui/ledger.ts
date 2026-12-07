@@ -197,6 +197,20 @@ export function formatMs(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/// `02:14:08` with hours, `14:08` without, from the kernel's own `uptime`.
+///
+/// Formatting, never a clock: the seconds come from the Rust side's `Instant`.
+/// Shared by the footer and the menu bar's status line, one formatter: two
+/// callers that printed one uptime differently would read as two kernels.
+export function duration(seconds: number): string {
+  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = Math.round(seconds % 60);
+  if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(rest)}`;
+  return `${pad(minutes)}:${pad(rest)}`;
+}
+
 /// `18:09:01` from a Unix millisecond stamp, in the machine's time zone.
 export function clockOf(timeMs: number): string {
   const date = new Date(timeMs);

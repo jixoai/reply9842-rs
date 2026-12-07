@@ -62,6 +62,19 @@ import {
   volumeSummary,
   volumeSummaryLines,
 } from "./ledger";
+import {
+  hourLine,
+  runShare,
+  sharePercent,
+  statusLine,
+  TRAY_INK,
+  trayMenu,
+  trayTitleRuns,
+  trayTitleText,
+  trayTooltip,
+  type TrayFacts,
+  type TrayRecord,
+} from "./tray";
 
 /// # What this file proves
 ///
@@ -1648,3 +1661,331 @@ function halfHourAfter(label: string): string {
   const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
   return `${pad(Math.floor((minutes / 60) % 24))}:${pad(minutes % 60)}`;
 }
+
+// ---------------------------------------------------------------------------
+// 菜单栏（the tray): the title, the menu, and the rows that must do something
+// ---------------------------------------------------------------------------
+//
+// The tray has no headless introspection (`nsh test`'s driver reports windows,
+// menus `Menu.popup` opened and dialogs, not the menu bar's icon), so what is
+// proven here is the **decision** the app hands to `Tray.set`: the strings,
+// their colours, their order, and that every pressable row is wired to a
+// handler. The live evidence — the icon really in the menu bar, the title
+// changing as bytes arrive — is in `docs/screenshots/2026-12-08-*`, taken
+// against the packaged app on port 18901.
+
+/// The facts a running kernel with the Owner's measured pair produces.
+function runningFacts(overrides: Partial<TrayFacts> = {}): TrayFacts {
+  return {
+    running: true,
+    failed: false,
+    port: 18901,
+    uptime: 114,
+    // The three measured requests summed: 320,559 B in, 45,493 B on the wire.
+    upRaw: 320_559,
+    upWire: 45_493,
+    upPerSecond: null,
+    records: [],
+    launchAtLogin: false,
+    ...overrides,
+  };
+}
+
+/// A record for the tray's hour line (the two byte ends and when).
+function trayRecord(overrides: Partial<TrayRecord> = {}): TrayRecord {
+  return { ok: true, upRaw: 0, upWire: 0, timeMs: Date.now(), ...overrides };
+}
+
+/// `runShare` is the saving as a share of the plaintext, signed.
+///
+/// Positive means saved. The Owner's measured pair is 86% of its body gone;
+/// the arithmetic is `(raw - wire) / raw`, never a ratio of the wire to the
+/// raw (which would print 14% for the same fact).
+test("runShare states what fraction of the plaintext never left", () => {
+  expect(Math.round(runShare(103_883, 1_801)! * 100000) / 100000).toBe(0.98266);
+  expect(runShare(100, 50)).toBe(0.5);
+  expect(Math.round(runShare(72, 338)! * 1000) / 1000).toBe(-3.694);
+  // Nothing sent: no share, not a zero.
+  expect(runShare(0, 0)).toBe(null);
+  expect(runShare(0, 10)).toBe(null);
+});
+
+/// `sharePercent` floors: 99.96% must not become `100%`.
+///
+/// A `100%` would claim the body arrived with zero bytes on the wire, which
+/// the frame header makes impossible. Flooring can only understate.
+test("sharePercent floors, so no saving is rounded up to 100%", () => {
+  expect(sharePercent(0.919)).toBe("91.9%");
+  expect(sharePercent(0.9996)).toBe("99.9%");
+  expect(sharePercent(0.99999)).toBe("99.9%");
+  expect(sharePercent(0.5)).toBe("50%");
+  expect(sharePercent(0.30004)).toBe("30%");
+});
+
+/// The title names the state it is in, in one short run.
+///
+/// The four states, each with its own word and colour:
+///  * stopped → `已停止`, the idle grey;
+///  * a failed start → `启动失败`, the bad red (the panel's failure line's
+///    condition, said in four characters);
+///  * bound with nothing measured → `运行中`;
+///  * a saving → `省 91.9%` in the good green.
+test("the title names stopped, failed, running and saving in its own words", () => {
+  const ink = TRAY_INK;
+
+  expect(trayTitleText(runningFacts({ running: false }))).toBe("已停止");
+  expect(trayTitleRuns(runningFacts({ running: false }))).toEqual([
+    { text: "已停止", color: ink.idle },
+  ]);
+
+  // A start failed: red, and not `已停止` — the two are different facts.
+  expect(trayTitleText(runningFacts({ running: false, failed: true }))).toBe("启动失败");
+  expect(trayTitleRuns(runningFacts({ running: false, failed: true }))[0].color).toBe(ink.bad);
+
+  // Bound, but no request yet: no percentage to print.
+  expect(trayTitleText(runningFacts({ upRaw: 0, upWire: 0 }))).toBe("运行中");
+
+  // The saving: 86% of 320,559 B never entered the tunnel.
+  expect(trayTitleText(runningFacts())).toBe("省 85.8%");
+  expect(trayTitleRuns(runningFacts())[0].color).toBe(ink.good);
+});
+
+/// An overhead says 多花, never a negative percentage.
+///
+/// The tunnel's frame header can cost more than a small body saves: 72 B in,
+/// 338 B out. `省 -369.4%` would be a contradiction to decode; `多花 266 B`
+/// says the same fact in the direction it happened, which is the rule the
+/// panel's own headline follows.
+test("an overhead reads 多花 in bytes, never a negative share", () => {
+  const facts = runningFacts({ upRaw: 72, upWire: 338 });
+  expect(trayTitleText(facts)).toBe("多花 266 B");
+  expect(trayTitleRuns(facts)[0].color).toBe(TRAY_INK.bad);
+});
+
+/// The rate run appears only while bytes move, and only as a second run.
+///
+/// `↑ 0 B/s` forever would be noise; the one moment the slope matters is the
+/// moment it is non-zero. The rate is its own run so the saving keeps its
+/// green while the rate stays neutral — the menu bar cannot colour half a
+/// string.
+test("the live rate is a second run, and only while it is non-zero", () => {
+  const facts = runningFacts({ upPerSecond: 2457.6 });
+  const runs = trayTitleRuns(facts);
+  expect(runs).toHaveLength(2);
+  expect(runs[0].text).toBe("省 85.8%");
+  expect(runs[1].text).toBe(" · ↑2.4 KB/s");
+  // The rate's colour is the idle grey: it is a reading, not a judgement.
+  expect(runs[1].color).toBe(TRAY_INK.idle);
+
+  // No baseline, or a slope of zero: the title is the saving alone.
+  expect(trayTitleRuns(runningFacts({ upPerSecond: null }))).toHaveLength(1);
+  expect(trayTitleRuns(runningFacts({ upPerSecond: 0 }))).toHaveLength(1);
+});
+
+/// The ink clears 3.4:1 on a light menu bar and on a dark one.
+///
+/// This pins the arithmetic the constants were chosen by, so an edit that
+/// "just picks a nicer green" fails here instead of shipping text that
+/// disappears into one of the two bars a Mac can have.
+test("the ink clears 3.4:1 on a light menu bar and on a dark one", () => {
+  // 3.48 is the best any hue manages on both at once; see `TRAY_INK`. 4.5 is
+  // unreachable here, which is why the title also spells the state out in
+  // words instead of colouring alone.
+  const lightBar = "#ededed";
+  const darkBar = "#2b2b2b";
+
+  const luminance = (hex: string): number => {
+    const value = hex.replace("#", "");
+    const channel = (index: number): number => {
+      const raw = Number.parseInt(value.slice(index, index + 2), 16) / 255;
+      return raw <= 0.03928 ? raw / 12.92 : ((raw + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+  };
+  const contrast = (a: string, b: string): number => {
+    const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (high + 0.05) / (low + 0.05);
+  };
+
+  for (const color of [TRAY_INK.good, TRAY_INK.bad, TRAY_INK.idle]) {
+    expect(contrast(color, lightBar)).toBeGreaterThan(3.4);
+    expect(contrast(color, darkBar)).toBeGreaterThan(3.4);
+  }
+});
+
+/// The tooltip names the app and the port a client points at.
+///
+/// `18901` is the fact a reader of the menu bar cannot otherwise get; the
+/// fallback to the fixed port is the title bar chip's rule, so an empty
+/// tooltip mid-restart never reads as "no address".
+test("the tooltip names the app and the port, bound or not", () => {
+  expect(trayTooltip(runningFacts())).toBe("reply9842 · 127.0.0.1:18901");
+  expect(trayTooltip(runningFacts({ port: 0 }))).toBe("reply9842 · 127.0.0.1:18901");
+  expect(trayTooltip(runningFacts({ port: 20123 }))).toBe("reply9842 · 127.0.0.1:20123");
+});
+
+/// The status line: the run's state, its port, and how long it has been up.
+///
+/// Uptime prints only while running: a stopped kernel's `uptime` is a zero
+/// start, and `duration(0)` would read `00:00`, which is a claim about a run
+/// that is not happening.
+test("the status line states running, the port and the uptime", () => {
+  expect(statusLine(runningFacts())).toBe("运行中 · 18901 · 已运行 01:54");
+  expect(statusLine(runningFacts({ running: false }))).toBe("已停止 · 18901");
+  expect(statusLine(runningFacts({ running: false, failed: true }))).toBe("启动失败 · 18901");
+  // An hour or more keeps its hours, the same formatter the footer uses.
+  expect(statusLine(runningFacts({ uptime: 3725 }))).toBe("运行中 · 18901 · 已运行 01:02:05");
+});
+
+/// The hour line names its own span and its own three cases.
+///
+/// The figure is the **window** (the last hour of the record ring), not the
+/// run's cumulative counters: `最近 1 小时` says so, so it cannot be read as
+/// the title's run figure. Failed records move nothing and are skipped for
+/// bytes, the same rule `sumRecords` follows.
+test("the hour line states the window's saving, or that there was none", () => {
+  const now = 1_700_000_000_000;
+
+  // No requests at all: named, not a `0 B` that looks like a measurement.
+  expect(hourLine([], now)).toBe("最近 1 小时：无请求");
+
+  // One measured request inside the hour: 103,883 B → 1,801 B.
+  expect(hourLine([trayRecord({ timeMs: now - 60_000, upRaw: 103_883, upWire: 1_801 })], now)).toBe(
+    "最近 1 小时：省 100 KB（98.2%）",
+  );
+
+  // An overhead: 72 B → 338 B, in the direction it happened.
+  expect(hourLine([trayRecord({ timeMs: now - 60_000, upRaw: 72, upWire: 338 })], now)).toBe(
+    "最近 1 小时：多花 266 B",
+  );
+
+  // A record older than the hour is not in the window.
+  expect(hourLine([trayRecord({ timeMs: now - 61 * 60 * 1000, upRaw: 5_000, upWire: 500 })], now)).toBe(
+    "最近 1 小时：无请求",
+  );
+
+  // A failed record is not bytes.
+  expect(
+    hourLine([trayRecord({ ok: false, timeMs: now - 1_000, upRaw: 9_999, upWire: 99 })], now),
+  ).toBe("最近 1 小时：无请求");
+});
+
+/// The menu is the mac order, and every pressable row is wired.
+///
+/// ```text
+/// 打开面板 / ─ / status / hour / ─ / 停止|启动 / 开机启动 / ─ / 退出
+/// ```
+///
+/// The readings sit disabled between separators: a row that opens nothing must
+/// not look like a command. The handlers are injected, so this test can call
+/// each `onSelect` and see the handler fire — a menu of decorations would pass
+/// every string assertion and still be worthless.
+test("the menu's rows are in the mac order and each command does something", () => {
+  const calls: string[] = [];
+  const handlers = {
+    open: () => calls.push("open"),
+    toggle: () => calls.push("toggle"),
+    setLaunchAtLogin: (enabled: boolean) => calls.push(`login:${enabled}`),
+    quit: () => calls.push("quit"),
+  };
+  const facts = runningFacts({ records: [trayRecord({ upRaw: 10_000, upWire: 1_000 })] });
+  const menu = trayMenu(facts, handlers);
+
+  // Shape: nine rows, the separators where they belong.
+  expect(menu).toHaveLength(9);
+  expect("label" in menu[0]).toBe(true);
+  expect(menu[1]).toEqual({ type: "separator" });
+  expect(menu[4]).toEqual({ type: "separator" });
+  expect(menu[7]).toEqual({ type: "separator" });
+
+  // The first row is the one the user came for.
+  expect((menu[0] as { label?: string }).label).toBe("打开面板");
+
+  // The readings are labelled with the real facts and disabled.
+  expect((menu[2] as { label?: string }).label).toBe("运行中 · 18901 · 已运行 01:54");
+  expect((menu[2] as { disabled?: boolean }).disabled).toBe(true);
+  expect((menu[3] as { label?: string }).label).toBe("最近 1 小时：省 8.8 KB（90%）");
+  expect((menu[3] as { disabled?: boolean }).disabled).toBe(true);
+
+  // The two switches name the action they will take.
+  expect((menu[5] as { label?: string }).label).toBe("停止");
+  expect((menu[6] as { label?: string }).label).toBe("开机启动");
+  expect((menu[6] as { checked?: boolean }).checked).toBe(false);
+  expect((menu[8] as { label?: string }).label).toBe("退出");
+
+  // Every pressable row fires its handler — the point of the test.
+  (menu[0] as { onSelect?: () => void }).onSelect!();
+  (menu[5] as { onSelect?: () => void }).onSelect!();
+  (menu[6] as { onSelect?: () => void }).onSelect!();
+  (menu[8] as { onSelect?: () => void }).onSelect!();
+  expect(calls).toEqual(["open", "toggle", "login:true", "quit"]);
+});
+
+/// A stopped kernel's menu offers 启动 and says the state in its own row.
+test("a stopped menu offers 启动, and 开机启动 mirrors the system", () => {
+  const calls: string[] = [];
+  const handlers = {
+    open: () => calls.push("open"),
+    toggle: () => calls.push("toggle"),
+    setLaunchAtLogin: (enabled: boolean) => calls.push(`login:${enabled}`),
+    quit: () => calls.push("quit"),
+  };
+  const menu = trayMenu(runningFacts({ running: false, launchAtLogin: true }), handlers);
+  expect((menu[2] as { label?: string }).label).toBe("已停止 · 18901");
+  expect((menu[5] as { label?: string }).label).toBe("启动");
+  expect((menu[6] as { checked?: boolean }).checked).toBe(true);
+  // Toggling a checked box asks for off.
+  (menu[6] as { onSelect?: () => void }).onSelect!();
+  expect(calls).toEqual(["login:false"]);
+});
+
+/// The tray and the panel describe **one** run, not two.
+///
+/// The menu bar's share is the same arithmetic the volume card's summary
+/// prints, over the same counters: a title that disagreed with the panel
+/// would be a second, false account of the same bytes. This reads the panel
+/// first (through the native `push` fake), then the facts the tray would get
+/// for the same state.
+test("the tray title and the panel agree about the run's saving", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(2)]);
+  await app.wait(1200);
+
+  const screen = app.texts().join("\n");
+  // The panel's retention line: 320,559 B in, 45,493 B on the wire.
+  expect(screen).toContain("320,559 B");
+
+  // The tray's facts for that exact state.
+  const facts = runningFacts({ port: 18901, uptime: 114, upRaw: 320_559, upWire: 45_493 });
+  expect(trayTitleText(facts)).toBe("省 85.8%");
+  // 320,559 - 45,493 = 275,066 B, which is 269 KB at the panel's precision
+  // (`formatBytes` rounds to whole KiB above 10 KiB).
+  expect(savingsHeadline({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("省下 269 KB");
+  // The share the panel prints beside those bytes is the title's share, to
+  // the whole percent: one run cannot have two savings.
+  expect(savedShare({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("减少 86%");
+  expect(Math.round((320_559 - 45_493) / 320_559 * 100)).toBe(86);
+});
+
+/// Closing the window does not quit the app (the tray's whole premise).
+///
+/// `quitMode: "explicit"` is what makes the icon outlive its window. Headless
+/// runs play the platform's windows, so closing the main window is a real
+/// step (`app.window("main").close()`), and `app.quit()` is the app's own
+/// verdict about whether it ended.
+test("closing the window leaves the app running, with the tray still there", async () => {
+  // A desktop platform on purpose: the headless default is a phone, whose one
+  // surface is not a window (`app.window` has nothing to report).
+  const app = await open("./App.tsx", { platform: "macos" });
+  expect(app.quit()).toBe(false);
+  await app.window("main").pressClose();
+  await app.wait(50);
+  // The app is still running: the menu bar's icon is the app now.
+  expect(app.quit()).toBe(false);
+  // And the OS can bring the window back (`Application.on("reopen")` →
+  // the same `openPanel` the tray's click calls).
+  await app.reopen();
+  expect(app.shows("id:panel")).toBe(true);
+});

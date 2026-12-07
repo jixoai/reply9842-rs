@@ -10,15 +10,18 @@ import {
   Canvas,
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
-import { Window } from "nsh/desktop";
+import { Application, Tray, Window, isAvailable } from "nsh/desktop";
 import { Tab, Tabs } from "nsh/base";
 import { Listener } from "reply9842-native";
+import trayIcon from "./assets/tray.svg";
+import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
 import {
   axisTicks,
   axisTickYs,
   bucketSeries,
   clockOf,
   deltaRate,
+  duration,
   emptyChartNote,
   emptyTrafficNote,
   encodingTone,
@@ -1572,15 +1575,9 @@ function paintDisc(
 
 /// `02:14:08` with hours, `14:08` without, from the kernel's own `uptime`.
 ///
-/// Formatting, never a clock: the seconds come from the Rust side's `Instant`.
-function duration(seconds: number): string {
-  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds / 60) % 60;
-  const rest = Math.round(seconds % 60);
-  if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(rest)}`;
-  return `${pad(minutes)}:${pad(rest)}`;
-}
+/// The formatter itself lives in `ledger.ts` (`duration`) because the menu
+/// bar's status line prints the same uptime: two implementations of one
+/// figure would eventually disagree.
 
 /// How long the copy chip says 已复制 before it goes back to the address.
 ///
@@ -2303,11 +2300,159 @@ function App() {
     return () => clearInterval(timer);
   });
 
+  // ---------------------------------------------------------------------
+  // The menu bar (the tray)
+  // ---------------------------------------------------------------------
+
+  // Whether the panel's window is open. **Controlled** (`<Window open>`), not
+  // left to the component's own default: with `quitMode: "explicit"` the user
+  // can close the window and keep the menu bar's icon, and this signal is
+  // then the only thing that can open it again. A closed window leaves
+  // `Window.get("main")` null — its ref goes with it — so `show()` alone
+  // cannot bring it back; setting this to true is what re-creates it.
+  const windowOpen = signal(true);
+
+  /// Shows and focuses the panel's window — the tray's left click and its
+  /// 打开面板 row, and the macOS `reopen` event (a Dock or Finder click while
+  /// no window is open, which is a real state once the quit mode is
+  /// `explicit`).
+  ///
+  /// Two paths, because a closed window is a different thing from a hidden
+  /// one: an open window is `show()`+`focus()`ed through its ref (restoring it
+  /// from the Dock), while a closed one is re-created by setting `windowOpen`
+  /// — `Window.get` returns null once the ref is gone, which is exactly when
+  /// the signal matters.
+  function openPanel(): void {
+    if (!windowOpen()) {
+      windowOpen.set(true);
+      return;
+    }
+    const main = Window.get("main");
+    if (main === null) return;
+    main.show();
+    main.focus();
+  }
+
+  /// Stops the kernel if it runs, starts it if it does not — the title bar's
+  /// power button and the tray's 停止/启动 row, one implementation.
+  ///
+  /// `refresh()` and `updated.set` run immediately after: the button used to
+  /// update them by hand, and a tray press deserves the same immediate
+  /// feedback rather than waiting up to a second for the poll.
+  function toggleKernel(): void {
+    if (listener.running) listener.stop();
+    else listener.start();
+    refresh();
+    updated.set(Date.now());
+  }
+
+  // Whether the system opens the app at login, as the system last said. Read
+  // once at start (and again after the user flips it), never polled: the
+  // system's own settings window is the truth, and asking every second would
+  // be a login-item read per second for a value nobody changed.
+  //
+  // It starts `false` and is corrected asynchronously. That is honest: on
+  // macOS the first read can resolve `false` while the user waits for Login
+  // Items approval (`launchAtLogin()`'s own note), so the menu shows an
+  // unchecked box until the system says otherwise, rather than promising a
+  // setting this app has not read.
+  const launchAtLogin = signal(false);
+  effect(() => {
+    if (!isAvailable) return;
+    let live = true;
+    void Application.launchAtLogin().then(
+      (on) => {
+        if (live) launchAtLogin.set(on);
+      },
+      () => {
+        // Not an error to show: a view that cannot launch at login simply has
+        // no login item, which is what the unchecked box says.
+      },
+    );
+    return () => {
+      live = false;
+    };
+  });
+
+  // Closing the last window must not quit the app: the icon in the menu bar
+  // is the app while no window is open. `explicit` is what says so — the
+  // default `platform` quits on Windows and Linux — and this app has one
+  // lifecycle on all three.
+  //
+  // Its own effect, not a line in the tray's: that one runs every second, and
+  // a setting that never changes deserves one call. (The docs' ordering is
+  // what makes it safe: the quit mode is decided when the window closes, and
+  // effects have run long before a user can press a close button.)
+  effect(() => {
+    if (!isAvailable) return;
+    Application.setQuitMode("explicit");
+  });
+
+  // The tray itself. An `effect` is what makes the title follow the data:
+  // the API reads the signals this callback reads, so a new `port()`, `upRaw()`
+  // or `running()` re-runs it and re-sets the tray — no timer of our own.
+  //
+  // The reads below are inline for the same reason the panel's are: a
+  // `const facts = ...` built once would freeze at the first frame.
+  effect(() => {
+    if (!isAvailable) return;
+
+    const facts: TrayFacts = {
+      running: running(),
+      failed: !running() && lastError() !== "",
+      port: port(),
+      uptime: uptime(),
+      upRaw: runUpRaw(),
+      upWire: runUpWire(),
+      upPerSecond: upRate(),
+      records: records(),
+      launchAtLogin: launchAtLogin(),
+    };
+
+    Tray.set({
+      icon: trayIcon,
+      tooltip: trayTooltip(facts),
+      title: trayTitleRuns(facts),
+      menu: trayMenu(facts, {
+        open: openPanel,
+        toggle: toggleKernel,
+        setLaunchAtLogin: (enabled) => {
+          // Optimistic, then re-read: the checkbox follows the write at once
+          // (no second of a stale mark), and the system's answer replaces it
+          // as soon as it comes — including when the write was refused
+          // (`ERR_ACCESS_DENIED`, a login item the user must approve).
+          const reread = (): void => {
+            void Application.launchAtLogin().then(launchAtLogin.set, () => {});
+          };
+          launchAtLogin.set(enabled);
+          void Application.setLaunchAtLogin(enabled).then(reread, reread);
+        },
+        quit: () => Application.quit(),
+      }),
+      // Left click opens the window: the macOS habit, and the one that makes
+      // the icon useful without a second gesture.
+      onClick: openPanel,
+    });
+  });
+
+  // The OS asking the app to show itself: a Dock or Finder click, or a later
+  // launch, while no window is open. With `quitMode: "explicit"` that state
+  // is reachable (close the window, keep the icon in the menu bar), so this
+  // listener is what makes the traffic lights meaningful again. Registered
+  // in an `effect` so it goes with the component, and `openPanel` is the
+  // same path the tray's click takes.
+  effect(() => {
+    if (!isAvailable) return;
+    return Application.on("reopen", () => openPanel());
+  });
+
   return (
     // Transparent window + the system's own material behind the content is
     // what actually puts the wallpaper through the cards.
     <Window
       id="main"
+      open={windowOpen()}
+      onOpenChange={(event) => windowOpen.set(event.open)}
       defaultSize={{ width: 860, height: 900 }}
       minSize={{ width: 640, height: 560 }}
       titleBar={{ style: "hidden", height: 46 }}
@@ -2364,12 +2509,7 @@ function App() {
             label={running() ? "停止" : "启动"}
             primary={running()}
             size={26}
-            onPress={() => {
-              if (listener.running) listener.stop();
-              else listener.start();
-              refresh();
-              updated.set(Date.now());
-            }}
+            onPress={toggleKernel}
           />
         </View>
 
