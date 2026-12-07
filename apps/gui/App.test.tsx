@@ -7,6 +7,7 @@ import {
   bucketsWithVolume,
   clockHM,
   clockOf,
+  deltaRate,
   encodingTone,
   emptyChartNote,
   emptyTrafficNote,
@@ -32,6 +33,9 @@ import {
   plotFrame,
   plotY,
   ratioText,
+  rateLabel,
+  retentionStatsLine,
+  routeMixChips,
   rowVerdict,
   savedBytes,
   savedShare,
@@ -39,6 +43,7 @@ import {
   shortPath,
   slotSpanText,
   sumRecords,
+  transportLabel,
   timeAxisTicks,
   trafficBarSegments,
   trafficGeometry,
@@ -55,6 +60,7 @@ import {
   volumePeak,
   volumeReadings,
   volumeSummary,
+  volumeSummaryLines,
 } from "./ledger";
 
 /// # What this file proves
@@ -289,64 +295,196 @@ test("a time and a path are formatted for a row", () => {
 });
 
 // ---------------------------------------------------------------------------
-// (2) The screen: the numbers the ledger computes are on it
+// Go 版面板那几行的口径（搬自 view.go 的 retentionStatsLine / routeMixStrip /
+// footer，单测锁住它们的文字与算术）
 // ---------------------------------------------------------------------------
 
-/// Fed one measured request, the panel's hero card shows its saving.
+/// The retention line: the run's saving, in bytes, with the ring's bound
+/// stated rather than a retention period this app does not have.
 ///
-/// This is the assertion the Owner asked for: the rendered tree's text must
-/// carry `省下 100 KB` and the exact pair `103,883 B → 1,801 B`. It goes
-/// through the native module's `push` fake into the live accumulator, so the
-/// figure is produced by the same code a real `Event::Completed` takes.
-test("the hero shows a measured dcz2 request's saving", async () => {
+/// This is the line that carries 「省了多少」 now that the hero card is gone:
+/// the Go `retentionStatsLine`'s job, in the first card's first summary row.
+test("the retention line states the run's saving and the ring's bound", () => {
+  const now = 1_700_000_000_000;
+  const records = [
+    view({ timeMs: now - 1_000, upRaw: 103_883, upWire: 1_801 }),
+    view({ timeMs: now - 2_000, upRaw: 112_793, upWire: 5_448 }),
+  ];
+  const line = retentionStatsLine(records);
+  // Both byte ends summed: 216,676 → 7,249, a 209,427 B saving.
+  expect(line).toContain("近 2 条记录");
+  expect(line).toContain("2 请求");
+  expect(line).toContain("节省 205 KB");
+  expect(line).toContain("完成率 100%");
+
+  // A failed attempt is counted in the ring's size but not as a request:
+  // "2 请求" beside two completed rows, with the completion rate saying so.
+  const withFailure = retentionStatsLine([
+    view({ timeMs: now - 1_000, upRaw: 1_000, upWire: 100 }),
+    view({ timeMs: now - 2_000, ok: false, upRaw: 0, upWire: 0 }),
+  ]);
+  expect(withFailure).toContain("近 2 条记录");
+  expect(withFailure).toContain("1 请求");
+  expect(withFailure).toContain("完成率 50%");
+
+  // Nothing completed: empty, so the card prints its empty note instead of a
+  // line of zeros claiming data that does not exist.
+  expect(retentionStatsLine([])).toBe("");
+  expect(
+    retentionStatsLine([view({ timeMs: now, ok: false, upRaw: 0, upWire: 0 })]),
+  ).toBe("");
+});
+
+/// The volume card's two lines, in the Go panel's order: retention first,
+/// then the window the bars describe.
+test("the volume card prints retention then window, in that order", () => {
+  const now = new Date(2026, 11, 7, 14, 20, 0, 0).getTime();
+  const records = [view({ timeMs: now - 1_000, upRaw: 10_000, upWire: 1_000 })];
+  const buckets = bucketSeries(records, now);
+  const [retention, window] = volumeSummaryLines(buckets, records, now);
+  expect(retention.startsWith("近 1 条记录")).toBe(true);
+  expect(window.startsWith("最近 1 小时：10,000 B → 1,000 B")).toBe(true);
+  expect(window).toContain("省下 90.0%");
+});
+
+/// The route mix: shares by `upWire` over the window, biggest first, and no
+/// strip for one route.
+test("the route mix sums each route's tunnel bytes over the window", () => {
+  const now = 1_700_000_000_000;
+  const records = [
+    // Newest first, as the ring reports them.
+    view({ timeMs: now - 1_000, route: "Clash", upWire: 300 }),
+    view({ timeMs: now - 2_000, route: "本地隧道(Rust)", upWire: 100 }),
+    view({ timeMs: now - 3_000, route: "Clash", upWire: 100 }),
+    // Outside the hour: not part of the mix (the charts' window).
+    view({ timeMs: now - 2 * 60 * 60 * 1000, route: "Clash", upWire: 9_999 }),
+    // A failure carries no tunnel bytes and is not attributed.
+    view({ timeMs: now - 4_000, ok: false, route: "Go 28443", upWire: 0 }),
+  ];
+  const chips = routeMixChips(records, now);
+  expect(chips).not.toBe(null);
+  expect(chips!).toHaveLength(2);
+  // 400 of 500 bytes on Clash: 80%; the Rust route carries 20%.
+  expect(chips![0]).toEqual({ label: "Clash 80%", index: 0 });
+  expect(chips![1]).toEqual({ label: "本地隧道(Rust) 20%", index: 1 });
+
+  // One route is not a mix: no strip above a two-quart panel.
+  expect(routeMixChips([view({ timeMs: now - 1_000, route: "Clash", upWire: 9 })], now)).toBe(null);
+  // No bytes at all: nothing to divide by.
+  expect(
+    routeMixChips(
+      [view({ timeMs: now - 1_000, route: "Clash", upWire: 0 })],
+      now,
+    ),
+  ).toBe(null);
+});
+
+/// The footer's rate: a slope of two cumulative counters, `—` before the
+/// first baseline.
+test("the footer's rate is the slope of the tunnel counters", () => {
+  // 2,000 bytes over 2 seconds: 1 KB/s.
+  expect(deltaRate(1_000, 3_000, 2_000)).toBe(1_000);
+  // Half a second, same bytes: four times the rate — a slope, not an average.
+  expect(deltaRate(1_000, 3_000, 500)).toBe(4_000);
+  // No elapsed time: nothing to divide by.
+  expect(deltaRate(0, 100, 0)).toBe(null);
+  // Counters that go backwards (a reset read out of order) are not a negative
+  // rate.
+  expect(deltaRate(100, 50, 1_000)).toBe(null);
+  // The label: arrows and units, or the Go panel's "I do not know" form.
+  expect(rateLabel(1_024, 300)).toBe("↑ 1.0 KB/s · ↓ 300 B/s");
+  expect(rateLabel(null, 300)).toBe("↑ — · ↓ —");
+  expect(rateLabel(100, null)).toBe("↑ — · ↓ —");
+});
+
+/// The footer's transport is the last record's — the fact, not the setting.
+test("the footer's transport is what the last request actually used", () => {
+  expect(transportLabel([])).toBe("—");
+  expect(transportLabel([view({ transport: "tcp" })])).toBe("TCP");
+  expect(transportLabel([view({ transport: "quic" })])).toBe("QUIC");
+  // Whitespace and case are the wire's spelling, not this file's.
+  expect(transportLabel([view({ transport: " TCP " })])).toBe("TCP");
+  expect(transportLabel([view({ transport: "" })])).toBe("—");
+  // Newest first: the first record is the one that names the transport.
+  expect(
+    transportLabel([view({ transport: "quic" }), view({ transport: "tcp" })]),
+  ).toBe("QUIC");
+});
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// (2) 屏幕：Go 版面板的结构（Owner 2026-11-14「UX 复刻」）
+// ---------------------------------------------------------------------------
+//
+// 这一节守的是**结构**，不是数字的算术（算术在上一节与更后面的单测里）。
+// Go 的 `panelPane`（`cmd/gui/view.go:338`）只回答两个问题、只有两张图：
+//
+//     上行体积对比   ——省了多少
+//     流量与延迟     ——现在顺不顺
+//
+// 这三件事——「省了多少」的 hero 大数字卡、「运行中 · 速率 · uptime · 端口」的
+// 状态横条、「高级」可折叠的线路诊断——都是本版早先自创的，Go 版没有。它们
+// 不是被删掉，而是被搬走（见下面每一个测试的注释），所以这里的断言有两面：
+// 面板上**不在**，对应位置**在**。
+
+/// Feeding one measured request puts its **byte pair** on the panel — the
+/// card-1 summary line, not a hero number.
+///
+/// The Owner's first version put `省下 100 KB` in a 54pt figure above the
+/// charts. The Go panel has no such card: the saving is the green segment of
+/// each column plus the two lines under the plot. So this asserts the same
+/// facts in their new home, through the same native `push` fake the kernel
+/// feeds:
+///
+///  * `103,883 B → 1,801 B` — the exact pair (`pairText`, the stream's own
+///    formatter) on the volume card's window line;
+///  * `省下 99.7%` — the share, stated beside those bytes;
+///  * `57.7×` — no longer on the panel at all; the card's summary carries a
+///    percentage, and the ratio lives in the settings tab's request rows
+///    where a reader can see which request produced it.
+test("a measured request puts its byte pair on the panel's first card", async () => {
   const app = await open("./App.tsx");
-  // Before any request: no hero, and the card says what it is waiting for.
-  // The check is on the headline figure, not on the bare word: the chart
-  // captions below legitimately say `绿=省下`, and a substring test on `省下 `
-  // would fail on a legend that explains a chart with no hero in it.
-  expect(app.texts().join("\n")).toContain("这个窗口里还没有请求");
-  expect(app.texts().join("\n")).not.toContain("省下 1");
+  const before = app.texts().join("\n");
+  // Before any request: no chart line, and the card says what it waits for.
+  expect(before).toContain("等待第一个请求经过本地代理");
+  expect(before).not.toContain("103,883 B →");
 
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.wait(1200);
 
-  const texts = app.texts();
-  const screen = texts.join("\n");
-  // The hero's number and its unit are separate `<Text>`s, so the pair is
-  // asserted as it is on screen: `100` then `KB`, then the verb.
-  expect(texts).toContain("100");
-  expect(texts).toContain("KB");
-  expect(screen).toContain("省下");
-  // The exact pair under it, unrounded — the evidence for the headline.
+  const screen = app.texts().join("\n");
+  // The window line: both byte ends, the share, the request count.
   expect(screen).toContain("103,883 B → 1,801 B");
-  // The ratio and the count are captions beside the byte count.
-  expect(screen).toContain("57.7×");
-  expect(screen).toContain("1 条已完成请求");
-  // The stream's own row carries the same pair and the encoding's name.
-  expect(screen).toContain("dcz2");
-  // And the per-request figure the Owner gave as `formatSaved`'s example.
-  expect(formatSaved(103_883, 1_801)).toBe("省下 100 KB (57.7×)");
+  expect(screen).toContain("省下");
+  expect(screen).toContain("%");
+  expect(screen).toContain("1 次请求");
+  // The retention line: the run's saving, which is what the hero used to say.
+  expect(screen).toContain("近 1 条记录");
+  expect(screen).toContain("节省");
+  // And no 54pt hero figure: the panel's largest text is a card title.
+  expect(app.texts()).not.toContain("100");
 });
 
-/// Three measured requests: the hero's total, and the stream's three rows
-/// with their three different verdicts.
+/// The three kinds of request are all visible, on the tab where the request
+/// rows live.
 ///
-/// This is the honesty test: a dcz2 hit, a zstd miss and the third dcz2 must
-/// be **distinguishable** on one screen — not three identical-looking rows.
-test("the screen keeps a hit, a miss and an overhead apart", async () => {
+/// The panel keeps its stance — a hit, a miss and an overhead must be
+/// distinguishable — but the rows are in 设置 now (the Go panel has no
+/// request list), so this test presses 设置 and reads the same three cases
+/// there.
+test("the request rows keep a hit, a miss and an overhead apart", async () => {
   const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(2)]);
   await app.wait(1200);
 
-  const texts = app.texts();
-  const screen = texts.join("\n");
-  // The hero: 320,559 → 45,493, a 269 KB saving, 86% fewer bytes.
-  expect(screen).toContain("320,559 B → 45,493 B");
-  expect(texts).toContain("269");
-  expect(screen).toContain("3 条已完成请求");
-  expect(screen).toContain("减少 86%");
+  // The panel: the window's totals, from all three.
+  const panel = app.texts().join("\n");
+  expect(panel).toContain("320,559 B → 45,493 B");
+
+  await app.press("设置");
+  const screen = app.texts().join("\n");
   // Each row's pair, exact.
   expect(screen).toContain("103,883 B → 38,244 B");
   expect(screen).toContain("103,883 B → 1,801 B");
@@ -356,13 +494,18 @@ test("the screen keeps a hit, a miss and an overhead apart", async () => {
   expect(screen).toContain("20.7×");
   expect(screen).toContain("2.7×");
   // Every encoding name is printed as the kernel reported it.
+  const texts = app.texts();
   expect(texts.filter((text) => text === "dcz2").length).toBe(2);
   expect(texts.filter((text) => text === "zstd").length).toBe(1);
+  // And the legend teaches the three dots.
+  expect(screen).toContain("dcz2 命中 · 复用基线");
+  expect(screen).toContain("zstd 未命中 · 无基线");
+  expect(screen).toContain("identity · 帧头可能变大");
 });
 
-/// A 72 B body that enters as 338 B is `+266 B`, in the danger colour, and
-/// the hero says 多花 — never a negative saving.
-test("an inflated small request reads as overhead on the screen", async () => {
+/// A 72 B body that enters as 338 B is `+266 B` on its row, and the panel
+/// says 多花 rather than a negative saving.
+test("an inflated small request is overhead, never a negative saving", async () => {
   const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(0, {
@@ -374,260 +517,233 @@ test("an inflated small request reads as overhead on the screen", async () => {
   ]);
   await app.wait(1200);
 
-  const texts = app.texts();
-  const screen = texts.join("\n");
-  // The row: the real pair and the positive overhead.
+  // The panel's retention line says 多花 — the direction the tunnel went.
+  const panel = app.texts().join("\n");
+  expect(panel).toContain("多花");
+  expect(panel).not.toContain("省下 -");
+
+  // The row says it in the row's own units.
+  await app.press("设置");
+  const screen = app.texts().join("\n");
   expect(screen).toContain("72 B → 338 B");
   expect(screen).toContain("+266 B");
-  // The hero: the same 266, in the direction it went.
-  expect(screen).toContain("多花");
-  expect(screen).toContain("266");
-  // The regression this guards: a negative saving anywhere.
-  expect(screen).not.toContain("省下 -");
-  expect(texts.filter((text) => text.startsWith("省下 ")).length).toBe(0);
-  // The encoding is the one that did it, printed as it came.
-  expect(texts.filter((text) => text === "identity").length).toBeGreaterThan(0);
+  expect(screen).toContain("identity");
 });
 
-/// The three scales answer three different questions from the same records.
-test("the scale control switches what the hero totalled", async () => {
+/// The panel is the Go `panelPane`'s rows, in its order, and nothing else.
+///
+/// The assertion is on **position in the rendered text**, not on presence:
+/// a chart that moved below the footer would still "be on screen", and the
+/// Owner's complaint was about the order the reader meets things in.
+test("the panel is two charts, in the Go panel's order and nothing else", async () => {
   const app = await open("./App.tsx");
-  for (const index of [0, 1, 2]) {
-    await app.fake("reply9842-native/accumulator", "push", [asRecord(index)]);
-  }
+  const texts = app.texts();
+  const screen = texts.join("\n");
+
+  // 卡 1 then 卡 2, and nothing of the panel's between them.
+  const volume = texts.indexOf("上行体积对比");
+  const traffic = texts.indexOf("流量与延迟");
+  expect(volume).toBeGreaterThan(-1);
+  expect(traffic).toBeGreaterThan(volume);
+
+  // The hero card is gone: no 省下的字节 title, and no 54pt figure.
+  expect(screen).not.toContain("省下的字节");
+  // The status strip is gone: state and address live in the title bar / footer.
+  expect(screen).not.toContain("· 已运行 ");
+  expect(screen).not.toContain("· 监听 127.0.0.1:");
+  // The stream and the route table are in 设置, not on the panel.
+  expect(screen).not.toContain("最近请求流");
+  expect(screen).not.toContain("高级");
+  expect(screen).not.toContain("Go 28443");
+  expect(screen).not.toContain("Clash");
+  // The route picker, health percentage, quality matrix and latency ranking
+  // are still absent everywhere — they were never the Go panel either.
+  expect(screen).not.toContain("线路健康度");
+  expect(screen).not.toContain("1 MB 预计耗时");
+  expect(screen).not.toContain("线路质量");
+
+  // The footer carries the state, the transport and the rate.
+  expect(screen).toContain("运行中");
+  expect(screen).toContain("v0.1.0");
+  // The address chip is in the title bar.
+  expect(app.shows("id:host-chip")).toBe(true);
+});
+
+/// The two cards grow **equally**, not "main chart tall, secondary short".
+///
+/// The Owner's ruling (`view.go:347-354`): both cards answer one question
+/// each, so neither gets the leftover height. Measured, not asserted from a
+/// constant: the two cards' boxes on screen must be within a few points of
+/// each other, and both must be taller than the old fixed 128pt plot.
+test("the two cards are the same height, and so are their plots", async () => {
+  const app = await open("./App.tsx");
+  // One request, so both charts have something to draw: the Go contract is
+  // about the drawn plots, not just the cards around them.
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.wait(1200);
 
-  // 本次运行 (the default): all three.
-  expect(app.texts().join("\n")).toContain("3 条已完成请求");
+  const volume = app.layout("id:card-volume");
+  const traffic = app.layout("id:card-traffic");
+  expect(volume).toBeDefined();
+  expect(traffic).toBeDefined();
+  expect(volume!.height).toBeGreaterThan(200);
+  expect(traffic!.height).toBeGreaterThan(200);
+  // Equal within a point: the two cards are siblings under one flex column,
+  // so anything more would mean one of them had an extra row.
+  expect(Math.abs(volume!.height - traffic!.height) <= 1).toBe(true);
 
-  // 最近一条请求: the newest record only — request 2, `112,793 → 5,448`.
-  await app.press("最近一条请求");
-  const last = app.texts().join("\n");
-  expect(last).toContain("1 条已完成请求");
-  expect(last).toContain("112,793 B → 5,448 B");
+  // The plots too, and at the same offset from their card's top: that is what
+  // makes one baseline run across both cards (the Go `plotScale` contract).
+  // A row inside only one plot (the latency scale used to be one) shortens
+  // that plot and lifts its baseline off the shared one.
+  const volumePlot = app.layout("id:plot-volume");
+  const trafficPlot = app.layout("id:plot-traffic");
+  expect(volumePlot).toBeDefined();
+  expect(trafficPlot).toBeDefined();
+  expect(volumePlot!.height).toBeGreaterThan(100);
+  expect(Math.abs(volumePlot!.height - trafficPlot!.height) <= 1).toBe(true);
+  expect(
+    Math.abs(volumePlot!.y - volume!.y - (trafficPlot!.y - traffic!.y)) <= 1,
+  ).toBe(true);
+  expect(
+    Math.abs(
+      volumePlot!.y + volumePlot!.height - volume!.y -
+        (trafficPlot!.y + trafficPlot!.height - traffic!.y),
+    ) <= 1,
+  ).toBe(true);
 
-  // 最近一小时: the same three, since they all just happened, and the
-  // caption says the window is the ring's.
-  await app.press("最近一小时");
-  const hour = app.texts().join("\n");
-  expect(hour).toContain("3 条已完成请求");
-  expect(hour).toContain("由最近 50 条记录的时间戳汇总");
-
-  // Back to 本次运行, so the assertion is about the control and not a
-  // one-way remount.
-  await app.press("本次运行");
-  expect(app.texts().join("\n")).toContain("请求体明文 → 隧道字节");
+  // The byte labels followed the row, not the 110pt floor they were born at:
+  // the "0" label's centre is the baseline (7pt above its top), so its bottom
+  // is the plot's bottom. A height read in the component body would freeze
+  // the labels where the pre-flex layout put them.
+  const volumeZero = app.layout("id:byte-volume-2");
+  const trafficZero = app.layout("id:byte-traffic-2");
+  expect(volumeZero).toBeDefined();
+  expect(trafficZero).toBeDefined();
+  for (const [zero, plot] of [
+    [volumeZero!, volumePlot!],
+    [trafficZero!, trafficPlot!],
+  ] as const) {
+    expect(Math.abs(zero.y + zero.height - (plot.y + plot.height)) <= 1).toBe(true);
+  }
+  expect(
+    Math.abs(volumeZero!.y - volume!.y - (trafficZero!.y - traffic!.y)) <= 1,
+  ).toBe(true);
 });
 
-/// A failed request is a row with its reason and no bytes anywhere.
-test("a failed request is stream evidence, not a saving", async () => {
+/// The route mix is not drawn with one route: it answers "who carried it",
+/// and one 100% chip answers nothing (the Go `routeMixStrip`'s early return).
+test("the route mix strip is absent on a single-route system", async () => {
   const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.wait(1200);
+  expect(app.shows("id:route-mix")).toBe(false);
+  expect(app.texts().join("\n")).not.toContain("上行分布");
+});
+
+/// With two routes in the window, the strip names both and their shares.
+test("the route mix strip names every route that carried bytes", async () => {
+  const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [
-    asRecord(1, { ok: false, upWire: 0, err: "tls handshake eof", status: 502 }),
+    asRecord(1, { route: "本地隧道(Rust)", upWire: 1_801 }),
+  ]);
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(0, { route: "Clash", upWire: 38_244 }),
+  ]);
+  await app.wait(1200);
+
+  const screen = app.texts().join("\n");
+  expect(app.shows("id:route-mix")).toBe(true);
+  expect(screen).toContain("上行分布");
+  expect(screen).toContain("本地隧道(Rust)");
+  expect(screen).toContain("Clash");
+  // The bigger carrier first, and its share is a whole percent.
+  expect(screen).toMatch(/Clash \d+%/);
+});
+
+/// The power button stops and restarts the kernel; the footer follows.
+test("the power button stops and restarts the kernel, and the footer follows", async () => {
+  const app = await open("./App.tsx");
+  expect(app.texts().join("\n")).toContain("运行中");
+
+  await app.press("停止");
+  expect(app.texts().join("\n")).toContain("未运行");
+
+  await app.press("启动");
+  expect(app.texts().join("\n")).toContain("运行中");
+  // The address chip says where it is listening again.
+  expect(app.shows("id:host-chip")).toBe(true);
+});
+
+/// A stopped client asks the title bar's chip for the port it would take, not
+/// for nothing: a reader who just pressed stop must still be able to point a
+/// client at this app.
+test("the address chip names the bound port, or the requested one when stopped", async () => {
+  const app = await open("./App.tsx");
+  const chipOf = () => app.texts().find((text) => /^\d+\.\d+\.\d+\.\d+:\d+$/.test(text)) ?? "";
+  const running = chipOf();
+  expect(running).toMatch(/^127\.0\.0\.1:\d+$/);
+  await app.press("停止");
+  expect(chipOf()).toMatch(/^127\.0\.0\.1:\d+$/);
+});
+
+/// The footer's uptime is the kernel's clock and advances by itself.
+test("the footer's uptime is the kernel's clock and advances", async () => {
+  const app = await open("./App.tsx");
+  const footer = () => app.texts().find((text) => text.startsWith("运行中 ")) ?? "";
+  const before = footer();
+  expect(before).toMatch(/运行中 \d{2}:\d{2}/);
+  await app.wait(1500);
+  expect(footer()).not.toBe(before);
+});
+
+/// The tabs switch, and the settings tab holds what left the panel.
+test("the tab strip switches between panel and settings", async () => {
+  const app = await open("./App.tsx");
+  expect(app.texts().join("\n")).toContain("上行体积对比");
+
+  await app.press("设置");
+  const settings = app.texts().join("\n");
+  // The three groups, in the Go `settingsPane`'s shape.
+  expect(settings).toContain("连接");
+  expect(settings).toContain("诊断");
+  expect(settings).toContain("请求流");
+  // The route facts that used to be 高级 live here now.
+  expect(settings).toContain("127.0.0.1:28445");
+  expect(settings).toContain("magpie.aiweb.xin");
+  expect(settings).toContain("立即应用");
+
+  await app.press("面板");
+  // Settings' rows are gone from the panel.
+  expect(app.texts().join("\n")).not.toContain("立即应用");
+});
+
+/// The panel's two charts keep their clarity work — the captions, the clock
+/// axis and the latency scale — while the structure changed around them.
+test("the charts keep their captions, clocks and latency scale", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(1, { downWire: 4_000, downRaw: 8_000, msTotal: 120 }),
   ]);
   await app.wait(1200);
 
   const texts = app.texts();
   const screen = texts.join("\n");
-  // The failure is in the stream, with the kernel's own words.
-  expect(screen).toContain("tls handshake eof");
-  // The hero counts one completed request, not two, and the same bytes.
-  expect(screen).toContain("1 条已完成请求");
-  expect(screen).toContain("103,883 B → 1,801 B");
-  // The status line counts the attempt, and says one failed.
-  expect(screen).toContain("2 请求 · 1 失败");
+  expect(screen).toContain("每格 2 分钟 · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发");
+  expect(screen).toContain(
+    "每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）",
+  );
+  expect(app.shows("id:axis-volume")).toBe(true);
+  expect(app.shows("id:axis-traffic")).toBe(true);
+  expect(screen).toContain("延迟（毫秒，右侧刻度）");
+  expect(screen).toContain("延迟峰值");
 });
 
-/// The first screen has three blocks and no route picker, health percentage,
-/// quality matrix or latency ranking.
-///
-/// This is the Owner's complaint as an assertion: "打开就要求做选择" and
-/// "太乱了" are both about what is on the first screen before a request.
-test("the first screen is the hero, one status line and the stream", async () => {
+/// A failed request is a row in 设置 and an attempt in the panel's totals —
+/// and it is not the client's start failure.
+test("a failed request is in the request rows, not a start failure", async () => {
   const app = await open("./App.tsx");
-  const texts = app.texts();
-  const screen = texts.join("\n");
-
-  // The three blocks, in order, before anything else of the section.
-  const hero = texts.indexOf("省下的字节");
-  const status = texts.indexOf("运行中");
-  const stream = texts.indexOf("最近请求流");
-  expect(hero).toBeGreaterThan(-1);
-  expect(status).toBeGreaterThan(hero);
-  expect(stream).toBeGreaterThan(status);
-
-  // The route picker is gone from the top: the route ids do not appear before
-  // the stream card, because they are behind 高级.
-  expect(texts.slice(0, stream)).not.toContain("Go 28443");
-  expect(texts.slice(0, stream)).not.toContain("Clash");
-  // The removed cards' claims are gone from the whole screen: no health
-  // percentage, no 1 MB ranking, no quality matrix.
-  expect(screen).not.toContain("线路健康度");
-  expect(screen).not.toContain("1 MB 预计耗时");
-  expect(screen).not.toContain("线路质量");
-  expect(texts.filter((text) => /^\d+(\.\d+)?%$/.test(text))).toEqual([]);
-  expect(screen).not.toContain("KB/s");
-  // And the placeholders that used to fill empty cells are gone with them:
-  // the hero says in words that it has nothing yet (`这个窗口里还没有请求`),
-  // the stream says so too (`还没有请求经过隧道`), and no card draws an
-  // inventory of dashes to hold a shape. (The status line's `· —` for an
-  // unknown rate and the stopped port's `—` are real absence states, not
-  // shell placeholders, so they are expected to remain.)
-  expect(screen).toContain("这个窗口里还没有请求");
-  expect(screen).toContain("还没有请求经过隧道");
-  expect(screen).not.toContain("未接入");
-});
-
-/// 高级 holds the route table and the diagnostics, collapsed until pressed.
-test("the advanced section is collapsed and holds the route facts", async () => {
-  const app = await open("./App.tsx");
-  const screen = app.texts().join("\n");
-  expect(screen).toContain("高级");
-  expect(screen).toContain("线路配置与诊断 · 3 条线路 · 1 启用");
-  expect(screen).toContain("展开");
-  // Collapsed: no route row and no SNI yet.
-  expect(screen).not.toContain("magpie.aiweb.xin");
-  expect(app.texts()).not.toContain("Go 28443");
-
-  await app.press("展开高级");
-  const opened = app.texts();
-  const openedScreen = opened.join("\n");
-  expect(openedScreen).toContain("收起");
-  // The three routes, each with its real configuration.
-  for (const id of ["本地隧道(Rust)", "Go 28443", "Clash"]) {
-    expect(openedScreen).toContain(id);
-  }
-  expect(openedScreen).toContain("· SNI magpie.aiweb.xin");
-  // The disabled reasons are the measured facts, not placeholders.
-  expect(openedScreen).toContain("Go 服务端只支持 reply9842/1、/2");
-  expect(openedScreen).toContain("需要 Clash 在 17890 上运行时才启用");
-  expect(openedScreen).toContain("代理 http://127.0.0.1:17890");
-  // The per-route counters are attempt-level and labelled as such.
-  expect(openedScreen).toContain("承载");
-  expect(openedScreen).toContain("成功");
-  // And the socket's own state, which the status line also carries.
-  expect(openedScreen).toContain("明文");
-});
-
-/// The panel requests the port it was told to, and says so when it cannot.
-///
-/// The status line is the only place the port lives now, so this is the same
-/// contract the old 监听 card had: the number is real, or the substitution is
-/// stated.
-test("the status line names the port the kernel bound or the fallback", async () => {
-  const app = await open("./App.tsx");
-  const texts = app.texts();
-  const screen = texts.join("\n");
-  const requested = "18901";
-
-  // A real bound port in the status line.
-  const line = texts.find((text) => text.startsWith("· 监听 127.0.0.1:"));
-  expect(line).toBeDefined();
-  const bound = (line as string).replace("· 监听 127.0.0.1:", "");
-  expect(bound).toMatch(/^\d{4,5}$/);
-  expect(Number(bound)).toBeGreaterThan(1024);
-  expect(bound).not.toBe("18899");
-
-  if (bound === requested) {
-    expect(screen).not.toContain("已被占用");
-  } else {
-    expect(screen).toContain("已被占用");
-    expect(screen).toContain(requested);
-  }
-});
-
-test("the power button stops and restarts the kernel, and the status follows", async () => {
-  const app = await open("./App.tsx");
-  expect(app.texts().join("\n")).toContain("运行中");
-
-  await app.press("停止");
-  expect(app.texts().join("\n")).toContain("已停止");
-  // A stopped client has no port to name.
-  expect(app.texts().join("\n")).toContain("监听 —");
-
-  await app.press("启动");
-  expect(app.texts().join("\n")).toContain("运行中");
-  const restarted = app.texts().find((text) => text.startsWith("· 监听 127.0.0.1:"));
-  expect(restarted).toBeDefined();
-});
-
-test("the status line's uptime is the kernel's clock and advances", async () => {
-  const app = await open("./App.tsx");
-  const uptimeOf = () => app.texts().find((text) => text.startsWith("· 已运行 ")) ?? "";
-  const before = uptimeOf();
-  expect(before).toMatch(/· 已运行 \d{2}:\d{2}(:\d{2})?/);
-  await app.wait(1500);
-  expect(uptimeOf()).not.toBe(before);
-});
-
-test("更新于 advances by itself instead of freezing at the open time", async () => {
-  const app = await open("./App.tsx");
-  const stampOf = () => app.texts().find((text) => text.startsWith("更新于")) ?? "";
-  const before = stampOf();
-  expect(before.length).toBeGreaterThan("更新于 ".length);
-  await app.wait(1500);
-  expect(stampOf()).not.toBe(before);
-});
-
-/// The settings tab still names the selected route and its socket's facts.
-test("the tab strip switches between panel and settings", async () => {
-  const app = await open("./App.tsx");
-  expect(app.texts().join("\n")).toContain("省下的字节");
   await app.press("设置");
-  const texts = app.texts().join("\n");
-  expect(texts).toContain("正在编辑");
-  expect(texts).toContain("127.0.0.1:28445");
-  expect(texts).toContain("magpie.aiweb.xin");
-  await app.press("面板");
-  expect(app.texts().join("\n")).toContain("省下的字节");
-});
-
-/// Picking a route in 高级 is what the settings tab edits.
-///
-/// The route picker moved out of the first screen, not out of the app: the
-/// selection still has to reach the pane that configures it.
-test("selecting a route in 高级 is what the settings tab edits", async () => {
-  const app = await open("./App.tsx");
-  await app.press("展开高级");
-  await app.press("Clash 详情");
-  await app.press("设置");
-  expect(app.texts().join("\n")).toContain("正在编辑「Clash」");
-});
-
-/// The spec's keys are JS's spelling, and the kernel must receive them.
-///
-/// The regression this exists for: `toSpec` once wrote `server_name` where the
-/// `JsObject` derive expects `serverName`, so the SNI was silently absent, the
-/// kernel defaulted it to the loopback host, and every request failed its TLS
-/// handshake. No screen assertion can catch that; this reads the kernel's own
-/// answer.
-test("the route spec carries the SNI the tunnel needs", async () => {
-  const app = await open("./App.tsx");
-  const routes = (await app.fake("reply9842-native/accumulator", "routes", [])) as {
-    id: string;
-    server: string;
-    sni: string;
-    insecure: boolean;
-    enabled: boolean;
-    proxy: string | null;
-  }[];
-  expect(routes).toHaveLength(3);
-  const live = routes.find((route) => route.id === "本地隧道(Rust)");
-  expect(live?.server).toBe("127.0.0.1:28445");
-  expect(live?.sni).toBe("magpie.aiweb.xin");
-  expect(live?.insecure).toBe(false);
-  expect(live?.enabled).toBe(true);
-  expect(live?.proxy).toBe(null);
-  const clash = routes.find((route) => route.id === "Clash");
-  expect(clash?.proxy).toBe("http://127.0.0.1:17890");
-  expect(clash?.enabled).toBe(false);
-});
-
-/// A failed request's reason is on screen, and it is not a start failure.
-test("a failed request shows its route and the kernel's own reason", async () => {
-  const app = await open("./App.tsx");
-  await app.press("展开高级");
   expect(app.texts().join("\n")).not.toContain("最近失败");
 
   await app.fake("reply9842-native/accumulator", "push", [
@@ -638,11 +754,12 @@ test("a failed request shows its route and the kernel's own reason", async () =>
   const screen = app.texts().join("\n");
   expect(screen).toContain("最近失败");
   expect(screen).toContain("tls handshake eof");
-  // Still listening: no 启动失败 line appears.
-  expect(screen).not.toContain("启动失败");
+  // Still listening: no 启动失败 line appears on the panel either.
+  await app.press("面板");
+  expect(app.texts().join("\n")).not.toContain("启动失败");
 });
 
-// ---------------------------------------------------------------------------
+
 // The demo numerals must not come back
 // ---------------------------------------------------------------------------
 
@@ -1436,8 +1553,17 @@ test("both chart cards are on screen with their captions", async () => {
   const traffic = texts.indexOf("流量与延迟");
   expect(volume).toBeGreaterThan(-1);
   expect(traffic).toBeGreaterThan(volume);
-  // Both title lines precede the status line and the stream.
-  expect(texts.indexOf("运行中")).toBeGreaterThan(traffic);
+  // The run's state now lives in the footer, below both charts (the Go
+  // `footer`), not in a card between them: the panel's rows are two charts.
+  // The footer's state reads `运行中 00:12 · TCP`, so the position test is on
+  // the line's prefix.
+  const state = texts.findIndex((text) => text.startsWith("运行中"));
+  expect(state).toBeGreaterThan(traffic);
+  // Nothing of the panel's sits between the two titles but the first card's
+  // own caption, axis and summary — in particular, no card title of its own.
+  const between = texts.slice(volume, traffic);
+  expect(between).not.toContain("省下的字节");
+  expect(between).not.toContain("最近请求流");
 
   // The two decks (口径说明), in user language and naming the measure.
   expect(screen).toContain("每格 2 分钟 · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发");

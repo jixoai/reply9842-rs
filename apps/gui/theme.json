@@ -48,7 +48,12 @@
       "warning": "#e8590c",
       "danger": "#e03131",
       "latency": "#9a6410",
-      "latency-halo": "rgba(255, 255, 255, 0.78)"
+      "latency-halo": "rgba(255, 255, 255, 0.78)",
+      "route-1": "#7c5cf0",
+      "route-2": "#0e9db8",
+      "route-3": "#c2388c",
+      "route-4": "#b35a33",
+      "route-5": "#5b6f8c"
     },
 
     "dark": {
@@ -102,7 +107,12 @@
       "up-bar": "#4c9ef0",
       "down-bar": "#4ec38a",
       "latency": "#ffc857",
-      "latency-halo": "rgba(0, 0, 0, 0.62)"
+      "latency-halo": "rgba(0, 0, 0, 0.62)",
+      "route-1": "#a78bfa",
+      "route-2": "#22d3ee",
+      "route-3": "#f472b6",
+      "route-4": "#e0855a",
+      "route-5": "#8fa3bf"
     }
   }
 }

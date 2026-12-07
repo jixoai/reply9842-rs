@@ -1462,5 +1462,195 @@ export function emptyTrafficNote(records: RecordView[], now: number): string {
   return "等待第一个请求经过本地代理";
 }
 
+// ---------------------------------------------------------------------------
+// Go 版面板里那些「不是图表」的行：保留期总览 · 线路分布 · 绘图窗口口径
+// ---------------------------------------------------------------------------
+//
+// Go 的 `panelPane`（`cmd/gui/view.go:338`）在两张图上面只放了两样东西：
+// `failureLine`（启动失败时才有）和 `routeMixStrip`（多线路时才有）。
+// 图下两行摘要由 `summaryLine` 统一排版，一张卡两行、高度因此恒定。
+//
+// 这一节把这几行的**文案口径**也搬过来，但保留本版自己的单位选择：字节
+// 一律精确（`pairText`），因为这张屏的请求流逐条也是精确字节，同一屏上
+// 同一个量出现两种舍入是上一版明确要避免的 bug。
+
+/// The retention overview, as the volume card's **first** summary line.
+///
+/// The Go `retentionStatsLine` (`view.go:1257`): `近 1 小时 N 请求 · 节省 …`.
+/// This panel has no server-side retention window — the ring holds 50 records —
+/// so the line states that bound instead of inventing a retention period. What
+/// it still carries is the two facts the Go line was written for: how many
+/// requests the app has seen **in total** (not just in the chart's window),
+/// and how much the tunnel saved over all of them.
+///
+/// Why it moved off the (deleted) hero card: the same information, in the same
+/// card as the bars it annotates — which is where the Go panel put it, so the
+/// figure and the shape are read in one glance.
+///
+/// Empty (`""`) when nothing has completed yet: the caller renders the empty
+/// note instead, and a retention line of zeros would be a claim about data
+/// that does not exist.
+export function retentionStatsLine(records: RecordView[]): string {
+  const totals = sumRecords(records);
+  if (totals.requests === 0) return "";
+  const saved = savedBytes(totals);
+  const verb = saved > 0 ? "节省" : saved < 0 ? "多花" : "持平";
+  const amount = saved > 0 ? saved : -saved;
+  return `近 ${records.length} 条记录 ${grouped(totals.requests)} 请求 · ${verb} ${formatBytes(
+    amount,
+  )} · 完成率 ${Math.round((totals.requests / records.length) * 100)}%`;
+}
+
+/// The volume card's two summary lines, in the Go panel's reading order.
+///
+/// Go's `chartCard` prints `retentionStatsLine` then `chartSummary`
+/// (`view.go:490-491`): first "how much in total", then "what this chart's
+/// window saw". Both are here in one return so the card cannot print one
+/// without the other, and so the empty state (which prints only the note) and
+/// the filled state (two lines) are the same decision site.
+export function volumeSummaryLines(
+  buckets: VolumeBucket[],
+  records: RecordView[],
+  now: number,
+): [string, string] {
+  return [
+    retentionStatsLine(records),
+    volumeSummaryWithPeak(buckets, records, now),
+  ];
+}
+
+/// One route's share of the window's uplink tunnel bytes.
+export type RouteMix = {
+  /// Route id, as configured.
+  id: string;
+  /// `upWire` summed over the window's buckets for this route.
+  bytes: number;
+  /// Requests attributed to this route in the window.
+  count: number;
+};
+
+/// Aggregates the record ring into a per-route mix, **newest window only**.
+///
+/// The Go `routeMix` (`view.go:1755`) sums `Bucket.ByRoute.UpWire` over the
+/// window's series — the same span the two charts describe. This side has no
+/// per-bucket route breakdown (the ring carries one route per record), so the
+/// sum is over the records inside `VOLUME_WINDOW_MS` from `now`, which is the
+/// same hour the buckets were cut on. Mixing a longer span would put a
+/// 24-hour share beside a 1-hour chart, exactly the misreading the Go comment
+/// warns about.
+///
+/// Order: bytes descending, ties by id, so a steady second does not reorder
+/// rows (the Go `routeMix`'s sort, kept — map iteration order is random).
+export function routeMix(records: RecordView[], now: number): { rows: RouteMix[]; total: number } {
+  const start = now - VOLUME_WINDOW_MS;
+  const byId = new Map<string, RouteMix>();
+  let total = 0;
+  for (const record of records) {
+    if (!record.ok) continue;
+    if (!(record.timeMs >= start) || record.timeMs > now) continue;
+    // A record with no route id cannot be attributed; the kernel always tags
+    // one, so an empty id means "a record from an older bridge", not a route.
+    if (record.route === "") continue;
+    const row = byId.get(record.route) ?? { id: record.route, bytes: 0, count: 0 };
+    row.bytes += record.upWire;
+    row.count += 1;
+    byId.set(record.route, row);
+    total += record.upWire;
+  }
+  const rows = Array.from(byId.values()).sort((left, right) =>
+    right.bytes !== left.bytes ? right.bytes - left.bytes : left.id < right.id ? -1 : 1,
+  );
+  return { rows, total };
+}
+
+/// One chip of the route strip: a route id and the share it carried.
+///
+/// Structured rather than pre-formatted, so the view can put a colour dot in
+/// front of each without re-splitting a sentence: `label` is the text
+/// (`本地隧道(Rust) 100%`), `index` is the dot's palette slot. Formatting a
+/// number and colouring a dot are two different jobs, and the strip is the
+/// only place that needs both.
+export type RouteMixChip = {
+  /// The chip's text, as the strip prints it.
+  label: string;
+  /// Palette index for the dot; wraps after five (`ROUTE_COLORS` in App.tsx).
+  index: number;
+};
+
+/// The strip's chips, or `null` when there is nothing to distinguish.
+///
+/// `null` for fewer than two routes in the window, or no bytes at all: the Go
+/// `routeMixStrip` (`view.go:1803`) returns early in exactly those cases — a
+/// one-route system has no "who carried it" to answer, and a single 100% chip
+/// is noise above a two-chart panel.
+///
+/// At most four routes are named; the rest fold into one `其他 N 条 X%` chip
+/// (the Go `shown[:4]` rule), so the strip never grows into a second row.
+/// The percentage is `Math.round` of the byte share — whole percent, because
+/// the strip answers "roughly who", and the precise bytes are in the charts.
+export function routeMixChips(records: RecordView[], now: number): RouteMixChip[] | null {
+  const { rows, total } = routeMix(records, now);
+  if (rows.length < 2 || total <= 0) return null;
+  const share = (bytes: number) => Math.round((bytes / total) * 100);
+  const shown = rows.slice(0, 4);
+  const chips: RouteMixChip[] = shown.map((row, index) => ({
+    label: `${row.id} ${share(row.bytes)}%`,
+    index,
+  }));
+  const rest = rows.slice(4);
+  if (rest.length > 0) {
+    let restBytes = 0;
+    for (const row of rest) restBytes += row.bytes;
+    // The fold's dot slot is the fifth one: it is a group, not a route, and
+    // the fixed slot keeps its colour stable as routes come and go.
+    chips.push({ label: `其他 ${rest.length} 条 ${share(restBytes)}%`, index: 4 });
+  }
+  return chips;
+}
+
+/// The transport the kernel actually used, as the footer's first clause.
+///
+/// The Go `effectiveTransportLabel` (`view.go:1723`): the **fact** from the
+/// last record, not the setting's intent — `自动选择传输` stops carrying
+/// information once something ran. `—` with no record: never the configured
+/// value, which is what the user meant, not what happened.
+export function transportLabel(records: RecordView[]): string {
+  const latest = records.length > 0 ? records[0] : null;
+  const transport = latest === null ? "" : latest.transport.trim().toUpperCase();
+  return transport === "" ? "—" : transport;
+}
+
+/// The footer's live rate: `↑ 12.3 KB/s · ↓ 40 KB/s`, from cumulative
+/// counters sampled twice.
+///
+/// The Go `rateLabel` (`view.go:1737`) prints the **slope** of the cumulative
+/// byte counters — how fast it is going *now* — and this version now has the
+/// same two counters to slope: the native module reports cumulative tunnel
+/// bytes in each direction (`upWire` / `downWire`), so a one-second difference
+/// is a real reading of the socket rather than an average over the ring.
+///
+/// `null` before the first baseline exists (nothing to difference yet) and
+/// when the counters went backwards (a restart resets nothing — the counters
+/// describe the app's run — but a value read out of order must not print a
+/// negative rate). `—` is the Go panel's "I do not know" form, never `0 B/s`.
+export function deltaRate(previous: number, next: number, elapsedMs: number): number | null {
+  if (!(elapsedMs > 0)) return null;
+  if (!(previous >= 0) || !(next >= previous)) return null;
+  return (next - previous) / (elapsedMs / 1000);
+}
+
+/// The footer's rate label, in the Go panel's wording.
+///
+/// `↑ 12.3 KB/s · ↓ 4.4 KB/s` when both ends have a slope, `↑ — · ↓ —` when
+/// they do not. The two arrows are the glyphs the traffic card's legend uses,
+/// so the footer and the chart name the same two directions with the same
+/// marks. Bytes-per-second formatting goes through `formatBytes`, the same
+/// conversion as every other figure on screen.
+export function rateLabel(upPerSecond: number | null, downPerSecond: number | null): string {
+  if (upPerSecond === null || downPerSecond === null) return "↑ — · ↓ —";
+  const rate = (bytes: number) => `${formatBytes(Math.round(bytes))}/s`;
+  return `↑ ${rate(upPerSecond)} · ↓ ${rate(downPerSecond)}`;
+}
+
 
 

@@ -295,6 +295,14 @@ struct Counters {
     up_raw: u64,
     up_wire: u64,
     down_raw: u64,
+    /// Tunnel bytes consumed for responses, since this listener was created.
+    ///
+    /// The footer's downlink rate is the slope of this counter, the same way
+    /// the Go panel's `rateLabel` differenced `stats.Agg`'s two cumulative
+    /// counters: a live rate must be differenced from cumulative tunnel bytes,
+    /// not from the 50-entry ring, whose span is a bounded sample rather than
+    /// the socket's own clock.
+    down_wire: u64,
     /// The last failed request, as the kernel described it: its route and its
     /// `Record::err`. This is the only thing on the panel that can explain a
     /// request that came back as a 502 — the counters say *that* it failed,
@@ -362,6 +370,7 @@ impl Accumulator {
                 state.up_raw = state.up_raw.saturating_add(record.up_raw);
                 state.up_wire = state.up_wire.saturating_add(record.up_wire);
                 state.down_raw = state.down_raw.saturating_add(record.down_raw);
+                state.down_wire = state.down_wire.saturating_add(record.down_wire);
                 let row = state.routes.entry(record.route.clone()).or_default();
                 row.completed = row.completed.saturating_add(1);
                 row.up_raw = row.up_raw.saturating_add(record.up_raw);
@@ -1054,6 +1063,16 @@ impl Listener {
     #[getter]
     pub fn down_raw(&self) -> u64 {
         self.stats.state().down_raw
+    }
+
+    /// Tunnel bytes consumed for responses, since this listener was created.
+    ///
+    /// The footer's downlink rate is the difference of this counter between
+    /// two samples (the Go panel's `sampleStats`): a live rate read off
+    /// cumulative tunnel bytes, not off the bounded record ring.
+    #[getter]
+    pub fn down_wire(&self) -> u64 {
+        self.stats.state().down_wire
     }
 
     /// Completed / (completed + failed), or null before any outcome.

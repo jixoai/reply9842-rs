@@ -1,4 +1,14 @@
-import { effect, mount, Scroll, signal, Text, token, View, Canvas } from "nsh";
+import {
+  Clipboard,
+  effect,
+  mount,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  Canvas,
+} from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Window } from "nsh/desktop";
 import { Tab, Tabs } from "nsh/base";
@@ -6,67 +16,78 @@ import { Listener } from "reply9842-native";
 import {
   axisTicks,
   axisTickYs,
-  bucketsWithVolume,
-  bucketLatencyMs,
   bucketSeries,
   clockOf,
+  deltaRate,
   emptyChartNote,
   emptyTrafficNote,
   encodingTone,
   formatBytes,
   formatMs,
-  formatRate,
-  grouped,
   latencyHasGaps,
   latencyPeakLabel,
   latencyReadings,
-  NO_TOTALS,
   overheadBytes,
   pairText,
-  perMinute,
-  plotY,
-  ratioText,
+  rateLabel,
+  routeMixChips,
   rowVerdict,
-  savedShare,
-  savingsHeadline,
   shortPath,
   timeAxisTicks,
-  trafficBarSegments,
   trafficGeometry,
   trafficLatencySummary,
   trafficPeak,
   trafficSummary,
-  volumeBarSegments,
+  transportLabel,
   volumeGeometry,
   volumePeak,
-  volumeSummaryWithPeak,
+  volumeSummaryLines,
   type LatencyPoint,
   type RecordView,
+  type RouteMixChip,
   type TimeTick,
-  type Totals,
   type TrafficColumn,
   type VolumeBucket,
   type VolumeColumn,
   type VolumeGeometry,
 } from "./ledger";
 
-/// # What this screen is about
+/// # What this screen is
 ///
-/// One question, one answer, at the top: **how many bytes did the tunnel save
-/// on the way out?** The attention budget goes, in order, to
+/// A **structural copy of the Go panel** (`cmd/gui/view.go`), not a redesign:
+/// the Owner's words were 「做好 mygo 版本的 UX 复刻」 — the layout is the
+/// reference's, and only the material (glass, hairlines, dark vibrancy) is this
+/// version's own.
 ///
-///   1. 省下的字节 — the headline, in KB/MB/GB, at three time scales;
-///   2. 现在还通吗 — one line: state, rate, uptime, port;
-///   3. 最近请求流 — the evidence: one row per request, with both byte ends,
-///      the ratio it achieved and the encoding that achieved it.
+/// The panel is the Go `panelPane` (`view.go:338`) in its exact order:
 ///
-/// It used to open on three route chips, a health percentage, a 1 MB latency
-/// ranking, a quality matrix and a route list — five cards of infrastructure
-/// for a system with one usable route, in which `up_raw`, `up_wire` and
-/// `delta_reused_bytes` (the fields that describe what this product *does*)
-/// were read exactly zero times. The Owner's words: "一个资深软件工程师都用
-/// 不明白，太乱了". That screen answered "which route is healthy"; this one
-/// answers "what did the compression buy me".
+/// ```text
+/// failureLine     启动失败那一句            (only while a start failed)
+/// routeMixStrip   谁在搬 —— 上行分布        (only with two or more routes)
+/// ChartCard       上行体积对比              (Grow 1)
+/// TrafficCard     流量与延迟                (Grow 1)
+/// noticeLine      一次性操作反馈            (only right after an action)
+/// ```
+///
+/// **There is no hero card.** The first version put 省下的字节 in a 54pt
+/// number at the top; the Go panel has no such card, because "how much was
+/// saved" is what the first chart's green segment *is* — the bars answer it
+/// per slot, and the two summary lines under them answer it in bytes. A big
+/// number above them says the same thing twice and, worse, makes the two
+/// charts look like footnotes to it.
+///
+/// # Where the facts that used to be on this screen went
+///
+/// The panel is deliberately short: two questions, one chart each. Everything
+/// that used to sit *around* them lives where the Go panel put it:
+///
+///  * **connection state / port / uptime** → the title bar's address chip and
+///    the footer's state line (`titleBar`'s `hostChip` + `footer` in `view.go`)
+///  * **the route table** (`高级`) → the settings tab's 连接 group
+///    (`settingsPane` + `routesSection` in `view.go`/`routes_pane.go`)
+///  * **the request stream** → the settings tab's 请求流 group: it is real
+///    evidence, but it is not one of the panel's two questions, and the Go
+///    panel keeps its diagnostics in 设置 rather than above the charts.
 ///
 /// # One lifecycle, one socket
 ///
@@ -140,21 +161,9 @@ const ROUTES: Route[] = [
 ///
 /// `18900` is the Owner's `r9842` CLI client and `18899` the Go GUI's; this is
 /// the next free number. It is passed to the kernel rather than left to the
-/// OS, so the address in the status line stays the same across a power press.
+/// OS, so the address in the title bar's chip stays the same across a power
+/// press.
 const LISTEN_PORT = 18901;
-
-/// The three time scales the headline offers, in the order shown.
-///
-///  * `run` — every request since the app started (the kernel's running
-///    totals);
-///  * `hour` — the last hour, summed from the record ring's own timestamps;
-///  * `last` — the single most recent request (one `Record`, not a sum).
-type Scale = "run" | "hour" | "last";
-const SCALES: { id: Scale; label: string }[] = [
-  { id: "run", label: "本次运行" },
-  { id: "hour", label: "最近一小时" },
-  { id: "last", label: "最近一条请求" },
-];
 
 /// A route's configuration in the native module's shape.
 ///
@@ -213,23 +222,47 @@ const portFallback = signal(false);
 ///
 /// `requests`/`failed` are true zeros from the start (a counter that has seen
 /// nothing has counted nothing). `runUpRaw`/`runUpWire` are the two byte ends
-/// of the run; the headline's saving is their difference, computed in
-/// `ledger.ts` so the stream and the hero cannot disagree.
+/// of the run, read by the title bar's chip and the footer's rate; the
+/// **saving** they imply is printed by the first chart's summary lines
+/// (`ledger.ts`), so no second number on this screen can disagree with it.
 const requests = signal(0);
-const completed = signal(0);
 const failed = signal(0);
 const runUpRaw = signal(0);
 const runUpWire = signal(0);
-const hourRequests = signal(0);
-const hourUpRaw = signal(0);
-const hourUpWire = signal(0);
+/// Cumulative **tunnel** bytes each way, for the footer's live rate.
+///
+/// Two cumulative counters, differenced once a second (`deltaRate`): the Go
+/// panel's `sampleStats` does exactly this, and a rate is only honest as a
+/// slope of cumulative bytes — never as an average over a bounded record ring.
+const runDownWire = signal(0);
+/// The previous sample of those two counters, and when it was taken.
+/// Module scope like the counters: a baseline is app state, not a row's.
+let rateBaseUp = 0;
+let rateBaseDown = 0;
+let rateBaseAt = 0;
+const upRate = signal<number | null>(null);
+const downRate = signal<number | null>(null);
 /// The recent requests, newest first, as `ledger.ts` reads them.
 const records = signal<RecordView[]>([]);
 
-/// Where 高级 is open or collapsed, and which route it highlights. Collapsed by
-/// default: the route table and the socket diagnostics are for the person
-/// debugging the tunnel, not for the person reading whether it saved anything.
-const advanced = signal(false);
+/// One-shot feedback, exactly the Go `noticeLine` (`view.go:1382`): a message,
+/// whether it went wrong, and when it stops being shown.
+///
+/// It appears **only** for an action whose outcome the user cannot otherwise
+/// see (today: a clipboard write that failed — a successful copy says so by
+/// turning the chip into 已复制). Successes do not use it: a notice on every
+/// copy would nudge the two charts every time.
+const notice = signal("");
+const noticeErr = signal(false);
+const noticeAt = signal(0);
+const NOTICE_MS = 4_000;
+
+/// Shows `message` in the notice slot, replacing whatever was there.
+function showNotice(message: string, isError: boolean): void {
+  notice.set(message);
+  noticeErr.set(isError);
+  noticeAt.set(Date.now());
+}
 
 /// Reads every fact from the bridge at one instant. Called once a second and
 /// immediately after a power press.
@@ -256,19 +289,30 @@ function refresh(): void {
 
   const nextStarted = listener.requestsStarted;
   if (requests() !== nextStarted) requests.set(nextStarted);
-  const nextCompleted = listener.requestsCompleted;
-  if (completed() !== nextCompleted) completed.set(nextCompleted);
   const nextFailed = listener.requestsFailed;
   if (failed() !== nextFailed) failed.set(nextFailed);
   const nextRaw = listener.upRaw;
   if (runUpRaw() !== nextRaw) runUpRaw.set(nextRaw);
   const nextWire = listener.upWire;
   if (runUpWire() !== nextWire) runUpWire.set(nextWire);
+  const nextDownWire = listener.downWire;
+  if (runDownWire() !== nextDownWire) runDownWire.set(nextDownWire);
 
-  const nextHour = listener.lastHour;
-  if (hourRequests() !== nextHour.requests) hourRequests.set(nextHour.requests);
-  if (hourUpRaw() !== nextHour.upRaw) hourUpRaw.set(nextHour.upRaw);
-  if (hourUpWire() !== nextHour.upWire) hourUpWire.set(nextHour.upWire);
+  // The footer's live rate: two cumulative counters differenced across the
+  // interval since the previous refresh. The baseline is replaced every time
+  // — a rate is "since the last look", which is what makes it live; a
+  // baseline kept for a minute would print the minute's average.
+  const now = Date.now();
+  if (rateBaseAt > 0) {
+    const elapsed = now - rateBaseAt;
+    const nextUp = deltaRate(rateBaseUp, runUpWire(), elapsed);
+    if (upRate() !== nextUp) upRate.set(nextUp);
+    const nextDown = deltaRate(rateBaseDown, runDownWire(), elapsed);
+    if (downRate() !== nextDown) downRate.set(nextDown);
+  }
+  rateBaseUp = runUpWire();
+  rateBaseDown = runDownWire();
+  rateBaseAt = now;
 
   // The stream, compared by request id and size so a steady second does not
   // rebuild the list: an untouched ring leaves the same 50 ids in the same
@@ -307,9 +351,14 @@ refresh();
 /// A translucent fill over the window's vibrancy, a hairline rim and an inset
 /// top highlight: the same three primitives the Go solid-glass theme uses,
 /// so the rewrite keeps the look and changes only what is on it.
-function Card(props: { children?: unknown; style?: Record<string, unknown> }) {
+function Card(props: {
+  children?: unknown;
+  style?: Record<string, unknown>;
+  testID?: string;
+}) {
   return (
     <View
+      testID={props.testID}
       class="rounded-(--radius-card) border border-glass-edge bg-card"
       style={[
         {
@@ -325,37 +374,6 @@ function Card(props: { children?: unknown; style?: Record<string, unknown> }) {
       ]}
     >
       {props.children as never}
-    </View>
-  );
-}
-
-/// The headline figure's number and unit: value large, unit small on the same
-/// baseline. `tabular-nums` is not decoration — without it the digits change
-/// width as the value updates and the whole card twitches.
-function BigNumber(props: { value: string; unit?: string; size?: number }) {
-  const size = props.size ?? 30;
-  return (
-    <View class="flex-row items-baseline" style={{ gap: 5 }}>
-      <Text
-        class="text-foreground"
-        style={{
-          fontSize: size,
-          fontWeight: 600,
-          letterSpacing: -0.6,
-          lineHeight: size * 1.12,
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {props.value}
-      </Text>
-      {props.unit ? (
-        <Text
-          class="text-muted-foreground"
-          style={{ fontSize: Math.round(size * 0.4), lineHeight: size * 1.12 }}
-        >
-          {props.unit}
-        </Text>
-      ) : null}
     </View>
   );
 }
@@ -541,177 +559,145 @@ function EncodingBadge(props: { encoding: string }) {
 }
 
 // ---------------------------------------------------------------------------
-// ① 省下的字节 — the hero
+// 面板的先行三行：启动失败 · 上行分布 · 一次性通知（Go panelPane 的顺序）
 // ---------------------------------------------------------------------------
+//
+// Go 的 `panelPane`（`cmd/gui/view.go:338`）在两张图**之前**只放这三样，且都
+// 是「有事才出现」：
+//
+//   failureLine    启动失败那一句（`view.go:364`）
+//   routeMixStrip  上行分布那条线（`view.go:1803`）
+//   （noticeLine 在 Go 里排在 panelPane **之后**，见 Panel() 的末尾）
+//
+// 为什么失败行在**图之前**：用户点完开关，视线还在右上角；失败原因要出现在
+// 正文第一行，不能被两张图压到屏幕外。Go 的注释就是这么写的（「点完开关，
+// 视线还在右上角，这句出现在正文第一行」）。
 
-/// Splits a byte count into the figure and the unit the hero prints apart:
-/// `1.7` + `MB`, `100` + `KB`, `266` + `B`.
+/// The start-failure line: only while the client is **not** running and a start
+/// really failed.
 ///
-/// `formatBytes` is the single source of both: the hero's unit cannot drift
-/// from the stream's because it is the same function's answer cut in two.
-function heroParts(bytes: number): { value: string; unit: string } {
-  const text = formatBytes(bytes);
-  const match = text.match(/^([\d.,]+) (B|KB|MB|GB)$/);
-  if (match === null) return { value: text, unit: "" };
-  return { value: match[1], unit: match[2] };
-}
-
-/// The headline card: **the whole point of the screen**.
-///
-/// ```text
-/// 省下的字节                        本次运行 | 最近一小时 | 最近一条请求
-/// 省下 1.7 MB                       减少 86%
-/// 320,559 B → 45,493 B              3 条请求
-/// ```
-///
-/// # What is a hero, and what is a caption
-///
-/// The byte count is the largest thing on the screen, and a percentage is
-/// only a caption beside it. That ordering is deliberate: the Owner's unit is
-/// bytes, and "减少 86%" can look impressive while the absolute saving is
-/// trivial. The exact pair (`320,559 B → 45,493 B`) sits under the rounded
-/// figure as the evidence for it — exact, unrounded, and the two numbers the
-/// tunnel really moved.
-///
-/// # The scales, and what each one can honestly say
-///
-///  * `本次运行` — the kernel's running totals since this listener started.
-///    Unbounded and never decaying.
-///  * `最近一小时` — summed from the record ring (50 entries) by each request's
-///    own start stamp. Bounded by the ring, which the card states: a client
-///    busier than 50 requests an hour reports the 50 it kept.
-///  * `最近一条请求` — one `Record`. A single request cannot also be averaged,
-///    so the card says `1 条请求` and gives its own pair.
-///
-/// Before any request the card says so in words, not with a `0 B` hero: a
-/// zero would claim the tunnel saved nothing when it has not yet carried
-/// anything.
-function SavedCard(props: { scale: () => Scale; onScale: (id: string) => void }) {
+/// The Go `failureLine` (`view.go:364`): the power button can say "not
+/// running", but only this line can say why (`address already in use`,
+/// `permission denied`). It sits above both charts because that is where the
+/// eye already is right after pressing the switch.
+function FailureLine() {
   return (
-    <Card>
-      <View class="flex-row items-center" style={{ marginBottom: 10 }}>
-        <Caption strong>省下的字节</Caption>
-        <View class="flex-1" />
-        <Segmented
-          items={SCALES as { id: string; label: string }[]}
-          selected={props.scale}
-          onSelect={props.onScale}
-          label="时间尺度"
-        />
-      </View>
-
-      {(() => {
-        const scale = props.scale();
-        const all = records();
-        const recent = all.length > 0 ? all[0] : null;
-        // The three scales as totals, one shape, so the hero prints any of
-        // them without a second branch.
-        const totals: Totals =
-          scale === "hour"
-            ? { requests: hourRequests(), upRaw: hourUpRaw(), upWire: hourUpWire() }
-            : scale === "last"
-              ? recent === null || !recent.ok
-                ? NO_TOTALS
-                : { requests: 1, upRaw: recent.upRaw, upWire: recent.upWire }
-              : // `completed`, not `requests`: the bytes only ever come from
-                // requests that finished, so the count beside them must too.
-                // A 502 counted here would make "3 条已完成请求" a lie on a
-                // window whose bytes describe two.
-                { requests: completed(), upRaw: runUpRaw(), upWire: runUpWire() };
-
-        const headline = savingsHeadline(totals);
-        // Nothing carried in this window: no hero, and a line that says what
-        // the card is waiting for rather than a zero.
-        if (headline === null) {
-          return (
-            <View style={{ paddingVertical: 10, gap: 4 }}>
-              <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
-                这个窗口里还没有请求
-              </Text>
-              <Text class="text-muted-foreground" style={{ fontSize: 11, lineHeight: 15 }}>
-                {scale === "hour"
-                  ? "最近一小时没有已完成请求；切到「本次运行」看整段运行"
-                  : scale === "last"
-                    ? "还没有已完成的请求；成功后这里会显示那一条的明文与隧道字节"
-                    : `把客户端指向 127.0.0.1:${port() || LISTEN_PORT}，这张卡就会开始记录省下的字节`}
-              </Text>
-            </View>
-          );
-        }
-
-        const saved = totals.upRaw - totals.upWire;
-        const parts = heroParts(saved > 0 ? saved : -saved);
-        const share = savedShare(totals);
-        const ratio = ratioText(totals.upRaw, totals.upWire);
-        const positive = saved > 0;
-        return (
-          <View style={{ gap: 6 }}>
-            <View class="flex-row items-baseline" style={{ gap: 6 }}>
-              {/* The hero's unit split: `1.7` + `MB`, both from
-                  `formatBytes`, so the hero and the stream cannot disagree. */}
-              <Text
-                class={positive ? "text-foreground" : "text-muted-foreground"}
-                style={{
-                  fontSize: 54,
-                  fontWeight: 600,
-                  letterSpacing: -1.4,
-                  lineHeight: 60,
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {positive ? parts.value : `+${parts.value}`}
-              </Text>
-              <Text
-                class={positive ? "text-foreground" : "text-muted-foreground"}
-                style={{ fontSize: 22, fontWeight: 500, lineHeight: 60 }}
-              >
-                {parts.unit}
-              </Text>
-              <Text class="text-muted-foreground" style={{ fontSize: 12, marginLeft: 4 }}>
-                {positive ? "省下" : saved < 0 ? "多花" : "分文未省"}
-              </Text>
-              {share ? (
-                <Text class="text-muted-foreground" style={{ fontSize: 12, marginLeft: 2 }}>
-                  · {share}
-                </Text>
-              ) : null}
-              {ratio && positive ? (
-                <Text
-                  class="text-muted-foreground"
-                  style={{ fontSize: 12, marginLeft: 2, fontVariant: ["tabular-nums"] }}
-                >
-                  · {ratio}
-                </Text>
-              ) : null}
-            </View>
-
-            {/* The exact pair, unrounded: the evidence under the headline,
-                built by the same `pairText` the stream's rows use. */}
-            <Text
-              class="text-muted-foreground"
-              style={{ fontSize: 12.5, fontVariant: ["tabular-nums"], letterSpacing: 0.1 }}
-            >
-              {pairText(totals.upRaw, totals.upWire)} · {totals.requests} 条已完成请求
-            </Text>
+          <View
+            testID="failure-line"
+            class="flex-row items-center rounded-(--radius-card) border border-glass-edge bg-card"
+            style={{ paddingVertical: 8, paddingHorizontal: 12, gap: 8 }}
+          >
+      <View
+        class="rounded-full"
+        style={{
+          width: 8,
+          height: 8,
+          backgroundColor: token("danger"),
+          boxShadow: [{ x: 0, y: 0, blur: 0, color: token("glass-shade") }],
+        }}
+      />
+      <Text
+        style={{ fontSize: 12, fontWeight: 600, color: token("danger"), numberOfLines: 1 }}
+      >
+        启动失败
+      </Text>
+      <Text
+        class="text-muted-foreground"
+        style={{ flex: 1, fontSize: 11, numberOfLines: 1 }}
+        accessibilityDescription={lastError()}
+      >
+            {lastError()}
+          </Text>
           </View>
-        );
-      })()}
-
-      {/* The honesty line: what the figure counts, and (for the hour) that the
-          window is bounded by the ring rather than only by the clock. */}
-      <Divider style={{ marginTop: 12 }} />
-      <View style={{ marginTop: 8 }}>
-        <Caption>
-          {props.scale() === "run"
-            ? "请求体明文 → 隧道字节 · 只计已完成请求，失败请求不计入字节"
-            : props.scale() === "hour"
-              ? "最近一小时 · 由最近 50 条记录的时间戳汇总，最多 50 条"
-              : "最近一条已完成请求 · 该条的明文与隧道字节"}
-        </Caption>
-      </View>
-    </Card>
   );
 }
+
+/// The route mix: which route carried the window's uplink, and how much.
+///
+/// The Go `routeMixStrip` (`view.go:1803`): **one line of text with colour
+/// dots**, not a second multi-series chart. Two reasons the Go comment gives,
+/// and both hold here: the charts already spend blue/green/amber on three
+/// quantities (up, down, latency), so three more route colours on the same
+/// axes would be soup; and what a reader asks is "who carried it, roughly how
+/// much" — one sentence answers it.
+///
+/// Not rendered with fewer than two routes: a single 100% chip answers
+/// nothing, and the panel is about saving bytes, not about validating a
+/// configuration with one entry.
+function RouteMixStrip() {
+  return (
+    <View testID="route-mix" class="flex-row items-center" style={{ paddingVertical: 2, gap: 10 }}>
+      {/* 「上行分布」rather than「线路分布」: this counts **upWire** (what the
+          tunnel actually sent), and a bare 分布 would be read as a share of
+          requests or of both directions (the Go comment records the same
+          confusion from its own visual review). */}
+      <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+        上行分布
+      </Text>
+      {/* `of` is a JSX expression, so the read inside it is tracked: the strip
+          appears the second a second route starts carrying bytes. */}
+      <Each of={routeMixChips(records(), Date.now()) ?? []} key="index">
+        {(chip: () => RouteMixChip) => (
+          <View class="flex-row items-center" style={{ gap: 5 }}>
+            {/* Drawn dots, not glyphs: a 7px view is the same in any font, and
+                the colour comes from the theme's own route tokens so the strip
+                cannot drift from anything else that names a route. */}
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 3.5,
+                backgroundColor: token(routeColor(chip().index) as never),
+              }}
+            />
+            <Text class="text-muted-foreground" style={{ fontSize: 10, numberOfLines: 1 }}>
+              {chip().label}
+            </Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/// The palette the route dots use, one token per index.
+///
+/// Deliberately away from the three colours the charts already mean (uplink
+/// blue, downlink green, latency amber) — the Go `routeMixColors` chooses the
+/// same way, and its warning is the same: a green dot beside a green bar reads
+/// as one series. Declared in `theme.json` so there is one source for both
+/// appearances.
+const ROUTE_COLORS = ["route-1", "route-2", "route-3", "route-4", "route-5"] as const;
+
+/// The token name for the `index`th route dot, wrapping after five.
+function routeColor(index: number): (typeof ROUTE_COLORS)[number] {
+  return ROUTE_COLORS[index % ROUTE_COLORS.length];
+}
+
+/// The notice line: one-shot feedback for an action whose outcome the reader
+/// cannot otherwise see.
+///
+/// The Go `noticeLine` (`view.go:1382`) appears **only on failure**, and only
+/// while its message is young (`NOTICE_MS`). A success has a closer witness —
+/// the copy chip turns into 已复制, the power switch changes colour, a setting's
+/// dropdown moves — and a notice for every success would push the charts down
+/// every time someone copied an address.
+function NoticeLine() {
+  return (
+    <Text
+      testID="notice-line"
+      style={{
+        fontSize: 11,
+        lineHeight: 15,
+        color: noticeErr() ? token("danger") : token("success"),
+        numberOfLines: 2,
+      }}
+    >
+      {notice()}
+    </Text>
+  );
+}
+
 
 // ---------------------------------------------------------------------------
 // ①b 两张图：上行体积对比 + 流量与延迟（Go 版的双图表）
@@ -758,12 +744,24 @@ function SavedCard(props: { scale: () => Scale; onScale: (id: string) => void })
 /// the answer, in user language (`柱高 = 该时段上行明文体积（字节）`), and it
 /// never names a field like `up_raw`: a reader should not need the kernel's
 /// vocabulary to read the screen.
-function ChartCaption(props: { children?: unknown; testID?: string }) {
+function ChartCaption(props: {
+  children?: unknown;
+  testID?: string;
+  /// Only the margin is overridden: the traffic caption shares its row with
+  /// the latency plate, so the row owns the gap under it.
+  style?: { marginBottom?: number };
+}) {
   return (
     <Text
       testID={props.testID}
       class="text-muted-foreground"
-      style={{ fontSize: 11, lineHeight: 15, letterSpacing: 0.1, marginBottom: 6 }}
+      style={{
+        fontSize: 11,
+        lineHeight: 15,
+        letterSpacing: 0.1,
+        marginBottom: 6,
+        ...props.style,
+      }}
     >
       {props.children as never}
     </Text>
@@ -919,12 +917,29 @@ const LATENCY_BREAK_RADIUS = 2;
 /// The volume card: one column per slot, split into sent (blue) and saved
 /// (green), with real clock labels and a caption stating the measure.
 ///
-/// # What it answers
+/// # What it answers, and how
 ///
-/// The hero above gives one number for the whole window. This card gives the
-/// **shape** of that number: which two minutes carried traffic, and how much
-/// of each column the tunnel avoided. The green share of a column *is* the
-/// saving on that slot.
+/// The Go `chartCard` (`view.go:446`) answers "how much was saved", and it
+/// answers it **without a headline number**: the green segment of each column
+/// is the saving on that slot, the column's height is the slot's plaintext
+/// volume, and the two lines under the plot state the totals in bytes.
+///
+/// That is the whole reason there is no 省下的字节 card above this one any
+/// more. A 54pt number saying `1.7 MB` is the same quantity as `省下 86%`
+/// printed at the bottom of this card, and the Go panel — which the Owner
+/// asked this screen to copy — never had one. Where the number used to live:
+///
+///  * **`省下了多少` in absolute bytes** → the second summary line
+///    (`最近 1 小时：320,559 B → 45,493 B · 省下 86.0% · 3 次请求`), which states
+///    both byte ends exactly, plus the share — more than the hero said, and
+///    attached to the bars that show where it came from;
+///  * **how much over the whole run (not just the window)** → the first summary
+///    line (`近 50 条记录 12 请求 · 节省 269 KB …`), the Go
+///    `retentionStatsLine`'s job;
+///  * **the 本次运行 / 最近一小时 / 最近一条切换** → dropped. The Go panel has
+///    no such control: its two lines are "the retention period" and "this
+///    chart's window", which is exactly the two readings that matter, and a
+///    third scale on a card the reference does not have would be an invention.
 ///
 /// # Where the numbers come from (and where they do not)
 ///
@@ -940,16 +955,29 @@ const LATENCY_BREAK_RADIUS = 2;
 /// `trafficCard` owns the latency reading); drawing it here made two
 /// quantities share one scale with only one set of ticks. Removing it is what
 /// makes each column's height mean exactly one thing.
+///
+/// # Height
+///
+/// `flex: 1` — the Go `Grow(1)`, and the Owner's ruling behind it
+/// (`view.go:347-354`): both cards answer one question each, so neither gets
+/// the leftover height. The plot fills what the card is given, and the two
+/// summary lines are always printed (an empty card prints its note in the
+/// plot's place and the retention line below it), so both plots stay the same
+/// height and their baselines land on the same y.
 function VolumeCard() {
   // One instant, one bucketing: the header, the bars and the caption must
   // describe the same hour. Reading `Date.now()` in three places would let a
   // frame straddle a slot boundary and disagree with itself.
   return (
-    <Card>
+    <Card testID="card-volume" style={{ flex: 1 }}>
       {(() => {
         const now = Date.now();
         const buckets = bucketSeries(records(), now);
-        const bars = bucketsWithVolume(buckets).length > 0;
+        // A column exists where a slot carried plaintext volume — the same
+        // predicate `bucketsWithVolume` used, inlined because this card no
+        // longer imports it for one call.
+        const bars = buckets.filter((bucket) => bucket.upRaw > 0).length > 0;
+        const lines = volumeSummaryLines(buckets, records(), now);
         return (
           <>
             <View class="flex-row items-center" style={{ marginBottom: 2, gap: 8 }}>
@@ -984,32 +1012,57 @@ function VolumeCard() {
               <>
                 <VolumePlot buckets={buckets} />
                 <TimeAxis buckets={buckets} testID="axis-volume" />
-                <Text
-                  class="text-muted-foreground"
-                  style={{
-                    fontSize: 10.5,
-                    marginTop: 4,
-                    fontVariant: ["tabular-nums"],
-                    letterSpacing: 0.1,
-                  }}
-                >
-                  {volumeSummaryWithPeak(buckets, records(), now)}
-                </Text>
               </>
             ) : (
               <View
                 testID="volume-empty"
-                style={{ minHeight: 132, alignItems: "center", justifyContent: "center" }}
+                style={{ flex: 1, minHeight: 132, alignItems: "center", justifyContent: "center" }}
               >
                 <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
                   {emptyChartNote(buckets, records(), now)}
                 </Text>
               </View>
             )}
+
+            {/* The two summary lines, in the Go panel's order (`view.go:490`):
+                first the retention overview ("how much in total"), then this
+                chart's window ("what the bars describe"). The window line is
+                blank in the empty state — the note above already says what
+                the card is waiting for, and `volumeSummary` would repeat it
+                verbatim (its no-volume branch returns that same note). A
+                blank line still occupies its height, which is what holds the
+                two cards' plots level. */}
+            <Summary line={lines[0]} testID="summary-retention" />
+            <Summary line={bars ? lines[1] : ""} testID="summary-window" />
           </>
         );
       })()}
     </Card>
+  );
+}
+
+/// One of a card's summary lines: 10.5pt, tabular figures, one line.
+///
+/// The Go `summaryLine` (`view.go:1123`): its comment explains why an **empty
+/// string still renders a row** — a 10.5pt line occupies a line's height even
+/// with no text, which is exactly what keeps the two `Grow(1)` cards' plots at
+/// the same height whether or not each card has something to say. Rendering
+/// `null` instead would let one card's plot grow into the other's space.
+function Summary(props: { line: string; testID?: string }) {
+  return (
+    <Text
+      testID={props.testID}
+      class="text-muted-foreground"
+      style={{
+        fontSize: 10.5,
+        lineHeight: 15,
+        fontVariant: ["tabular-nums"],
+        letterSpacing: 0.1,
+        numberOfLines: 1,
+      }}
+    >
+      {props.line}
+    </Text>
   );
 }
 
@@ -1024,25 +1077,71 @@ function VolumeCard() {
 /// cards print two gutters, and without the prefix they look like the same
 /// axis printed twice — which is precisely the misreading the split into two
 /// charts exists to prevent.
+///
+/// # Height: grown, not fixed
+///
+/// The plot used to be a fixed 128pt in both cards, which is why the cards'
+/// plots matched. Now the cards themselves are `flex: 1` (the Go `Grow(1)`),
+/// so the height has to come **from the card**: `flex: 1` on the plot row, and
+/// the byte labels are placed from the measured height (`onLayout` →
+/// `PlotHeight`). Reading the height at draw time would move the labels under
+/// the reader on every frame where the number changed.
 function VolumePlot(props: { buckets: VolumeBucket[] }) {
-  const plotHeight = 128;
   const buckets = props.buckets;
-
   return (
-    <View class="flex-row" style={{ gap: PLOT_GAP }}>
-      {/* The three byte labels, top / half / 0, positioned at the plot's own
-          scale: a label placed by layout cannot land on the scale's y. */}
-      <ByteAxis ticks={axisTicks(volumePeak(buckets))} plotHeight={plotHeight} />
+    <PlotArea>
+      {(plotHeight: () => number) => (
+        <>
+          {/* The three byte labels, top / half / 0, positioned at the plot's
+              own scale: a label placed by layout cannot land on the scale's y. */}
+          <ByteAxis ticks={axisTicks(volumePeak(buckets))} plotHeight={plotHeight} testID="byte-volume" />
+          {/* No height: the canvas stretches to the row and `draw` is handed
+              the real size. Only the labels need the measured number. */}
+          <View testID="plot-volume" style={{ flex: 1 }}>
+            <Canvas
+              style={{ flex: 1 }}
+              draw={(cx, size) => {
+                const geometry = volumeGeometry(buckets, size.width, size.height);
+                paintVolume(cx, size.width, size.height, geometry);
+              }}
+            />
+          </View>
+        </>
+      )}
+    </PlotArea>
+  );
+}
 
-      <View style={{ flex: 1, height: plotHeight }}>
-        <Canvas
-          style={{ flex: 1 }}
-          draw={(cx, size) => {
-            const geometry = volumeGeometry(buckets, size.width, size.height);
-            paintVolume(cx, size.width, size.height, geometry);
-          }}
-        />
-      </View>
+/// A plot that fills the space its card gives it.
+///
+/// The card is `flex: 1`, so the plot row is `flex: 1` too and the canvas
+/// inside it simply stretches: the Canvas receives its own size in `draw`, so
+/// **no height is handed to the canvas**. (An earlier version pinned the
+/// canvas wrapper to the measured height; `onLayout`'s first report is the
+/// pre-flex `minHeight`, and a value read in the component body never updates,
+/// so both plots drew in the top 110pt of a 240pt row and left the rest blank.)
+///
+/// The measured height still has one consumer: the byte labels, which are
+/// absolutely positioned at fractions of the plot's height and cannot be
+/// placed by flex. It is passed as an **accessor**, not a number, and read
+/// inside the labels' JSX — the only place nsh tracks a signal. The floor
+/// (`PLOT_MIN_HEIGHT`) is the Go `chartMinHeight`'s reason (`view.go:499`):
+/// three byte ticks need room to breathe at the smallest window.
+const PLOT_MIN_HEIGHT = 110;
+
+function PlotArea(props: { children: (plotHeight: () => number) => unknown }) {
+  const measured = signal(0);
+  const plotHeight = () => Math.max(PLOT_MIN_HEIGHT, measured());
+  return (
+    <View
+      class="flex-row"
+      style={{ flex: 1, minHeight: PLOT_MIN_HEIGHT, gap: PLOT_GAP }}
+      onLayout={(event) => {
+        const height = Math.round(event.bounds.size.height);
+        if (measured() !== height) measured.set(height);
+      }}
+    >
+      {props.children(plotHeight) as never}
     </View>
   );
 }
@@ -1060,22 +1159,20 @@ function VolumePlot(props: { buckets: VolumeBucket[] }) {
 /// The top label carries the prefix that says whose scale it is
 /// (`柱高峰值 1.2 MB`). Two cards print two gutters; without the prefix they
 /// look like one axis printed twice.
-function ByteAxis(props: { ticks: string[]; plotHeight: number }) {
-  // The three tick y's come from the shared frame math (`axisTickYs`), the
-  // same `plotY` the canvas uses: a label placed by flex layout would land on
-  // a layout y, not on the scale's y.
-  const ys = axisTickYs(props.plotHeight);
+function ByteAxis(props: { ticks: string[]; plotHeight: () => number; testID: string }) {
   return (
-    <View
-      style={{ width: PLOT_AXIS_WIDTH, height: props.plotHeight, position: "relative" }}
-    >
+    <View style={{ width: PLOT_AXIS_WIDTH, position: "relative", alignSelf: "stretch" }}>
       <Each of={props.ticks} key="index">
         {(label: () => string, index: () => number) => (
           <Text
+            testID={`${props.testID}-${index()}`}
             class="text-muted-foreground"
             style={{
               position: "absolute",
-              top: ys[index()] - 7,
+              // The read is here, inside JSX: `axisTickYs` gets the row's real
+              // height through the accessor each time the label renders, so
+              // the labels follow a flex-grown row (and a window resize).
+              top: axisTickYs(props.plotHeight())[index()] - 7,
               right: 0,
               fontSize: 9.5,
               lineHeight: 14,
@@ -1159,7 +1256,7 @@ function paintVolumeColumn(
 /// The columns are normalised on the window's largest slot (`trafficPeak`);
 /// the line on the window's worst sampled mean (`latencyPeakMs`). Both scales
 /// are printed where they apply — the byte peak in the left gutter, the
-/// latency peak inside the plot's top right corner — because a line's height
+/// latency peak on the caption row's right end — because a line's height
 /// against an unlabelled second scale means nothing.
 ///
 /// # The line is painted last, over a dark halo
@@ -1171,7 +1268,7 @@ function paintVolumeColumn(
 /// keeps a later run's halo from covering an earlier run's line end.
 function TrafficCard() {
   return (
-    <Card>
+    <Card testID="card-traffic" style={{ flex: 1 }}>
       {(() => {
         const now = Date.now();
         const buckets = bucketSeries(records(), now);
@@ -1179,6 +1276,9 @@ function TrafficCard() {
           (bucket) => bucket.upWire + bucket.downWire > 0,
         ).length;
         const gaps = latencyHasGaps(buckets);
+        const total = trafficSummary(buckets);
+        // The latency scale's peak, printed on the caption row (see below).
+        const readings = latencyReadings(buckets);
         return (
           <>
             <View class="flex-row items-center" style={{ marginBottom: 2, gap: 8 }}>
@@ -1202,47 +1302,48 @@ function TrafficCard() {
               ) : null}
             </View>
 
-            <ChartCaption testID="caption-traffic">
-              每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）
-            </ChartCaption>
+            {/* The caption row also carries the latency scale's peak plate.
+                It lives here, not in a row of its own above the plot: an extra
+                row would take 16pt from this card's plot and only this card's,
+                and the Go panel's `trafficPlot` keeps both plots on one
+                baseline (`view.go` chartCard/trafficCard are both Grow(1) with
+                the same gutter). The plate is 14pt against the caption's 15,
+                so it cannot grow the row. */}
+            <View class="flex-row items-center" style={{ marginBottom: 6, gap: 8 }}>
+              <ChartCaption testID="caption-traffic" style={{ marginBottom: 0 }}>
+                每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）
+              </ChartCaption>
+              <View class="flex-1" />
+              {columns > 0 ? <LatencyScale peak={readings.peak} /> : null}
+            </View>
 
             {columns > 0 ? (
               <>
                 <TrafficPlot buckets={buckets} />
                 <TimeAxis buckets={buckets} testID="axis-traffic" />
-                <Text
-                  class="text-muted-foreground"
-                  style={{
-                    fontSize: 10.5,
-                    marginTop: 4,
-                    fontVariant: ["tabular-nums"],
-                    letterSpacing: 0.1,
-                  }}
-                >
-                  {trafficSummary(buckets)}
-                </Text>
-                <Text
-                  class="text-muted-foreground"
-                  style={{
-                    fontSize: 10.5,
-                    marginTop: 2,
-                    fontVariant: ["tabular-nums"],
-                    letterSpacing: 0.1,
-                  }}
-                >
-                  {trafficLatencySummary(buckets, gaps)}
-                </Text>
               </>
             ) : (
               <View
                 testID="traffic-empty"
-                style={{ minHeight: 132, alignItems: "center", justifyContent: "center" }}
+                style={{ flex: 1, minHeight: 132, alignItems: "center", justifyContent: "center" }}
               >
                 <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
                   {emptyTrafficNote(records(), now)}
                 </Text>
               </View>
             )}
+
+            {/* The same two summary rows as the card above, so the plots stay
+                level (the Go `trafficSummary` returns two lines for this very
+                reason, `view.go:866`): the window's traffic, then the latency
+                readings and the holes. The empty state fills the second row
+                with an empty string — a rendered row with no text, which is
+                what keeps the heights equal. */}
+            <Summary line={total ?? ""} testID="summary-traffic" />
+            <Summary
+              line={columns > 0 ? trafficLatencySummary(buckets, gaps) : ""}
+              testID="summary-latency"
+            />
           </>
         );
       })()}
@@ -1250,44 +1351,39 @@ function TrafficCard() {
   );
 }
 
-/// The traffic plot: the byte ticks in a gutter, one Canvas for the columns,
-/// the latency halo and the latency line, and the latency scale printed above
-/// that Canvas.
+/// The traffic plot: the byte ticks in a gutter and one Canvas for the columns,
+/// the latency halo and the latency line.
 ///
-/// The latency label is a `View`, not canvas text: it must be readable to
-/// `nsh test` and to accessibility, and it is a layout fact (top right of the
-/// plot), not a computed y.
+/// # Shape: identical to the volume plot, on purpose
+///
+/// Both plots are `PlotArea` + `ByteAxis` + a canvas of exactly the measured
+/// height. The two cards are `flex: 1` siblings, so identical inner structure
+/// means identical plot heights and one baseline across both cards — the Go
+/// `trafficPlot`'s contract (`view.go`: both plots share `chartAxisWidth`,
+/// `chartAxisGap` and `plotScale`, so their columns and ticks line up). The
+/// latency scale is **not** a row here: a row above this canvas would shorten
+/// only this plot by its height (and put the byte ticks — which are computed
+/// against the measured height — under the wrong pixels). The plate sits on
+/// the caption row instead (see `TrafficCard`), where the row already exists.
 function TrafficPlot(props: { buckets: VolumeBucket[] }) {
-  const plotHeight = 128;
   const buckets = props.buckets;
-  const readings = latencyReadings(buckets);
-
   return (
-    <View class="flex-row" style={{ gap: PLOT_GAP }}>
-      <ByteAxis ticks={axisTicks(trafficPeak(buckets))} plotHeight={plotHeight} />
-
-      <View style={{ flex: 1 }}>
-        {/* The latency scale sits **above** the canvas, not over it. Its first
-            version floated inside the plot's top right corner, which is exactly
-            where a peak column's top and the peak latency vertex land — the
-            plate then covered the very mark it describes (measured in the real
-            screenshot: the line's highest vertex was hidden behind the label).
-            A row of its own can cover nothing. */}
-        <View class="flex-row items-center" style={{ height: 16 }}>
-          <View class="flex-1" />
-          <LatencyScale peak={readings.peak} />
-        </View>
-        <View style={{ height: plotHeight, position: "relative" }}>
-          <Canvas
-            style={{ flex: 1 }}
-            draw={(cx, size) => {
-              const geometry = trafficGeometry(buckets, size.width, size.height);
-              paintTraffic(cx, size.width, size.height, geometry);
-            }}
-          />
-        </View>
-      </View>
-    </View>
+    <PlotArea>
+      {(plotHeight: () => number) => (
+        <>
+          <ByteAxis ticks={axisTicks(trafficPeak(buckets))} plotHeight={plotHeight} testID="byte-traffic" />
+          <View testID="plot-traffic" style={{ flex: 1 }}>
+            <Canvas
+              style={{ flex: 1 }}
+              draw={(cx, size) => {
+                const geometry = trafficGeometry(buckets, size.width, size.height);
+                paintTraffic(cx, size.width, size.height, geometry);
+              }}
+            />
+          </View>
+        </>
+      )}
+    </PlotArea>
   );
 }
 
@@ -1453,8 +1549,26 @@ function paintDisc(
 }
 
 // ---------------------------------------------------------------------------
-// ② 现在还通吗 — one line
+// 连接状态搬去哪里：标题栏的地址徽标 + 页脚的一行（Go 的 hostChip / footer）
 // ---------------------------------------------------------------------------
+//
+// 这一屏上原来的 `StatusLine`（一张自带玻璃底的横条：运行中 · 速率 · uptime ·
+// 监听端口 · 请求数）已经删了。Go 版从来没有这条：
+//
+//   * 「监听什么地址、能不能点一下复制」 → `titleBar` 的 `hostChip`
+//     （`view.go:212`）：默认显示 `127.0.0.1:18901`，点一下复制，
+//     复制后变「已复制」1.6 秒。
+//   * 「跑没跑、跑了多久、走的什么、多快」 → `footer`（`view.go:1657`）:
+//     `运行中 00:12 · TCP    ↑ 12.3 KB/s · ↓ 4.4 KB/s`，状态与时长、实际传输
+//     方式、实时上下行带宽。
+//   * 「一共多少请求、几次失败」 → 页脚末尾，`N 请求 · M 失败`——Go 把它交给
+//     图下的保留期总览（`retentionStatsLine`），这里两边都有：保留期总览在卡 1
+//     里，失败计数在页脚（它不占正文高度）。
+//
+// 为什么删掉整条而不是改样式：一条 38px 的卡片横条，只为了重复顶栏和页脚已经
+// 说过的四件事，却压在首屏最贵的位置上——这是 Go 版在 2026-11-13 就删掉的东西，
+// 它的注释写得很直白（「一行 38px 的卡片只为了重复顶栏已有的信息，却占着首屏
+// 最贵的位置」）。
 
 /// `02:14:08` with hours, `14:08` without, from the kernel's own `uptime`.
 ///
@@ -1463,62 +1577,155 @@ function duration(seconds: number): string {
   const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;
-  const rest = seconds % 60;
+  const rest = Math.round(seconds % 60);
   if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(rest)}`;
   return `${pad(minutes)}:${pad(rest)}`;
 }
 
-/// The rate, as the status line reads it, from the ring.
-function rateText(): string {
-  return formatRate(perMinute(records(), Date.now())) ?? "—";
+/// How long the copy chip says 已复制 before it goes back to the address.
+///
+/// The Go `copyFlashing` (`view.go:213`) holds it 1.6 seconds: long enough to
+/// read, short enough that the address — the thing a reader is usually
+/// looking at — is back before the next glance.
+const COPIED_MS = 1600;
+
+/// When the chip last copied, so the flash can expire on its own.
+let copiedAt = 0;
+const copied = signal(false);
+
+/// `http://127.0.0.1:18901`, normalised from a wildcard bind.
+///
+/// The Go `localURL` (`main.go:859`): a client that has to be pointed at a
+/// URL should be handed a dialable one, and `0.0.0.0` is not. Not running →
+/// the requested port, because the address is where the client *will* reach
+/// this app once the switch is on, and an empty chip mid-restart would read
+/// as "no address".
+function localUrl(): string {
+  const bound = port();
+  return `http://127.0.0.1:${bound > 0 ? bound : LISTEN_PORT}`;
 }
 
-/// The status strip: state, rate, uptime, port — one row, no card of its own.
+/// The address chip: what a client points at, one press to copy it.
 ///
-/// # Why this is not a card
+/// The Go `hostChip` (`view.go:212`) contract, kept:
 ///
-/// It used to be two cards (`HealthCard` with a 100% donut and a meter;
-/// `ListenCard` with the host, the port, a transport tile and the up/down
-/// totals) occupying half the first screen. A system with one usable route has
-/// no health percentage to compare; the two facts worth a line are "is it
-/// listening" and "how fast is it going".
+/// ```text
+/// 默认   地址（等宽数字）+ 复制图标
+/// 悬停   底色抬亮一档（整块都是可点区域）
+/// 点击   复制完整 URL，文字变「已复制」、图标变对勾，1.6 秒后复原
+/// ```
 ///
-/// The rate is requests per minute over the last hour, from the ring's own
-/// timestamps. It is `—` before a request completes — a rate with no
-/// denominator is unknown, and `0 次/分` would claim traffic stopped.
-function StatusLine() {
+/// The scheme is hidden and only the host:port is printed (Go does the same):
+/// the chip sits in a 48pt bar next to the tabs, and a full URL there would
+/// eat the space the port needs — but the **copy** carries the full URL, so
+/// pasting it into a client works.
+///
+/// The icon is drawn as a glyph rather than an asset: this app has no SVG
+/// pipeline, and `⧉`/`✓` are the two the Go panel's `iconCopy`/`iconCheck`
+/// draw. A toast is not used for failure — the Go panel's `noticeLine` is,
+/// and that is where a clipboard refusal goes (`showNotice`).
+function HostChip() {
+  const flash = copied() && Date.now() - copiedAt < COPIED_MS;
+  const text = flash ? "已复制" : `127.0.0.1:${port() > 0 ? port() : LISTEN_PORT}`;
   return (
     <View
-      class="flex-row items-center rounded-(--radius-card) border border-glass-edge bg-card"
-      style={{ marginHorizontal: 18, paddingHorizontal: 14, paddingVertical: 10, gap: 8 }}
+      testID="host-chip"
+      role="button"
+      accessibilityLabel="复制地址"
+      class="flex-row items-center rounded-(--radius-control) border border-glass-edge bg-panel"
+      style={{ height: 22, paddingHorizontal: 7, gap: 5 }}
+      hoverStyle={{ backgroundColor: token("hover") }}
+      activeStyle={{ backgroundColor: token("selected") }}
+      onPress={() => {
+        void Clipboard.writeText(localUrl()).then(
+          (result) => {
+            if (result === "failed") {
+              showNotice("复制地址失败：系统剪贴板拒绝写入", true);
+              return;
+            }
+            copiedAt = Date.now();
+            copied.set(true);
+          },
+          () => showNotice("复制地址失败：系统剪贴板拒绝写入", true),
+        );
+      }}
     >
-      <Dot tone={running() ? "ok" : "bad"} size={7} />
-      <Text class="text-foreground" style={{ fontSize: 12, fontWeight: 600 }}>
-        {running() ? "运行中" : "已停止"}
+      <Text
+        class={flash ? "text-foreground" : "text-muted-foreground"}
+        style={{
+          fontSize: 10,
+          fontFamily: token("font-mono"),
+          fontVariant: ["tabular-nums"],
+          numberOfLines: 1,
+        }}
+      >
+        {text}
       </Text>
-      <Text class="text-muted-foreground" style={{ fontSize: 11.5, fontVariant: ["tabular-nums"] }}>
-        · {rateText()}
+      <Text
+        class="text-muted-foreground"
+        style={{ fontSize: 10, color: flash ? token("success") : undefined }}
+      >
+        {flash ? "✓" : "⧉"}
       </Text>
-      <Text class="text-muted-foreground" style={{ fontSize: 11.5, fontVariant: ["tabular-nums"] }}>
-        · 已运行 {duration(uptime())}
+    </View>
+  );
+}
+
+/// The footer: state and uptime, the transport actually used, the live rate.
+///
+/// The Go `footer` (`view.go:1657`) in one row, left to right:
+///
+/// ```text
+/// 运行中 00:12 · TCP      ↑ 12.3 KB/s · ↓ 4.4 KB/s        v0.1.0
+/// ```
+///
+///  * **state + uptime** — the Go `state`/`uptime` pair. Only while running:
+///    `time.Since` a zero start would print `2562047 小时`, and the Go
+///    comment records exactly that defect.
+///  * **the transport** — the Go `effectiveTransportLabel`: the **fact** in
+///    the last record (`TCP`), never the setting's intent (`自动选择传输`),
+///    which stops carrying information once something ran. `—` with no
+///    record: not a guess.
+///  * **the live rate** — the Go `rateLabel`, and the same source: two
+///    cumulative counters (`upWire`/`downWire`) differenced once a second.
+///    `↑ — · ↓ —` until a baseline exists, never `0 B/s`.
+///  * **requests / failures** — the count belongs on this line because it is
+///    a whole-run fact, not a window reading; the window's own count is in
+///    the charts' summary lines, where Go puts it.
+function Footer() {
+  return (
+    <View
+      class="flex-row items-center border-t"
+      style={{ height: 32, paddingHorizontal: 16, gap: 4, borderTopColor: token("header-border") }}
+    >
+      {/* All three reads are inside the JSX: a footer that computed its state
+          in the component body would freeze at the frame it first rendered —
+          the defect this file's own notes warn about. */}
+      <Text
+        class="text-muted-foreground"
+        style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+      >
+        {`${running() ? `运行中 ${duration(uptime())}` : "未运行"} · ${transportLabel(records())}`}
       </Text>
-      <Text class="text-muted-foreground" style={{ fontSize: 11.5, fontVariant: ["tabular-nums"] }}>
-        · 监听 {port() ? `127.0.0.1:${port()}` : "—"}
+      <Text
+        testID="footer-rate"
+        class="text-muted-foreground"
+        style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+      >
+        {rateLabel(upRate(), downRate())}
       </Text>
-      {/* The fallback is stated, not hidden: a client pointed at 18901 would
-          reach the other instance. Nothing is printed when the requested port
-          is the bound one — that healthy case needs no explanation. */}
-      {portFallback() ? (
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          （{LISTEN_PORT} 已被占用，临时端口）
-        </Text>
-      ) : null}
       <View class="flex-1" />
       <Text
         class="text-muted-foreground"
-        style={{ fontSize: 10.5, fontVariant: ["tabular-nums"] }}
+        style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
       >
         {failed() > 0 ? `${requests()} 请求 · ${failed()} 失败` : `${requests()} 请求`}
+      </Text>
+      <Text
+        class="text-muted-foreground"
+        style={{ fontSize: 9.5, fontFamily: token("font-mono"), marginLeft: 8 }}
+      >
+        v0.1.0
       </Text>
     </View>
   );
@@ -1633,17 +1840,28 @@ function RequestRow(props: { record: RecordView }) {
   );
 }
 
-/// The stream card: the column names, the rows, and the empty state that says
-/// what will appear.
+/// The request stream, as the 请求流 group of the settings card.
+///
+/// **Not on the panel.** The Go panel has no request list (`panelPane` is
+/// `view.go:338`: two charts and nothing else), and this table was the last
+/// screen's third block. It is real evidence — one row per request with both
+/// byte ends, the ratio and the encoding — so it is not deleted; it moves
+/// into the settings tab's diagnostics, which is where the Go panel keeps
+/// everything that is not one of its two questions.
+///
+/// It is no longer a card of its own: the settings group already is one, and
+/// a card inside a card was the arrangement the Go `settingsPane` comment
+/// argues against (two sets of padding and two shadows read as two panes).
 ///
 /// Scrolls inside itself (`Scroll` with a max height) so a 50-row ring does
-/// not push 高级 off the window: the hero and the status stay visible while a
-/// reader scrolls evidence.
-function StreamCard() {
+/// not push the diagnostics below it out of the pane.
+function StreamTable() {
   return (
-    <Card style={{ flex: 1 }}>
-      <View class="flex-row items-center" style={{ marginBottom: 8 }}>
-        <Caption strong>最近请求流</Caption>
+    <View testID="stream-table">
+      <View class="flex-row items-center" style={{ marginBottom: 6 }}>
+        <Text class="text-foreground" style={{ fontSize: 11.5, fontWeight: 600 }}>
+          最近请求流
+        </Text>
         <View class="flex-1" />
         <Caption>{records().length > 0 ? `最近 ${records().length} 条` : "尚无请求"}</Caption>
       </View>
@@ -1682,7 +1900,7 @@ function StreamCard() {
           </Text>
         </View>
       ) : (
-        <Scroll style={{ maxHeight: 340, marginTop: 2 }} contentStyle={{ gap: 0 }}>
+        <Scroll style={{ maxHeight: 320, marginTop: 2 }} contentStyle={{ gap: 0 }}>
           {records().map((record, index) => (
             <View
               style={{
@@ -1716,15 +1934,61 @@ function StreamCard() {
           <Caption>identity · 帧头可能变大</Caption>
         </View>
       </View>
-    </Card>
+    </View>
   );
 }
 
 // ---------------------------------------------------------------------------
-// 高级 — collapsed, for the person debugging the tunnel
+// 设置：Go 版的分组表单（连接 / 请求流）
 // ---------------------------------------------------------------------------
+//
+// Go 的 `settingsPane`（`view.go:1414`）是**一张卡、几组分**，不是每项一张卡：
+//
+//   连接    监听地址 / 线路
+//   其他    开机自启 / 日志保留 / 显示区间 / 自动更新 / 更新镜像 / 软件更新
+//
+// 「分组靠组标题 + 组间加高留白，不靠第二张卡」——Go 的注释解释了理由：两张卡
+// 各自的圆角、内边距与卡间距会吃掉约 40px，正好把最后一行顶出可视区；而组标题
+// 只是一行 11px 文字。这里照做，分组是：
+//
+//   连接      监听地址（只读事实）/ 线路（点一行选中它）/ 立即应用
+//   请求流    最近请求流（原来在主屏的那张卡，见下）
+//   诊断      内核与失败原因（原来是「高级」卡的内容）
+//
+// # 为什么请求流搬到这里
+//
+// Go 版**没有**请求流。它是本版自己加的证据表（一行一条请求、两端的字节、
+// 比值、编码）。删掉它就是丢信息，所以它搬进设置页而不是消失：这是「诊断」
+// 类内容，Go 版把诊断都放在设置页（`routesSection`、保留期、更新行）。
+// 主屏因此只剩 Owner 要求的两张图，与 Go 版一致。
+//
+// 「展开高级」不再需要：线路表就在「连接」组里，一眼看得见；它只有三行。
 
-/// A small pill of text: the route's kind, or 已停用.
+/// A settings group's title: 11px, semibold, one line, with the Go `groupTitle`
+/// spacing (a first group gets less room above).
+function GroupTitle(props: { text: string; first?: boolean }) {
+  return (
+    <Text
+      class="text-foreground"
+      style={{
+        fontSize: 11,
+        fontWeight: 600,
+        letterSpacing: 0.8,
+        lineHeight: 15,
+        paddingTop: props.first ? 4 : 14,
+        paddingBottom: 4,
+      }}
+    >
+      {props.text}
+    </Text>
+  );
+}
+
+/// A small pill of text: a route's kind, or 已停用.
+///
+/// The Go `routesSection` prints the same two facts as tags on the route's
+/// row; a tag rather than a sentence keeps the row's right edge free for the
+/// counters.
 function Tag(props: { text: string }) {
   return (
     <View
@@ -1738,210 +2002,146 @@ function Tag(props: { text: string }) {
   );
 }
 
-/// `直连 / 代理 / 中转`.
+/// `直连 / 代理 / 中转`, the three kinds the Go GUI configures.
 function kindLabel(kind: Route["kind"]): string {
   if (kind === "proxy") return "代理";
   if (kind === "relay") return "中转";
   return "直连";
 }
 
-/// How many configured routes the kernel may select.
-function enabledRoutes(): number {
-  return ROUTES.filter((route) => route.enabled).length;
-}
-
-/// The route table and the diagnostics: everything that used to be the first
-/// screen, now behind one press.
+/// A settings row: a fixed-width label, then a value (or control) that fills.
 ///
-/// # What moved here, and why nothing was deleted
-///
-/// The route list, the per-route counters and the request-failure line are
-/// real facts — they just are not the question this screen opens with. A
-/// single-route system does not ask a reader to choose a route, but it does
-/// still have to show **which** route ran and whether it is the enabled one,
-/// and a 502 still has to be explainable. So the section keeps the three
-/// rows, the enabled/disabled distinction with its reasons, the SNI that makes
-/// the loopback address dialable, and the kernel's own failure text.
-function AdvancedCard(props: {
-  open: () => boolean;
-  onToggle: () => void;
-  selected: () => string;
-  onSelect: (id: string) => void;
+/// The Go `configField`/`timeRow` shape (`view.go:1561`): the label column is
+/// 84pt so every row's value starts on one x — which is what makes a group of
+/// rows read as a table rather than as a paragraph.
+function SettingRow(props: {
+  label: string;
+  value?: string;
+  children?: unknown;
+  testID?: string;
 }) {
   return (
-    <Card>
-      <View
-        class="flex-row items-center"
-        onPress={props.onToggle}
-        role="button"
-        accessibilityLabel={props.open() ? "收起高级" : "展开高级"}
-        hoverStyle={{ opacity: 0.8 }}
-      >
-        <Caption strong>高级</Caption>
-        <View style={{ marginLeft: 8 }}>
-          <Caption>
-            线路配置与诊断 · {ROUTES.length} 条线路 · {enabledRoutes()} 启用
-          </Caption>
-        </View>
-        <View class="flex-1" />
-        <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
-          {props.open() ? "收起" : "展开"}
+    <View
+      testID={props.testID}
+      class="flex-row items-center"
+      style={{ paddingVertical: 6, gap: 12 }}
+    >
+      <View style={{ width: 84 }}>
+        <Text class="text-muted-foreground" style={{ fontSize: 11, numberOfLines: 1 }}>
+          {props.label}
         </Text>
       </View>
-
-      {props.open() ? (
-        <View style={{ marginTop: 12, gap: 12 }}>
-          <Divider />
-          {ROUTES.map((route) => (
-            <View
-              style={{
-                backgroundColor: props.selected() === route.id ? token("panel") : "transparent",
-                borderRadius: 8,
-                paddingVertical: 6,
-                paddingHorizontal: 8,
-                gap: 3,
-              }}
-              onPress={() => props.onSelect(route.id)}
-              role="button"
-              accessibilityLabel={`${route.id} 详情`}
-              hoverStyle={{ backgroundColor: token("hover") }}
-            >
-              <View class="flex-row items-center" style={{ gap: 8 }}>
-                <Dot tone={route.enabled ? "ok" : "none"} size={6} />
-                <Text class="text-card-foreground" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                  {route.id}
-                </Text>
-                <Tag text={route.enabled ? kindLabel(route.kind) : "已停用"} />
-                <View class="flex-1" />
-                {/* Per-route counters, read by the id the kernel tags its
-                    events with. Attempt-level: a failover counts one attempt
-                    on each route it tried. */}
-                <Text
-                  class="text-muted-foreground"
-                  style={{ fontSize: 10.5, fontVariant: ["tabular-nums"] }}
-                >
-                  {listener.routeCarried(route.id)} 承载 ·{" "}
-                  {listener.routeCompleted(route.id)} 成功 · {listener.routeFailed(route.id)} 失败
-                </Text>
-              </View>
-              <Text
-                class="text-muted-foreground"
-                style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], marginLeft: 14 }}
-              >
-                {route.server}
-                {route.serverName ? ` · SNI ${route.serverName}` : ""}
-                {route.proxy ? ` · 代理 ${route.proxy}` : ""}
-              </Text>
-              {route.disabledWhy ? (
-                <Text
-                  class="text-muted-foreground"
-                  style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 14 }}
-                >
-                  未启用：{route.disabledWhy}
-                </Text>
-              ) : null}
-            </View>
-          ))}
-
-          <Divider />
-
-          {/* The two failures this panel can show: a start that failed and a
-              request that 502'd both used to leave the screen looking
-              healthy. Start failures first (they explain an absent port); a
-              request failure is not a start failure, so it has its own line. */}
-          {lastError() ? (
-            <Text style={{ fontSize: 10.5, lineHeight: 14, color: token("danger") }}>
-              启动失败 {failures()} 次 · {lastError()}
-            </Text>
-          ) : null}
-          {lastFailure() ? (
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
-              最近失败：{lastFailure()}
-            </Text>
-          ) : null}
-
-          <View style={{ gap: 3 }}>
-            <Caption>内核</Caption>
-            <Text
-              class="text-muted-foreground"
-              style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], lineHeight: 14 }}
-            >
-              监听 {host() || "—"}:{port() ? port() : "—"} · {running() ? "运行中" : "已停止"} ·
-              明文 {formatBytes(runUpRaw())} → 隧道 {formatBytes(runUpWire())}
-            </Text>
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
-              请求体增量编码（dcz2）常开；下行 zstd 关闭，本界面只讲上行
-            </Text>
-          </View>
-        </View>
+      {props.value !== undefined ? (
+        <Text
+          class="text-foreground"
+          style={{ flex: 1, fontSize: 11.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+        >
+          {props.value}
+        </Text>
       ) : null}
-    </Card>
+      {props.children as never}
+    </View>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Settings — the route's configuration
-// ---------------------------------------------------------------------------
-
-function SettingsPane(props: { selected: () => string; onClose: () => void }) {
-  const route = ROUTES.find((candidate) => candidate.id === props.selected()) ?? ROUTES[0];
-
+/// The settings tab: one card, grouped the way the Go `settingsPane` groups.
+///
+/// Every value here is a real reading of the running configuration, never a
+/// placeholder: the bound address, each configured route with its counters and
+/// the reason a disabled route is disabled, the kernel's own last failure, and
+/// the request stream. Nothing is editable in this build except the two
+/// actions the Go panel also offers — 立即应用 (restart with the same
+/// configuration) and 取消 (back to the panel).
+function SettingsPane(props: {
+  selected: () => string;
+  onSelect: (id: string) => void;
+  onClose: () => void;
+}) {
   return (
-    <View class="flex-1" style={{ gap: 14, paddingHorizontal: 18, paddingBottom: 18 }}>
+    <Scroll class="flex-1" contentStyle={{ paddingHorizontal: 16, paddingBottom: 16 }}>
       <Card>
-        <Text class="text-foreground" style={{ fontSize: 13, fontWeight: 600 }}>
-          正在编辑「{props.selected()}」
-        </Text>
-        <Text class="text-muted-foreground" style={{ fontSize: 11, marginTop: 4 }}>
-          要改另一条线路，先在「高级」里点它；监听地址需停止后才能修改。
-        </Text>
-
-        <View style={{ gap: 10, marginTop: 14 }}>
-          {[
-            { label: "名称", value: route.id },
-            { label: "服务器", value: route.server },
-            { label: "SNI", value: route.serverName ?? `（默认：${route.server} 的主机名）` },
-            { label: "证书校验", value: route.insecure ? "关闭（insecure）" : "开启" },
-            { label: "代理", value: route.proxy ?? "（无）" },
-            {
-              label: "类型",
-              value: route.enabled ? kindLabel(route.kind) : `${kindLabel(route.kind)} · 已停用`,
-            },
-          ].map((field) => (
-            <View style={{ gap: 4 }}>
-              <Caption>{field.label}</Caption>
-              <View
-                class="rounded-(--radius-control) border bg-field px-3"
-                style={{ borderColor: token("field-rim"), paddingVertical: 8 }}
-              >
-                <Text class="text-foreground" style={{ fontSize: 13 }}>
-                  {field.value}
-                </Text>
-              </View>
-            </View>
-          ))}
-        </View>
-
-        {route.disabledWhy ? (
-          <Text
-            class="text-muted-foreground"
-            style={{ fontSize: 10.5, lineHeight: 14, marginTop: 10 }}
-          >
-            未启用的原因：{route.disabledWhy}
+        <GroupTitle text="连接" first />
+        <SettingRow
+          testID="setting-listen"
+          label="监听地址"
+          value={`${host() || "127.0.0.1"}:${port() > 0 ? port() : LISTEN_PORT}`}
+        />
+        {/* The fallback is stated, not hidden: a client pointed at 18901 would
+            reach the other instance. Nothing is printed when the requested port
+            is the bound one — that healthy case needs no explanation. */}
+        {portFallback() ? (
+          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 4 }}>
+            {LISTEN_PORT} 已被占用，本实例在临时端口；指向上面这个地址才对。
           </Text>
         ) : null}
+        <SettingRow
+          label="运行状态"
+          value={`${running() ? "运行中" : "已停止"} · 已运行 ${duration(uptime())}`}
+        />
+        <Divider style={{ marginVertical: 4 }} />
 
-        <Divider style={{ marginTop: 16 }} />
+        {/* The route table: the Go `routesSection` (`routes_pane.go:29`), as
+            rows in the 连接 group. A press selects the route the 立即应用
+            button will restart with; the counters are the kernel's own. */}
+        {ROUTES.map((route) => (
+          <View
+            testID={`route-${route.id}`}
+            onPress={() => props.onSelect(route.id)}
+            role="button"
+            accessibilityLabel={`${route.id} 详情`}
+            style={{
+              backgroundColor: props.selected() === route.id ? token("panel") : "transparent",
+              borderRadius: 8,
+              paddingVertical: 6,
+              paddingHorizontal: 8,
+              gap: 3,
+            }}
+            hoverStyle={{ backgroundColor: token("hover") }}
+          >
+            <View class="flex-row items-center" style={{ gap: 8 }}>
+              <Dot tone={route.enabled ? "ok" : "none"} size={6} />
+              <Text class="text-card-foreground" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {route.id}
+              </Text>
+              <Tag text={route.enabled ? kindLabel(route.kind) : "已停用"} />
+              <View class="flex-1" />
+              {/* Per-route counters, read by the id the kernel tags its
+                  events with. Attempt-level: a failover counts one attempt
+                  on each route it tried. */}
+              <Text
+                class="text-muted-foreground"
+                style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+              >
+                {listener.routeCarried(route.id)} 承载 · {listener.routeCompleted(route.id)} 成功 ·{" "}
+                {listener.routeFailed(route.id)} 失败
+              </Text>
+            </View>
+            <Text
+              class="text-muted-foreground"
+              style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], marginLeft: 14 }}
+            >
+              {route.server}
+              {route.serverName ? ` · SNI ${route.serverName}` : ""}
+              {route.proxy ? ` · 代理 ${route.proxy}` : ""}
+            </Text>
+            {route.disabledWhy ? (
+              <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 14 }}>
+                未启用：{route.disabledWhy}
+              </Text>
+            ) : null}
+          </View>
+        ))}
+
+        <Divider style={{ marginVertical: 4 }} />
 
         {/* The routes are this build's configuration, not editable fields, so
             "applying" can only mean the one thing that really happens: the
             client is restarted, re-reading the configuration and rebinding
             the same port. */}
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, marginTop: 10 }}>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 6 }}>
           「立即应用」会重启客户端并按上方配置重新监听；线路列表不是本界面的可编辑字段。
         </Text>
-
-        <View class="flex-row" style={{ gap: 8, marginTop: 10 }}>
+        <View class="flex-row" style={{ gap: 8, paddingBottom: 4 }}>
           <View
             role="button"
             accessibilityLabel="立即应用"
@@ -1973,58 +2173,96 @@ function SettingsPane(props: { selected: () => string; onClose: () => void }) {
             </Text>
           </View>
         </View>
+
+        <GroupTitle text="诊断" />
+        {/* The two failures this panel can show: a start that failed and a
+            request that 502'd both used to leave the screen looking healthy.
+            Start failures first (they explain an absent port); a request
+            failure is not a start failure, so it has its own line. */}
+        {lastError() ? (
+          <Text style={{ fontSize: 10.5, lineHeight: 14, color: token("danger"), paddingBottom: 3 }}>
+            启动失败 {failures()} 次 · {lastError()}
+          </Text>
+        ) : null}
+        {lastFailure() ? (
+          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 3 }}>
+            最近失败：{lastFailure()}
+          </Text>
+        ) : null}
+        <Text
+          class="text-muted-foreground"
+          style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], lineHeight: 14 }}
+        >
+          明文 {formatBytes(runUpRaw())} → 隧道 {formatBytes(runUpWire())} · 下行隧道{" "}
+          {formatBytes(runDownWire())}
+        </Text>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
+          请求体增量编码（dcz2）常开；下行 zstd 关闭，本界面只讲上行
+        </Text>
+
+        <GroupTitle text="请求流" />
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 6 }}>
+          这一区是证据表：一行一条请求，两端字节、比值与它实际用的编码。Go 版面板没有这张表，
+          它在主屏会让两张图变成它的脚注，所以搬到这里。
+        </Text>
+        <StreamTable />
       </Card>
-    </View>
+    </Scroll>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Panel: five blocks, top to bottom
+// 面板：Go 版 `panelPane` 的五行（`cmd/gui/view.go:338`）
 // ---------------------------------------------------------------------------
 
-/// The panel: ① hero, then the Go panel's two charts (①b volume, ①c traffic),
-/// ② one status line, ③ the stream. Then, collapsed, 高级.
+/// The panel, in the Go `panelPane` order and with its height contract:
 ///
-/// The two charts are not the "dashboard" the first rewrite removed: each is
-/// one question with one measure on its own scale — "how much was saved" and
-/// "is it flowing right now". The route picker, health percentage, quality
-/// matrix and latency ranking are still absent.
+/// ```text
+/// failureLine      启动失败一句话            （仅失败时出现）
+/// routeMixStrip    上行分布                  （仅多线路时出现）
+/// VolumeCard       卡 1 上行体积对比          （flex 1）
+/// TrafficCard      卡 2 流量与延迟            （flex 1）
+/// noticeLine       一次性操作反馈             （仅刚操作失败时出现）
+/// ```
 ///
-/// The charts sit directly under the hero because they are the evidence for
-/// its number; the status line and the stream follow, scrollable. Both charts
-/// keep their own plot height (128pt, plus caption, axis and summary): the
-/// whole panel is taller than 900pt, and squeezing the plots to fit one screen
-/// is exactly what made the previous single chart unreadable. If the Owner's
-/// window cuts something off, what scrolls is the stream — not the charts.
-function Panel(props: {
-  scale: () => Scale;
-  onScale: (id: string) => void;
-  selected: () => string;
-  onSelect: (id: string) => void;
-}) {
+/// # Height: two equal cards
+///
+/// Both cards are `flex: 1`, the Go `Grow(1)` pair, and the Owner's ruling of
+/// 2026-11-14 is the whole reason (`view.go:347-354`):
+///
+/// > 上一版是「主图 grow + 副图定高 156」，实测 228 vs 154，双序列图信息更多
+/// > 却矮 74px……两图各自回答一个问题……没有哪张该独占剩余空间。等高之后两图
+/// > 柱底、刻度在同一屏直接对齐。
+///
+/// So the panel is **not** scrolled: the two cards take the window's remaining
+/// height and grow together when the window grows. That is why the panel tab
+/// uses a plain `View` (the Go `ui.Column(c).Grow(1)`) rather than the `Scroll`
+/// the settings tab uses — a scrolling panel would let one card's bottom sit
+/// below the fold while the other's fills the viewport, which is exactly the
+/// asymmetry the Owner's note rejects.
+function Panel() {
   return (
-    <View style={{ gap: 14, paddingBottom: 18 }}>
-      <View style={{ paddingHorizontal: 18 }}>
-        <SavedCard scale={props.scale} onScale={props.onScale} />
-      </View>
-      <View style={{ paddingHorizontal: 18 }}>
-        <VolumeCard />
-      </View>
-      <View style={{ paddingHorizontal: 18 }}>
-        <TrafficCard />
-      </View>
-      <StatusLine />
-      <View style={{ paddingHorizontal: 18 }}>
-        <StreamCard />
-        <View style={{ marginTop: 14 }}>
-          <AdvancedCard
-            open={advanced}
-            onToggle={() => advanced.set(!advanced())}
-            selected={props.selected}
-            onSelect={props.onSelect}
-          />
-        </View>
-      </View>
+    <View
+      testID="panel"
+      style={{ flex: 1, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 14, gap: 10 }}
+    >
+      {/* `If` (a global, like `Each`) renders nothing at all when the
+          condition is false — not an empty row. That matters here: the panel
+          is a `gap: 10` column, so a mounted-but-empty wrapper would still
+          buy a 10pt gap between the two cards. `when` is a JSX attribute, so
+          each condition is tracked and the row appears/disappears with its
+          fact. */}
+      <If when={!running() && lastError() !== ""}>
+        <FailureLine />
+      </If>
+      <If when={routeMixChips(records(), Date.now()) !== null}>
+        <RouteMixStrip />
+      </If>
+      <VolumeCard />
+      <TrafficCard />
+      <If when={notice() !== "" && Date.now() - noticeAt() <= NOTICE_MS}>
+        <NoticeLine />
+      </If>
     </View>
   );
 }
@@ -2033,27 +2271,26 @@ function Panel(props: {
 // Shell
 // ---------------------------------------------------------------------------
 
-/// "18:09:01" for the footer, from the last refresh.
-function clock(stamp: number): string {
-  const date = new Date(stamp);
-  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
+/// The window: title bar (brand, tabs, address chip, power), the two tabs, the
+/// footer.
+///
+/// The three regions are the Go `view()`'s (`view.go:41`) and the content of
+/// each is the Go one's too:
+///
+/// ```text
+/// titleBar   品牌标 + 应用名 + [面板｜设置] + 地址徽标 + 启停开关
+/// 面板       两张图（等高、吃满剩余高度）
+/// 设置       分组表单（连接 / 诊断 / 请求流）
+/// footer     运行态 · 传输 · 实时带宽 …… 请求数 · 版本号
+/// ```
 function App() {
   const tab = signal<"panel" | "settings">("panel");
-  // The settings tab edits one route, so selection lives here: the panel's
-  // advanced section and the settings pane must name the same route.
+  // The settings tab edits one route, so selection lives here: the route rows
+  // in 设置 and the settings pane must name the same route.
   const selected = signal<string>(ROUTES[0].id);
-  // Which time scale the hero shows. The default is the run: it is the only
-  // one that is complete (an hour can be empty while the run is not).
-  const scale = signal<Scale>("run");
-  // The wall clock, re-read once a second. A footer stamp that never moves
-  // claims a freshness the screen does not have.
-  //
-  // The same interval refreshes the bridge facts (`refresh`), so the kernel's
-  // uptime, its port and its counters advance together and the footer's stamp
-  // and the status line can never disagree about what "now" is.
+  // The clock the footer's uptime and the notice's expiry both read. One
+  // interval drives everything the screen shows as "live": the bridge facts
+  // (`refresh`), the rate baseline, and this stamp.
   //
   // Note the reads below are inline (`port()`, `running()`), never hoisted
   // into a `const`: that hoist is exactly what froze the screen before.
@@ -2084,17 +2321,30 @@ function App() {
           backdrop: { material: "underWindowBackground", blending: "behindWindow" },
         }}
       >
-        {/* Title bar. No system frame, so this row is the drag handle; the
-            traffic lights sit in the 46 points the hidden title bar reserves. */}
+        {/* Title bar, the Go `titleBar` (`view.go:128`): brand, the tab strip,
+            then the address chip and the run switch on the right. No system
+            frame, so this row is the drag handle; the traffic lights sit in
+            the 46 points the hidden title bar reserves. */}
         <View
-          class="flex-row items-center border-b px-4"
+          class="flex-row items-center border-b"
           desktop={{ windowDrag: true }}
-          style={{ height: 46, borderBottomColor: token("header-border"), gap: 12 }}
+          style={{
+            height: 46,
+            // 78 = the 16pt content inset the Go `titleBar` uses plus the 62pt
+            // the hidden title bar reserves for the traffic lights. With 62
+            // alone the green light landed on the brand's first glyph.
+            paddingLeft: 78,
+            paddingRight: 14,
+            borderBottomColor: token("header-border"),
+            gap: 8,
+          }}
         >
-          <View style={{ width: 62 }} />
-          <Text class="text-foreground" style={{ fontSize: 13, fontWeight: 600 }}>
+          <Text class="text-foreground" style={{ fontSize: 12.5, fontWeight: 600 }}>
             reply9842
           </Text>
+
+          <View class="flex-1" />
+
           <Segmented
             items={[
               { id: "panel", label: "面板" },
@@ -2104,22 +2354,16 @@ function App() {
             onSelect={(id) => tab.set(id as "panel" | "settings")}
             label="视图切换"
           />
-
-          <View class="flex-1" />
-
-          <Text
-            class="text-muted-foreground"
-            style={{ fontSize: 11, fontVariant: ["tabular-nums"] }}
-          >
-            v0.1.0
-          </Text>
-          {/* The power button drives the kernel itself: `stop()` closes the
-              bound socket, `start()` binds a new one. It used to flip a local
-              signal while the client kept listening. */}
+          {/* The Go `hostChip` (`view.go:212`) sits beside the tabs, and the
+              `runToggle` (`view.go:277`) to its right — the same order, so a
+              reader comparing the two GUIs finds the same three controls in
+              the same corner. */}
+          <HostChip />
           <IconButton
-            glyph="⏻"
+            glyph={running() ? "■" : "▶"}
             label={running() ? "停止" : "启动"}
             primary={running()}
+            size={26}
             onPress={() => {
               if (listener.running) listener.stop();
               else listener.start();
@@ -2129,40 +2373,13 @@ function App() {
           />
         </View>
 
-        <Scroll class="flex-1" contentClass="grow" contentStyle={{ paddingTop: 14 }}>
-          {tab() === "panel" ? (
-            <Panel
-              scale={scale}
-              onScale={(id) => scale.set(id as Scale)}
-              selected={selected}
-              onSelect={selected.set}
-            />
-          ) : (
-            <SettingsPane selected={selected} onClose={() => tab.set("panel")} />
-          )}
-        </Scroll>
+        {tab() === "panel" ? (
+          <Panel />
+        ) : (
+          <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />
+        )}
 
-        {/* Footer: freshness and the two actions. The running state lives in
-            the status line, so neither fact is said twice. */}
-        <View
-          class="flex-row items-center border-t px-4"
-          style={{ height: 44, borderTopColor: token("header-border"), gap: 8 }}
-        >
-          <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
-            更新于 {clock(updated())}
-          </Text>
-          <View class="flex-1" />
-          <IconButton
-            glyph="↻"
-            label="刷新"
-            onPress={() => {
-              refresh();
-              updated.set(Date.now());
-            }}
-            size={26}
-          />
-          <IconButton glyph="⚙" label="偏好设置" size={26} />
-        </View>
+        <Footer />
       </View>
     </Window>
   );
