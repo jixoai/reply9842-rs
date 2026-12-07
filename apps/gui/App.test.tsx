@@ -1,16 +1,26 @@
 import { expect, open, test } from "nsh/test";
 import {
+  axisTicks,
+  bucketLatencyMs,
+  bucketSeries,
+  bucketsWithVolume,
   clockOf,
   encodingTone,
+  emptyChartNote,
   formatBytes,
   formatMs,
   formatRate,
   formatSaved,
   grouped,
+  hasLatencySample,
   lastTotals,
+  latencyHasGaps,
+  MIN_BAR_PX,
+  MIN_WIRE_PX,
   overheadBytes,
   pairText,
   perMinute,
+  plotY,
   ratioText,
   rowVerdict,
   savedBytes,
@@ -19,6 +29,14 @@ import {
   shortPath,
   sumRecords,
   type RecordView,
+  type VolumeBucket,
+  VOLUME_BUCKETS,
+  VOLUME_WINDOW_MS,
+  volumeBarSegments,
+  volumeGeometry,
+  volumePeak,
+  volumeReadings,
+  volumeSummary,
 } from "./ledger";
 
 /// # What this file proves
@@ -636,4 +654,417 @@ test("no demo numeral is on screen: only a live figure", async () => {
     expect(texts).not.toContain(demo);
     expect(texts.join("\n")).not.toContain(demo);
   }
+});
+
+// ---------------------------------------------------------------------------
+// The volume chart: the Go panel's numbers, rule for rule
+// ---------------------------------------------------------------------------
+
+/// A bucket with the fields the chart reads, so a test states only what it
+/// means.
+function bucketOf(overrides: Partial<VolumeBucket> = {}): VolumeBucket {
+  return {
+    startMs: 0,
+    count: 0,
+    upRaw: 0,
+    upWire: 0,
+    msTotal: 0,
+    msSamples: 0,
+    ...overrides,
+  };
+}
+
+/// `nsh/test`'s `expect` has no `toBeCloseTo`, and a pixel computation is
+/// float arithmetic: this states the tolerance once instead of repeating an
+/// `Math.abs` at every call site.
+function close(actual: number, expected: number, tolerance = 0.01): void {
+  expect(Math.abs(actual - expected) <= tolerance).toBe(true);
+}
+
+/// `volumeBarSegments` against the Go test's own cases (`view_test.go:1935`).
+///
+/// These are not invented expectations: each block is one case from
+/// `TestVolumeBarSegments`, with the same arithmetic and the same
+/// `plotH = 150`. The clamps are the design (the Go comments explain why each
+/// one exists), so a rewrite that "simplifies" one away has to fail here.
+test("volumeBarSegments copies the Go clamps, case for case", () => {
+  const plotH = 150;
+  // Peak column: full height; the wire would be 0.75px → lifted to 1px, the
+  // rest is green. Rule 3.
+  const peak = volumeBarSegments(1_000_000, 5_000, 1_000_000, plotH);
+  close(peak.bar, 150);
+  close(peak.wire, 1);
+  close(peak.saved, 149);
+
+  // 0.1% of the peak: sub-pixel total → the whole column is not drawn (rule 2).
+  // Drawn at size, the two sub-pixel rects would land on one pixel row and the
+  // blue would cover the green, reading as "pure blue, nothing saved".
+  const subPixel = volumeBarSegments(1_000, 500, 1_000_000, plotH);
+  expect(subPixel).toEqual({ bar: 0, wire: 0, saved: 0 });
+
+  // 0.8% of the peak: the total is visible (1.2px) but the green would have
+  // 0.2px → both segments get a pixel (rule 4): (2, 1, 1), not (1.2, 1, 0.2).
+  const bothVisible = volumeBarSegments(8_000, 4_000, 1_000_000, plotH);
+  close(bothVisible.bar, 2);
+  close(bothVisible.wire, 1);
+  close(bothVisible.saved, 1);
+
+  // wire == raw (nothing compressed): the whole column is blue and green is 0,
+  // which is correct rather than a bug.
+  const unshrunk = volumeBarSegments(100_000, 100_000, 1_000_000, plotH);
+  close(unshrunk.wire, unshrunk.bar);
+  expect(unshrunk.saved).toBe(0);
+
+  // 1% of the peak: the same standard as the traffic plot — total lifted to
+  // minBarPx (rule 1), wire 1px, saved the remaining 2px.
+  const onePercent = volumeBarSegments(10_000, 100, 1_000_000, plotH);
+  close(onePercent.bar, MIN_BAR_PX);
+  close(onePercent.wire, MIN_WIRE_PX);
+  close(onePercent.saved, MIN_BAR_PX - MIN_WIRE_PX);
+
+  // 10% of the peak: the wire is proportional (7.5px), no floor triggered.
+  const tenPercent = volumeBarSegments(100_000, 50_000, 1_000_000, plotH);
+  close(tenPercent.wire, 7.5);
+  close(tenPercent.saved, 7.5);
+
+  // wire = 0: no blue segment at all, green is the whole column.
+  const noWire = volumeBarSegments(100_000, 0, 1_000_000, plotH);
+  expect(noWire.wire).toBe(0);
+  close(noWire.saved, noWire.bar);
+
+  // An empty bucket, and the divisors: all zero, never a NaN.
+  expect(volumeBarSegments(0, 5, 1_000_000, plotH)).toEqual({ bar: 0, wire: 0, saved: 0 });
+  expect(volumeBarSegments(5, 5, 0, plotH)).toEqual({ bar: 0, wire: 0, saved: 0 });
+  expect(volumeBarSegments(5, 5, 1_000_000, 0)).toEqual({ bar: 0, wire: 0, saved: 0 });
+});
+
+/// Rule 5: a body that grew on the wire (a small identity body paying the
+/// frame header) cannot draw a blue segment taller than the column.
+test("volumeBarSegments clamps a grown body's wire to the column", () => {
+  const grown = volumeBarSegments(600, 900, 1_000_000, 150);
+  // The total is decided by raw alone (600 / 1M × 150 = 0.09px, under the
+  // pixel floor and under 1% of the peak → not drawn at all, rule 2).
+  expect(grown).toEqual({ bar: 0, wire: 0, saved: 0 });
+
+  // The same case in a slot that does get drawn: raw at 2% of the peak, wire
+  // larger than raw. Blue is clamped to the column and green is 0.
+  const drawn = volumeBarSegments(20_000, 30_000, 1_000_000, 150);
+  close(drawn.bar, 3);
+  close(drawn.wire, drawn.bar);
+  expect(drawn.saved).toBe(0);
+});
+
+/// The scale: 30 slots over one hour, from the records' own stamps, and the
+/// peak is the largest single slot's `upRaw`.
+///
+/// The stamps are stated as offsets from the **last slot's start**, because
+/// that is what the grid is: an absolute multiple of the slot width, so a
+/// column does not slide while a reader watches. `now` sits part-way through
+/// that last slot, as it always does in the running app.
+test("bucketSeries cuts the ring into 30 slots of one hour by timeMs", () => {
+  const width = VOLUME_WINDOW_MS / VOLUME_BUCKETS;
+  const lastStart = Math.floor(1_700_000_000_000 / width) * width;
+  const now = lastStart + width - 100; // part-way into the current slot
+  const windowStart = lastStart + width - VOLUME_WINDOW_MS;
+  const records = [
+    // The current slot, two stamps 1000 ms apart.
+    view({ timeMs: lastStart + 1200, upRaw: 900, upWire: 90, msTotal: 42 }),
+    view({ timeMs: lastStart + 200, upRaw: 600, upWire: 60, msTotal: 21 }),
+    // Exactly the oldest edge of the window: inside.
+    view({ timeMs: windowStart, upRaw: 500, upWire: 50, msTotal: 7 }),
+    // Outside by a millisecond: dropped, not clamped into the edge slot.
+    view({ timeMs: windowStart - 1, upRaw: 400, upWire: 40, msTotal: 7 }),
+  ];
+  const buckets = bucketSeries(records, now);
+  expect(buckets).toHaveLength(VOLUME_BUCKETS);
+
+  const last = buckets[VOLUME_BUCKETS - 1];
+  expect(last.upRaw).toBe(1500);
+  expect(last.upWire).toBe(150);
+  expect(last.count).toBe(2);
+  expect(last.msTotal).toBe(63);
+  expect(last.msSamples).toBe(2);
+  // 900 + 600 = 1500: the peak is this slot.
+  expect(volumePeak(buckets)).toBe(1500);
+
+  const first = buckets[0];
+  expect(first.upRaw).toBe(500);
+  expect(first.count).toBe(1);
+  // The grid is the clock's, not `now`'s: every slot is one `width` long and
+  // its start is an absolute multiple of it, so a column does not slide while
+  // a reader watches. `now` sits inside the last slot, not at its end.
+  expect(buckets[VOLUME_BUCKETS - 1].startMs % width).toBe(0);
+  expect(buckets[VOLUME_BUCKETS - 1].startMs).toBeLessThanOrEqual(now);
+  expect(buckets[VOLUME_BUCKETS - 1].startMs + width).toBeGreaterThan(now);
+  // Slots are contiguous and one width apart.
+  for (let i = 1; i < VOLUME_BUCKETS; i += 1) {
+    expect(buckets[i].startMs - buckets[i - 1].startMs).toBe(width);
+  }
+  // The window still covers a whole hour ending at the current slot's end.
+  const end = buckets[VOLUME_BUCKETS - 1].startMs + width;
+  expect(end - buckets[0].startMs).toBe(VOLUME_WINDOW_MS);
+
+  // The record outside the window is in no slot.
+  const total = volumeReadings(buckets);
+  expect(total.upRaw).toBe(2000);
+  expect(total.requests).toBe(3);
+});
+
+/// A failed request is counted as an attempt but contributes no bytes and no
+/// latency sample: the same rule `sumRecords` uses, so the chart and the hero
+/// cannot disagree.
+test("bucketSeries counts failed attempts but never their bytes", () => {
+  const now = 1_700_000_000_000;
+  const buckets = bucketSeries(
+    [
+      view({ timeMs: now - 1000, upRaw: 800, upWire: 80, msTotal: 30 }),
+      view({ timeMs: now - 1000, ok: false, upRaw: 5000, upWire: 0, msTotal: 900 }),
+    ],
+    now,
+  );
+  const last = buckets[VOLUME_BUCKETS - 1];
+  expect(last.count).toBe(2);
+  expect(last.upRaw).toBe(800);
+  expect(last.upWire).toBe(80);
+  expect(last.msTotal).toBe(30);
+  expect(last.msSamples).toBe(1);
+  expect(bucketLatencyMs(last)).toBe(30);
+});
+
+/// A request that reports 0 ms did not measure a round trip, so it is not a
+/// latency sample — the Go `hasLatencySample` rule.
+test("a bucket with requests but no measured ms has no latency sample", () => {
+  const gap = bucketOf({ count: 3, upRaw: 400, upWire: 40, msTotal: 0, msSamples: 0 });
+  expect(hasLatencySample(gap)).toBe(false);
+  expect(bucketLatencyMs(gap)).toBe(null);
+
+  const sampled = bucketOf({ count: 2, upRaw: 400, upWire: 40, msTotal: 120, msSamples: 2 });
+  expect(hasLatencySample(sampled)).toBe(true);
+  expect(bucketLatencyMs(sampled)).toBe(60);
+});
+
+/// `latencyHasGaps` breaks only **between** two samples (Go's
+/// `TestLatencyHasGaps`): a hole before the first or after the last one is not
+/// a gap in the line, because there is no line on either side of it.
+test("latencyHasGaps only counts holes between two samples", () => {
+  const sample = () => bucketOf({ count: 1, msTotal: 40, msSamples: 1 });
+  const hole = () => bucketOf({ count: 0 });
+  const requestsOnly = () => bucketOf({ count: 2, upRaw: 100, msTotal: 0, msSamples: 0 });
+
+  expect(latencyHasGaps([sample(), sample(), sample()])).toBe(false);
+  expect(latencyHasGaps([hole(), sample(), sample()])).toBe(false);
+  expect(latencyHasGaps([sample(), sample(), hole()])).toBe(false);
+  expect(latencyHasGaps([sample(), hole(), sample()])).toBe(true);
+  // A bucket with requests but no sample is a hole for this purpose, too.
+  expect(latencyHasGaps([sample(), requestsOnly(), sample()])).toBe(true);
+});
+
+/// The axis labels share the peak's unit (Go's `humanBytesAxis`): one axis
+/// never speaks MB in one label and KB in the other.
+test("axisTicks keeps both byte labels in the peak's unit", () => {
+  // The Go regression: peak 2.05 MB, half 1.025 MB would print as
+  // `1001.0 KB` if each label picked its own unit.
+  expect(axisTicks(2_050_000)).toEqual(["2.0 MB", "1.0 MB", "0"]);
+  expect(axisTicks(1_500_000)).toEqual(["1.4 MB", "0.7 MB", "0"]);
+  expect(axisTicks(900_000)).toEqual(["879 KB", "439 KB", "0"]);
+  expect(axisTicks(72)).toEqual(["72 B", "36 B", "0"]);
+  // No peak at all is still three labels, in bytes.
+  expect(axisTicks(1)).toEqual(["1 B", "0 B", "0"]);
+});
+
+/// The geometry: slots are the whole series, columns sit in them, and the
+/// latency vertices are at the **bucket centres** — the same x the bars are
+/// centred on (the Go bug was a half-slot offset).
+test("volumeGeometry puts latency vertices on the bucket centres", () => {
+  const width = 300; // 10pt per slot, exactly, so a centre is easy to state
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  // Two adjacent sampled slots: one run of two vertices.
+  buckets[3] = bucketOf({ count: 1, upRaw: 1000, upWire: 200, msTotal: 100, msSamples: 1 });
+  buckets[4] = bucketOf({ count: 1, upRaw: 500, upWire: 100, msTotal: 50, msSamples: 1 });
+  // A hole between samples breaks the line, so slot 9 is its own dot — the
+  // `latencyHasGaps` rule, expressed in the geometry.
+  buckets[9] = bucketOf({ count: 1, upRaw: 500, upWire: 100, msTotal: 25, msSamples: 1 });
+  // Volume but no sample: a column with no point over it, and no gap either
+  // (it is after the last sample).
+  buckets[20] = bucketOf({ count: 1, upRaw: 1000, upWire: 0, msTotal: 0, msSamples: 0 });
+
+  const geometry = volumeGeometry(buckets, width, 128);
+  const slot = width / VOLUME_BUCKETS;
+
+  // Four columns: slots 3, 4, 9 and 20.
+  expect(geometry.columns.map((column) => column.index)).toEqual([3, 4, 9, 20]);
+  // A column is centred in its slot.
+  for (const column of geometry.columns) {
+    close(column.x + column.width / 2, (column.index + 0.5) * slot);
+  }
+  // Slot 20 reports no wire bytes: the column is pure green, which the
+  // segments say as `wire = 0, saved = bar` rather than a false blue sliver.
+  const greenOnly = geometry.columns.find((column) => column.index === 20)!;
+  expect(greenOnly.wire).toBe(0);
+  close(greenOnly.saved, greenOnly.bar);
+
+  // One run (slots 3 and 4), and one dot (slot 9, isolated by the hole at 5).
+  expect(geometry.latencyRuns).toHaveLength(1);
+  const run = geometry.latencyRuns[0];
+  close(run[0].x, 3.5 * slot);
+  close(run[1].x, 4.5 * slot);
+  // The peak latency (100ms) is the scale's top.
+  close(run[0].y, geometry.top);
+  close(run[1].y, plotY(0.5, geometry.top, geometry.base));
+  expect(geometry.latencyDots).toHaveLength(1);
+  close(geometry.latencyDots[0].x, 9.5 * slot);
+
+  // The tallest column (slot 3, 1000 B = peak) reaches the scale's top.
+  const tallest = geometry.columns.find((column) => column.index === 3);
+  close(tallest!.bar, geometry.plotH);
+});
+
+/// A lone sample is a dot, not a segment: `lineTo` from a point to itself
+/// draws nothing, so a single sampled slot would vanish.
+test("volumeGeometry makes a lone latency sample a dot", () => {
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  buckets[12] = bucketOf({ count: 1, upRaw: 1000, upWire: 100, msTotal: 80, msSamples: 1 });
+  const geometry = volumeGeometry(buckets, 300, 128);
+  expect(geometry.latencyRuns).toHaveLength(0);
+  expect(geometry.latencyDots).toHaveLength(1);
+  close(geometry.latencyDots[0].x, (12 + 0.5) * (300 / VOLUME_BUCKETS));
+});
+
+/// The summary line states the window, the two real byte totals and the share,
+/// from the same buckets the bars came from.
+test("volumeSummary states the window's totals and its saving", () => {
+  const now = 1_700_000_000_000;
+  const buckets = bucketSeries(
+    [
+      view({ timeMs: now - 1000, upRaw: 10_000, upWire: 1_000, msTotal: 40 }),
+      view({ timeMs: now - 3000, upRaw: 5_000, upWire: 500, msTotal: 20 }),
+    ],
+    now,
+  );
+  // 15,000 → 1,500 is a 90% saving, exact bytes as the stream rows print them.
+  expect(volumeSummary(buckets, [], now)).toBe(
+    "最近 1 小时：15,000 B → 1,500 B · 省下 90.0% · 2 次请求",
+  );
+});
+
+/// The four empty states, each naming what the data really is (Go's
+/// `emptyChartNote`), so the chart never says "no requests" beside a stream
+/// that lists some.
+test("emptyChartNote names the case it is in", () => {
+  const now = 1_700_000_000_000;
+  const empty = bucketSeries([], now);
+  // Nothing at all.
+  expect(emptyChartNote(empty, [], now)).toBe("等待第一个请求经过本地代理");
+  // The ring has history but the last hour is empty: name when the last one
+  // was, because "waiting for the first request" would read as data loss.
+  const old = [view({ timeMs: now - 2 * VOLUME_WINDOW_MS, upRaw: 900, upWire: 90 })];
+  const note = emptyChartNote(empty, old, now);
+  expect(note.startsWith("最近 1 小时没有请求（最近一条在 ")).toBe(true);
+  // Requests in the window that carried no body: the chart is empty, but
+  // "no requests" would be false.
+  const headOnly = bucketSeries(
+    [view({ timeMs: now - 1000, upRaw: 0, upWire: 0, msTotal: 5 })],
+    now,
+  );
+  expect(emptyChartNote(headOnly, [], now)).toBe(
+    "窗口内只有无请求体的请求（GET 等），上行体积图为空",
+  );
+});
+
+/// A failed request is stream evidence, not a saving (the test above), and it
+/// is also not a volume bar: its `upWire` is 0 and its `upRaw` never left.
+test("the chart ignores a failed request's bytes and keeps its attempt", () => {
+  const now = 1_700_000_000_000;
+  const buckets = bucketSeries(
+    [view({ timeMs: now - 1000, ok: false, upRaw: 0, upWire: 0, msTotal: 0 })],
+    now,
+  );
+  expect(bucketsWithVolume(buckets)).toHaveLength(0);
+  expect(volumeReadings(buckets).requests).toBe(1);
+  expect(emptyChartNote(buckets, [], now)).toBe(
+    "窗口内只有无请求体的请求（GET 等），上行体积图为空",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The chart on screen
+// ---------------------------------------------------------------------------
+
+/// An empty chart says what it is waiting for, and shows no legend: a legend
+/// explains marks, and there are none.
+test("the volume chart's empty state words the case and shows no legend", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  const screen = texts.join("\n");
+  expect(screen).toContain("上行体积对比");
+  expect(screen).toContain("等待第一个请求经过本地代理");
+  // No legend, no swatches, no latency key: nothing to explain.
+  expect(screen).not.toContain("实际发送");
+  expect(screen).not.toContain("省下\n");
+  expect(app.shows("id:legend-saved")).toBe(false);
+  expect(app.shows("id:legend-wire")).toBe(false);
+  expect(app.shows("id:legend-latency")).toBe(false);
+  // The empty state occupies the plot's place, not the card's centre.
+  const empty = app.layout("id:volume-empty");
+  expect(empty).toBeDefined();
+  expect(empty!.height).toBeGreaterThan(100);
+});
+
+/// A request with a real body makes a column: the legend appears in the theme's
+/// two series colours, and the caption states the window's own totals.
+///
+/// The swatches are asserted by **colour**, not by presence: `down-bar` is the
+/// green the bars are painted with and `up-bar` the blue, so a legend that
+/// drifted to another colour pair fails here.
+test("a request with a body draws the legend and the window's totals", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
+  await app.wait(1200);
+
+  const screen = app.texts().join("\n");
+  // The legend's two labels.
+  expect(screen).toContain("省下");
+  expect(screen).toContain("实际发送");
+  // The swatches are the series tokens, as `#rrggbbaa`.
+  expect(app.viewStyle("id:legend-saved")!.backgroundColor).toBe("#4ec38aff");
+  expect(app.viewStyle("id:legend-wire")!.backgroundColor).toBe("#4c9ef0ff");
+  // The caption: the window's totals from the same buckets as the bars. Two
+  // measured requests (the zstd and the dcz2 one, both 103,883 B) are inside
+  // the hour: 207,766 B → 40,045 B.
+  expect(screen).toContain("最近 1 小时：207,766 B → 40,045 B");
+  expect(screen).toContain("次请求");
+  // And the empty note is gone.
+  expect(screen).not.toContain("等待第一个请求经过本地代理");
+});
+
+/// A body that grew on the wire is still a column, and its column has no green
+/// segment to show — the honest reading, since nothing was saved.
+test("an inflated body draws a column with no saved segment", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(1, { upRaw: 72, upWire: 338, requestEncoding: "identity", deltaReusedBytes: 0 }),
+  ]);
+  await app.wait(1200);
+
+  const screen = app.texts().join("\n");
+  expect(screen).toContain("上行体积对比");
+  expect(screen).toContain("72 B → 338 B");
+  // Nothing was saved, so the caption says no saving rather than "省下 -266 B".
+  expect(screen).not.toContain("省下 -");
+});
+
+/// A hole between two sampled slots is stated where the line is, because a
+/// broken line looks like a rendering failure unless the same place says what
+/// the break means.
+test("the latency line says 断点=无样本 only when it really breaks", async () => {
+  const app = await open("./App.tsx");
+  // Two requests an hour apart cannot both be in the window; two in the same
+  // slot are one sample, so no gap. The gap case is covered by the unit test
+  // on `latencyHasGaps`; here the screen must at least not claim one.
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.wait(1200);
+  const screen = app.texts().join("\n");
+  expect(screen).toContain("延迟");
+  expect(screen).not.toContain("断点=无样本");
 });
