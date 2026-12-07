@@ -1668,3 +1668,104 @@ export function rateLabel(upPerSecond: number | null, downPerSecond: number | nu
 
 
 
+
+// ---------------------------------------------------------------------------
+// 测试连接：一次真实拨号的结果，压成一行
+// ---------------------------------------------------------------------------
+
+/// A probe's state, as the 测试连接 row reads it.
+///
+/// One record, three cases, the Go `probeRow`'s switch (`routes_pane.go`):
+/// `testing` is 正在拨号…, `failed` carries the kernel's own message verbatim,
+/// `ok` carries the measurements. It lives here rather than in `App.tsx` for
+/// the reason this file's header states: the rules, not the components, so a
+/// test can assert the line without opening a window.
+export type ProbeState =
+  | { phase: "idle" }
+  | { phase: "testing" }
+  | { phase: "failed"; message: string }
+  | {
+      phase: "ok";
+      /// The negotiated protocol (`reply9842/3`).
+      protocol: string;
+      /// Dial + TLS + HELLO, milliseconds.
+      handshakeMs: number;
+      /// PING round trip, milliseconds.
+      rttMs: number;
+      /// `tcp` or `quic`.
+      transport: string;
+      /// The peers negotiated `DELTA` (dcz2).
+      dcz2: boolean;
+    };
+
+/// The line the 测试连接 row prints, in the Go `probeRow`'s words:
+/// `通了 · 隧道 v3 (dcz2) · 握手 257 ms · 往返 52 ms · tcp`.
+///
+/// Three rules, taken from the Go panel rather than invented:
+///
+///  * a **rejection** is the kernel's message verbatim (`tls handshake eof`,
+///    `connection closed by peer`, `remote error 1003: …`). The Go
+///    `explainDialErr` appends a "→ 该改哪儿" hint to the same text; hiding
+///    which layer failed sends the user to the wrong field, so the text is
+///    not rewritten here either.
+///  * the protocol is named **as the peer negotiated it**: `reply9842/3`
+///    prints as 隧道 v3 (the Go `protocolLabel`'s mapping), and a non-tunnel
+///    ALPN would print its own name rather than being rounded to "tunnel".
+///  * `dcz2` and the transport are appended when the handshake established
+///    them, because they are readings of this dial and the user's next
+///    question is "did it agree on the fast encoding".
+export function probeLine(state: ProbeState): string {
+  switch (state.phase) {
+    case "idle":
+      return "建议先测一次再应用";
+    case "testing":
+      return "正在拨号…";
+    case "failed":
+      return state.message;
+    case "ok": {
+      const tunnel = state.protocol === "reply9842/3" ? "隧道 v3" : state.protocol;
+      const bits = state.dcz2 ? " (dcz2)" : "";
+      return `通了 · ${tunnel}${bits} · 握手 ${state.handshakeMs} ms · 往返 ${state.rttMs} ms · ${state.transport}`;
+    }
+  }
+}
+
+/// Whether the protocol the peer negotiated is a reply9842 tunnel.
+///
+/// A TLS handshake that completed with a **different** ALPN is a real
+/// finding, not a failure of the probe: the address answers, but it is not
+/// this tunnel (the Go `ProbeRoute`'s 「对面的地址是 …，不是 reply9842 的隧道
+/// 服务端」 case). `probeLine` prints the raw name so a reader can tell those
+/// apart without a legend.
+export function probeIsTunnel(state: ProbeState): boolean {
+  return state.phase === "ok" && state.protocol === "reply9842/3";
+}
+
+/// The kernel's configuration as one line per route, for the 内核配置 row:
+/// `本地隧道(Rust) → 127.0.0.1:28446 (tunnel.example.test)`.
+///
+/// A **disabled** route is marked `（停用）` so the line states what the kernel
+/// may dial instead of listing a route it will never select, and no route is
+/// `（未配置）`: a configuration with no routes cannot start, so that case is
+/// an absence of the kernel, reported by the caller's own 实际监听 row.
+export function activeRouteLine(rows: ActiveRouteReading[]): string {
+  if (rows.length === 0) return "（内核没有线路）";
+  return rows
+    .map((row) => {
+      const sni = row.serverName === null || row.serverName === "" ? "" : ` (${row.serverName})`;
+      const state = row.enabled ? "" : "（停用）";
+      return `${row.id} → ${row.server}${sni}${state}`;
+    })
+    .join(" · ");
+}
+
+/// One route as the kernel holds it (`Listener.activeRoutes`), the shape the
+/// 内核配置 row and the tests read.
+export type ActiveRouteReading = {
+  id: string;
+  server: string;
+  serverName?: string | null;
+  proxy?: string | null;
+  insecure: boolean;
+  enabled: boolean;
+};

@@ -9,8 +9,21 @@ license = "MIT"
 
 [dependencies]
 nsh-core = "0.8.1"
+# One-shot 测试连接 runs the kernel's own dial on a runtime of its own, so this
+# crate names the runtime type directly. The client kernel already depends on
+# the same version; these are the features a current-thread runtime with
+# `enable_all` needs, and Cargo unifies them with the client's.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync"] }
 
 # The real client kernel, by path: the same crate `r9842-cli` and the Go
 # replacement run, not a reimplementation. It is a member of the repository
 # workspace; here it is built as an ordinary path dependency.
 r9842-client = { path = "../../../../crates/r9842-client" }
+
+[dev-dependencies]
+# The probe tests dial a real wire-v3 peer. The test server crate is the
+# repository's own (the same one the client's integration tests use), so the
+# assertion is about the kernel talking to a real HELLO/PING implementation
+# rather than a stub this module wrote for itself.
+r9842-testserver = { path = "../../../../crates/r9842-testserver" }
+rcgen = "0.13"

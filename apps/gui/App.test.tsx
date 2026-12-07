@@ -30,6 +30,7 @@ import {
   peakTrafficBucket,
   peakVolumeBucket,
   perMinute,
+  probeLine,
   plotFrame,
   plotY,
   ratioText,
@@ -721,9 +722,14 @@ test("the tab strip switches between panel and settings", async () => {
   expect(settings).toContain("连接");
   expect(settings).toContain("诊断");
   expect(settings).toContain("请求流");
-  // The route facts that used to be 高级 live here now.
-  expect(settings).toContain("127.0.0.1:28445");
-  expect(settings).toContain("magpie.aiweb.xin");
+  // The route facts that used to be 高级 are **fields** here now, not rows of
+  // text: the server and the SNI are the draft's values, read from the
+  // inputs the apply sends (`app.value`). This is the change the Owner asked
+  // for — 「设置页面没对啊，我改不了设置」 — so a test reads the field, not a
+  // string that only proves a value is printed somewhere.
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
+  expect(app.value("id:field-route-0-sni")).toBe("magpie.aiweb.xin");
+  expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
   expect(settings).toContain("立即应用");
 
   await app.press("面板");
@@ -1988,4 +1994,282 @@ test("closing the window leaves the app running, with the tray still there", asy
   // the same `openPanel` the tray's click calls).
   await app.reopen();
   expect(app.shows("id:panel")).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// 设置页：输入 → 状态 → 立即应用 → 内核配置
+// ---------------------------------------------------------------------------
+//
+// The Owner's complaint was 「设置页面没对啊，我改不了设置」. The tests above
+// prove the screen draws the right numbers; these prove the *other* half: a
+// keystroke reaches the draft, 「立即应用」 hands it to the kernel, and the
+// kernel's own configuration changes. A test that only counted inputs would
+// repeat the defect with a different costume.
+
+/// A fresh app on the settings tab, with the route draft at its defaults.
+///
+/// The draft is module state (one listener, one app's lifetime), so a test
+/// that edits it puts it back: `取消` restores the defaults and goes back to
+/// the panel, which is also the behaviour a user relies on.
+async function openSettings(): Promise<Awaited<ReturnType<typeof open>>> {
+  const app = await open("./App.tsx");
+  await app.press("设置");
+  return app;
+}
+
+/// A keystroke is state: the field holds the new text and the panel says the
+/// draft is ahead of the kernel's configuration.
+///
+/// This is the first link of the chain the Owner found broken. It asserts
+/// the *field*, not a text node: the value is the input's own text, which is
+/// what `onChange` wrote into `draftRoutes`.
+test("a keystroke in a route field becomes the draft's value", async () => {
+  const app = await openSettings();
+  const before = app.value("id:field-route-0-server");
+  expect(before).toBe("127.0.0.1:28445");
+
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:28446");
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28446");
+
+  // The draft is now ahead of the applied configuration: a real comparison,
+  // not a flag the button sets.
+  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+
+  // 取消 discards it, and the field is back to the applied value. This is
+  // the discard path a user has; it must not leave edits in the module
+  // state for the next visit.
+  await app.press("取消");
+  expect(app.shows("id:panel")).toBe(true);
+  await app.press("设置");
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
+  expect(app.texts().join("\n")).toContain("与内核配置一致");
+});
+
+/// The whole chain, end to end: type a new server **and** apply, and the
+/// kernel's own routes hold it.
+///
+/// The assertion is `reply9842-native`'s `activeRoutes` readback — the
+/// `RouteConfig`s the kernel was last configured with — not the panel's
+/// text. A screen cannot prove this; the kernel's own configuration can.
+/// The apply also restarts a running client, so the test waits for the new
+/// socket to be bound and reads the kernel's view of the edit.
+test("立即应用 sends the edited routes into the kernel's configuration", async () => {
+  const app = await openSettings();
+
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:28446");
+  await app.clear("id:field-route-0-sni");
+  await app.type("id:field-route-0-sni", "tunnel.example.test");
+  // The switch: a press reports the next value, and the row's state follows.
+  await app.press("id:switch-route-1-enabled");
+  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+
+  await app.press("立即应用");
+  await app.waitFor("id:apply-note");
+
+  // The kernel's configuration is the edit: server, SNI, and the second
+  // route's switch. This is the assertion 「看着能输入但实际不生效」 fails.
+  // The fake's keys are `route_rows`' (`sni`, not `serverName`): the answer
+  // is the kernel's route as the kernel holds it, read back after the apply.
+  // `toEqual` on a projection rather than `toMatchObject`: the latter's array
+  // rule compares each item **whole**, so a subset would have to repeat every
+  // key the kernel holds.
+  type ActiveRoute = { id: string; server: string; sni: string; enabled: boolean };
+  const active = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as ActiveRoute[];
+  expect(active.map(({ id, server, sni, enabled }) => ({ id, server, sni, enabled }))).toEqual([
+    {
+      id: "本地隧道(Rust)",
+      server: "127.0.0.1:28446",
+      sni: "tunnel.example.test",
+      enabled: true,
+    },
+    {
+      id: "Go 28443",
+      server: "118.26.39.57:28443",
+      sni: "118.26.39.57",
+      enabled: true,
+    },
+    {
+      id: "Clash",
+      server: "127.0.0.1:28445",
+      sni: "magpie.aiweb.xin",
+      enabled: false,
+    },
+  ]);
+  // The applied configuration is now the draft's: the dirty line is gone.
+  expect(app.texts().join("\n")).toContain("与内核配置一致");
+});
+
+/// An invalid edit is refused **before** the kernel is touched: the message
+/// names the field, the kernel keeps its configuration, and the draft keeps
+/// the user's work so it can be corrected.
+test("an invalid edit is refused with the kernel's reason and nothing changes", async () => {
+  const app = await openSettings();
+  const applied = await app.fake("reply9842-native/accumulator", "activeRoutes", []);
+
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "");
+  await app.press("立即应用");
+
+  expect(app.texts().join("\n")).toContain("服务器地址不能为空");
+  // Nothing was applied: the kernel's routes are the ones it started with.
+  type ActiveRoute = { id: string; server: string; sni: string; enabled: boolean };
+  const after = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as ActiveRoute[];
+  expect(after.map(({ id, server, enabled }) => ({ id, server, enabled }))).toEqual(
+    (applied as ActiveRoute[]).map(({ id, server, enabled }) => ({ id, server, enabled })),
+  );
+  // And the user's (bad) edit is still in the field, not silently reverted.
+  expect(app.value("id:field-route-0-server")).toBe("");
+});
+
+/// A route can be added and the added route is in the applied configuration.
+///
+/// The Go `beginAddRoute`/`commitPendingRoute`: this version adds the row
+/// directly (the fields are editable in place, so a draft form would be a
+/// second copy of the same fields). The point of the test is that the new
+/// row is a real configuration entry, applied like any other.
+test("添加线路 adds a row the apply sends to the kernel", async () => {
+  const app = await openSettings();
+  const before = app.value("id:field-route-0-server");
+  expect(before).toBe("127.0.0.1:28445");
+
+  await app.press("id:add-route");
+  // The new row is at the end, disabled and empty: it is a configuration the
+  // user has to fill, not one the kernel would dial.
+  expect(app.value("id:field-route-3-server")).toBe("");
+  await app.type("id:field-route-3-server", "127.0.0.1:28447");
+  await app.type("id:field-route-3-id", "");
+  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+
+  await app.press("立即应用");
+  await app.waitFor("id:apply-note");
+
+  const active = await app.fake("reply9842-native/accumulator", "activeRoutes", []);
+  expect((active as { id: string }[]).map((route) => route.id)).toContain("线路4");
+  expect(
+    (active as { server: string }[]).some((route) => route.server === "127.0.0.1:28447"),
+  ).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// 测试连接：一行真实拨号的读数
+// ---------------------------------------------------------------------------
+
+/// `probeLine` states the Go `probeRow`'s three cases, in its words.
+///
+/// The rules here are the ones the row depends on, so a rewrite that drops
+/// one has to fail: the idle hint (an action not yet taken), the kernel's
+/// message verbatim (a diagnosis, never rewritten), and the success line with
+/// the negotiated protocol, the two elapsed times and the transport.
+test("probeLine states a dial's three outcomes in the Go panel's words", () => {
+  expect(probeLine({ phase: "idle" })).toBe("建议先测一次再应用");
+  expect(probeLine({ phase: "testing" })).toBe("正在拨号…");
+  // A rejection keeps the kernel's own text: `tls handshake eof` is what the
+  // Go panel prints too, and a friendlier sentence would hide the layer.
+  expect(probeLine({ phase: "failed", message: "tls handshake eof" })).toBe("tls handshake eof");
+  // A success names the protocol the peer negotiated, both timings and the
+  // transport — each a reading of this one dial.
+  expect(
+    probeLine({
+      phase: "ok",
+      protocol: "reply9842/3",
+      handshakeMs: 257,
+      rttMs: 52,
+      transport: "tcp",
+      dcz2: true,
+    }),
+  ).toBe("通了 · 隧道 v3 (dcz2) · 握手 257 ms · 往返 52 ms · tcp");
+  // Without the delta bit the encoding clause is absent, not printed as
+  // `(no dcz2)`: the absence says the same thing in fewer words.
+  expect(
+    probeLine({
+      phase: "ok",
+      protocol: "reply9842/3",
+      handshakeMs: 310,
+      rttMs: 60,
+      transport: "tcp",
+      dcz2: false,
+    }),
+  ).toBe("通了 · 隧道 v3 · 握手 310 ms · 往返 60 ms · tcp");
+  // A TLS handshake that negotiated another ALPN prints that name: the
+  // address answers, but it is not this tunnel.
+  expect(
+    probeLine({
+      phase: "ok",
+      protocol: "h2",
+      handshakeMs: 120,
+      rttMs: 40,
+      transport: "tcp",
+      dcz2: false,
+    }),
+  ).toBe("通了 · h2 · 握手 120 ms · 往返 40 ms · tcp");
+});
+
+/// A 测试连接 press runs on the **draft's** fields and its outcome is the
+/// kernel's.
+///
+/// The address is a closed port, so the dial really fails: the row shows the
+/// kernel's own diagnosis, the draft is untouched, and nothing was applied.
+/// This is the assertion that the button is not a decoration — it performs a
+/// dial and reports what happened.
+test("测试连接 dials the draft's fields and shows the kernel's answer", async () => {
+  const app = await openSettings();
+  // The row's note is 建议先测一次再应用 before a press: idle, with a next
+  // action, not an empty line.
+  expect(app.texts().join("\n")).toContain("建议先测一次再应用");
+
+  // A closed port: the dial fails for a real reason (nothing listens), so the
+  // row must show the kernel's own words rather than a stub's.
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:1");
+  await app.press("id:probe-route-0");
+  // A refused connection returns at once, but the probe runs on a thread of
+  // its own: wait for the row to leave 正在拨号… .
+  await app.waitUntil(
+    () => !app.texts().join("\n").includes("正在拨号…"),
+    { timeout: 10_000 },
+  );
+
+  const screen = app.texts().join("\n");
+  // The failure is in the row that was tested, with the kernel's text: an
+  // address that answers nothing is a `connection` error from the transport.
+  expect(screen).toMatch(/握手|connection|unreachable|refused/i);
+  // The draft kept the address the user typed: a probe asks a question, it
+  // never applies an edit.
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:1");
+  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+});
+
+/// 测试连接 against the **working** tunnel deployment reports one measured
+/// dial: the protocol the peer negotiated, both timings and the transport.
+///
+/// This is the acceptance the Go `probeRow` shows and the Owner asked for
+/// (`通了 · 隧道 v3 (dcz2) · 握手 257 ms · 往返 52 ms`). The default route
+/// is the loopback tunnel the app ships with (`127.0.0.1:28445`,
+/// SNI `magpie.aiweb.xin`, verification off). A machine without that tunnel
+/// cannot answer, so the test states its precondition: when the address
+/// refuses, the row must say so with the kernel's text instead — never a
+/// made-up 通了.
+test("测试连接 reports a real handshake to the tunnel deployment, or its refusal", async () => {
+  const app = await openSettings();
+  await app.press("id:probe-route-0");
+  await app.waitUntil(
+    () => !app.texts().join("\n").includes("正在拨号…"),
+    { timeout: 15_000 },
+  );
+
+  const line = app.texts().find((text) => text.includes("通了") || text.includes("握手")) ?? "";
+  if (line.includes("通了")) {
+    // The success shape, in the Go `probeRow`'s words: a measured handshake,
+    // a measured round trip, and the transport actually used.
+    expect(line).toMatch(/通了 · 隧道 v3(?: \(dcz2\))? · 握手 \d+ ms · 往返 \d+ ms · tcp/);
+  } else {
+    // No tunnel on this machine: the row must carry the kernel's diagnosis,
+    // not a claim. `connection` / `握手` are the transport's own words.
+    expect(line).toMatch(/握手|connection|unreachable|refused/i);
+  }
+  // A probe is a question: the draft is unchanged, and the kernel is still
+  // running with its applied configuration.
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
 });

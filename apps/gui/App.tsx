@@ -11,7 +11,7 @@ import {
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
-import { Tab, Tabs } from "nsh/base";
+import { Input, Switch, Tab, Tabs } from "nsh/base";
 import { Listener } from "reply9842-native";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
@@ -31,7 +31,9 @@ import {
   latencyPeakLabel,
   latencyReadings,
   overheadBytes,
+  activeRouteLine,
   pairText,
+  probeLine,
   rateLabel,
   routeMixChips,
   rowVerdict,
@@ -45,7 +47,9 @@ import {
   volumeGeometry,
   volumePeak,
   volumeSummaryLines,
+  type ActiveRouteReading,
   type LatencyPoint,
+  type ProbeState,
   type RecordView,
   type RouteMixChip,
   type TimeTick,
@@ -117,7 +121,7 @@ type Route = {
   disabledWhy?: string;
 };
 
-/// The routes the kernel runs, as configuration (not as a choice to make).
+/// The routes the kernel starts with, as **configuration the user can edit**.
 ///
 /// Only one is enabled: `本地隧道(Rust)` is the route that was **measured
 /// working**. The other two are real endpoints the Owner's Go client uses,
@@ -134,31 +138,48 @@ type Route = {
 /// sufficient. That is why the route picker is not on the main screen: a
 /// system with one usable route must not ask the user to choose one on every
 /// launch.
-const ROUTES: Route[] = [
-  {
-    id: "本地隧道(Rust)",
-    kind: "direct",
-    server: "127.0.0.1:28445",
-    serverName: "magpie.aiweb.xin",
-    enabled: true,
-  },
-  {
-    id: "Go 28443",
-    kind: "direct",
-    server: "118.26.39.57:28443",
-    enabled: false,
-    disabledWhy: "Go 服务端只支持 reply9842/1、/2，本客户端用 /3，握手必失败",
-  },
-  {
-    id: "Clash",
-    kind: "proxy",
-    server: "127.0.0.1:28445",
-    serverName: "magpie.aiweb.xin",
-    proxy: "http://127.0.0.1:17890",
-    enabled: false,
-    disabledWhy: "走同一个隧道，多一层代理；需要 Clash 在 17890 上运行时才启用",
-  },
-];
+///
+/// # Why this is a function of the *draft* rather than a constant
+///
+/// The Go GUI's 设置 lets the Owner edit 服务器 / 证书域名 / 代理 / 启停 per
+/// route, and apply them. This file's first version printed the list as
+/// read-only rows — 「设置页面没对啊，我改不了设置」 — and 「立即应用」 could
+/// only restart the same configuration. The rows are now drafts
+/// (`draftRoutes`), 「立即应用」 hands them to the kernel
+/// (`Listener.apply`), and the list below is what a **fresh** panel starts
+/// with: the measured, working defaults.
+///
+/// It is a function, not a literal, because 「取消」 puts the draft back to
+/// the defaults and a signal seeded from one shared array would keep the
+/// edits it was given: the returned value is a fresh array with fresh
+/// objects, so one reset cannot touch another.
+function defaultRoutes(): Route[] {
+  return [
+    {
+      id: "本地隧道(Rust)",
+      kind: "direct",
+      server: "127.0.0.1:28445",
+      serverName: "magpie.aiweb.xin",
+      enabled: true,
+    },
+    {
+      id: "Go 28443",
+      kind: "direct",
+      server: "118.26.39.57:28443",
+      enabled: false,
+      disabledWhy: "Go 服务端只支持 reply9842/1、/2，本客户端用 /3，握手必失败",
+    },
+    {
+      id: "Clash",
+      kind: "proxy",
+      server: "127.0.0.1:28445",
+      serverName: "magpie.aiweb.xin",
+      proxy: "http://127.0.0.1:17890",
+      enabled: false,
+      disabledWhy: "走同一个隧道，多一层代理；需要 Clash 在 17890 上运行时才启用",
+    },
+  ];
+}
 
 /// The port this app listens on, fixed so a client can be pointed at it once.
 ///
@@ -192,7 +213,66 @@ function toSpec(route: Route) {
 /// what it bound. The delta layer runs **on** (see `ensure` in the native
 /// module): without it every row would read `identity` and the screen's
 /// headline would be a claim about a passthrough socket.
-export const listener = new Listener(ROUTES.map(toSpec), LISTEN_PORT);
+///
+/// # The draft, and why the kernel is constructed once
+///
+/// `draftRoutes` is what the settings rows edit. The listener is constructed
+/// **once, at module load**, with the defaults, and never rebuilt: a listener
+/// inside `App` would rebind a socket on every render, and one rebuilt per
+/// apply would drop the counters the panel exists to show. Applying an edit
+/// is therefore `Listener.apply` — the kernel is restarted, not replaced —
+/// which is the same shape as the Go GUI's `Runner.ApplyConfig`.
+const draftRoutes = signal<Route[]>(defaultRoutes());
+/// The listening address as the user types it. The kernel's own address is
+/// read back through `listener.host`/`listener.port` once it runs; this is
+/// the **draft** the 监听地址 row edits, which only a restart can make
+/// true (the Go panel's 「监听地址需停止后才能修改」).
+const draftListen = signal("127.0.0.1:18901");
+
+/// The default history budget, in bytes: the native module's `HISTORY_BYTES`.
+/// Written here as the same number the panel's 保留期 row shows, so the two
+/// cannot drift; the row edits it in MiB because that is the unit the Go
+/// panel's options use. Declared before its readers, so the module-load
+/// initializers below are not in a temporal dead zone.
+const HISTORY_BYTES_DEFAULT = 64 * 1024 * 1024;
+/// The history budget the apply sends, in MiB. The kernel's own budget is
+/// read back via `listener.historyBytes`.
+const draftHistoryMb = signal<number>(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
+
+/// The route ids the kernel was last **applied** with.
+///
+/// The settings page's dirty test compares the draft against this: 「有改动
+/// 尚未生效」 must be a comparison of two real configurations, not a flag
+/// a button sets. Seeded from the constructor's routes (the same defaults
+/// `draftRoutes` starts with), then replaced by every successful apply.
+const appliedRoutes = signal<string>(appliedKey(defaultRoutes()));
+
+/// A stable comparison key for a route list: every field the kernel acts on,
+/// in a fixed order, joined per route.
+///
+/// A JSON string rather than a deep compare, because the draft is rebuilt on
+/// every keystroke: comparing values field by field would read every route
+/// on every render, and `JSON.stringify` on a ≤3-route list is cheaper and
+/// exactly as exact — every field below is a string or a boolean, and the
+/// order is fixed by this function, so two equal lists always produce the
+/// same key.
+function appliedKey(routes: Route[]): string {
+  return routes
+    .map((route) =>
+      [
+        route.id,
+        route.kind,
+        route.server,
+        route.serverName ?? "",
+        route.proxy ?? "",
+        route.insecure === true ? "1" : "0",
+        route.enabled ? "1" : "0",
+      ].join("\u0000"),
+    )
+    .join("\u0001");
+}
+
+export const listener = new Listener(defaultRoutes().map(toSpec), LISTEN_PORT);
 
 /// # Signals, one per fact, always read inline
 ///
@@ -247,6 +327,14 @@ const upRate = signal<number | null>(null);
 const downRate = signal<number | null>(null);
 /// The recent requests, newest first, as `ledger.ts` reads them.
 const records = signal<RecordView[]>([]);
+/// The kernel's own routes, as it holds them (`Listener.activeRoutes`).
+///
+/// The 内核配置 row reads this — the readback that proves an apply is real.
+/// Written by `refresh()` (once a second) and by `apply` itself, never by a
+/// field: a draft is what the user is typing, this is what the kernel would
+/// dial, and the two must be able to disagree (that disagreement is 「有改动
+/// 尚未生效」).
+const kernelRoutes = signal<ActiveRouteReading[]>([]);
 
 /// One-shot feedback, exactly the Go `noticeLine` (`view.go:1382`): a message,
 /// whether it went wrong, and when it stops being shown.
@@ -339,6 +427,23 @@ function refresh(): void {
     }
   }
   if (changed) records.set(nextRecords);
+
+  // The kernel's configuration, compared by its fields: an apply changes it
+  // and the row must follow; a steady second must not churn a render.
+  const nextRoutes = listener.activeRoutes();
+  const previousRoutes = kernelRoutes();
+  let routesChanged = nextRoutes.length !== previousRoutes.length;
+  if (!routesChanged) {
+    for (let i = 0; i < nextRoutes.length; i += 1) {
+      const before = previousRoutes[i];
+      const after = nextRoutes[i];
+      if (before.id !== after.id || before.server !== after.server) {
+        routesChanged = true;
+        break;
+      }
+    }
+  }
+  if (routesChanged) kernelRoutes.set(nextRoutes);
 }
 
 // Seed from the client the module started, so the first frame is already
@@ -2011,6 +2116,10 @@ function kindLabel(kind: Route["kind"]): string {
 /// The Go `configField`/`timeRow` shape (`view.go:1561`): the label column is
 /// 84pt so every row's value starts on one x — which is what makes a group of
 /// rows read as a table rather than as a paragraph.
+///
+/// `value` is for a **read-only fact** (the bound address, the run state);
+/// an editable row passes `children` and gets no `value`, so a caller cannot
+/// put a text where a field belongs and mistake one for the other.
 function SettingRow(props: {
   label: string;
   value?: string;
@@ -2041,28 +2150,409 @@ function SettingRow(props: {
   );
 }
 
+/// A text field on the glass: a real `<Input>`, not a `<Text>` in a box.
+///
+/// The look is the theme's own field material (`field`, `field-rim`,
+/// `field-edge`) — the same three the Go `glass.ConfigField` uses — and the
+/// behaviour is `nsh/base`'s `<Input>`: typing, selection, the caret, IME
+/// composition. A row that looks editable and is not is the defect this
+/// replaces, so the control is the native one and its `value` is always the
+/// signal a keystroke writes.
+///
+/// `onChange` reports every edit; callers write it into the draft and the
+/// apply sends it. The placeholder is the example value, never the current
+/// one: a placeholder that repeats the value reads as a value that cannot be
+/// changed.
+function Field(props: {
+  value: string;
+  placeholder?: string;
+  testID?: string;
+  label: string;
+  onChange: (value: string) => void;
+  onSubmit?: () => void;
+}) {
+  return (
+    <Input
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      value={props.value}
+      placeholder={props.placeholder}
+      onChange={(event) => props.onChange(event.value)}
+      onSubmit={() => props.onSubmit?.()}
+      // The style is the field's own material; the sheet's `InputStyle` wants
+      // the placeholder and caret colors by name, which the theme tokens
+      // supply (a plain `color` would style the text, not the placeholder).
+      style={{
+        flex: 1,
+        height: 26,
+        paddingHorizontal: 8,
+        fontSize: 11.5,
+        fontVariant: ["tabular-nums"],
+        color: token("foreground"),
+        placeholderColor: token("muted-foreground"),
+        caretColor: token("foreground"),
+        backgroundColor: token("field"),
+        borderWidth: 1,
+        borderColor: token("field-edge"),
+        borderRadius: 9,
+      }}
+    />
+  );
+}
+
+/// An on/off switch with the Go `stateSwitch`'s shape: a track and a thumb,
+/// the thumb's **position** stating the state.
+///
+/// The Go panel's comment is the reason position is not optional: a
+/// brightness-only difference reads as "disabled", not as "off", and two
+/// switches side by side then disagree with what they say. `nsh/base`'s
+/// `<Switch>` owns the role, the keyboard and the accessibility value; the
+/// classes below are the app's own look, including `checked:translate-x-4`
+/// — the movement that makes the state visible.
+function Toggle(props: {
+  checked: boolean;
+  label: string;
+  testID?: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Switch
+      testID={props.testID}
+      checked={props.checked}
+      accessibilityLabel={props.label}
+      onChange={(event) => props.onChange(event.checked)}
+      trackClass="w-9 h-5 rounded-full bg-muted-foreground/40 checked:bg-success"
+      thumbClass="w-4 h-4 rounded-full bg-white checked:translate-x-4"
+      trackStyle={{ width: 36, height: 20, borderRadius: 10 }}
+      thumbStyle={{ width: 16, height: 16, borderRadius: 8, margin: 2 }}
+    />
+  );
+}
+
+/// One route's editable row: the fields, the switch, 测试连接, 删除 and the
+/// counters — the Go `routeRow` + `routeEditor` fused into one block.
+///
+/// # Why every read is inline
+///
+/// A component body runs **once**. `const current = route()` at the top of
+/// this row would read the accessor at the frame the row was made and freeze
+/// every field at that value: a keystroke would write the draft, the draft
+/// would change, and the row would keep showing the old text — exactly the
+/// "looks editable, changes nothing" defect this page replaces. So `route()`,
+/// `index()` and `probe()` are read **inside** the JSX expressions that use
+/// them, which is where `nsh` subscribes.
+///
+/// The row is its own component rather than a closure inside `Each` for the
+/// same reason the other cards are: a body-level read in the parent would
+/// freeze every row at the frame it was made, and an edit would then show in
+/// the draft while the field kept its old text.
+function RouteRow(props: {
+  route: () => Route;
+  index: () => number;
+  selected: () => string;
+  onSelect: (id: string) => void;
+  onEdit: (index: number, patch: Partial<Route>) => void;
+  onProbe: (route: Route) => void;
+  probe: () => ProbeState;
+  onDelete: () => void;
+}) {
+  return (
+    <View
+      testID={`route-${props.route().id}`}
+      onPress={() => props.onSelect(props.route().id)}
+      role="button"
+      accessibilityLabel={`${props.route().id} 编辑`}
+      style={{
+        backgroundColor: props.selected() === props.route().id ? token("panel") : "transparent",
+        borderRadius: 8,
+        paddingVertical: 6,
+        paddingHorizontal: 8,
+        gap: 3,
+      }}
+      hoverStyle={{ backgroundColor: token("hover") }}
+    >
+      <View class="flex-row items-center" style={{ gap: 8 }}>
+        <Dot tone={props.route().enabled ? "ok" : "none"} size={6} />
+        <Tag text={props.route().enabled ? kindLabel(props.route().kind) : "已停用"} />
+        <View class="flex-1" />
+        {/* Per-route counters, read by the id the kernel tags its events
+            with. Attempt-level: a failover counts one attempt on each route
+            it tried. */}
+        <Text
+          class="text-muted-foreground"
+          style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+        >
+          {listener.routeCarried(props.route().id)} 承载 ·{" "}
+          {listener.routeCompleted(props.route().id)} 成功 ·{" "}
+          {listener.routeFailed(props.route().id)} 失败
+        </Text>
+      </View>
+
+      <SettingRow label="名称">
+        <Field
+          testID={`field-route-${props.index()}-id`}
+          label="线路名称"
+          value={props.route().id}
+          placeholder="如 本地隧道 / 香港"
+          onChange={(value) => props.onEdit(props.index(), { id: value })}
+        />
+      </SettingRow>
+      <SettingRow label="服务器">
+        <Field
+          testID={`field-route-${props.index()}-server`}
+          label="服务器地址"
+          value={props.route().server}
+          placeholder="host:port"
+          onChange={(value) => props.onEdit(props.index(), { server: value })}
+        />
+      </SettingRow>
+      <SettingRow label="SNI">
+        <Field
+          testID={`field-route-${props.index()}-sni`}
+          label="证书域名"
+          value={props.route().serverName ?? ""}
+          placeholder="证书上的域名，空=按服务器地址推定"
+          onChange={(value) =>
+            props.onEdit(props.index(), { serverName: value === "" ? undefined : value })
+          }
+        />
+      </SettingRow>
+      {/* The proxy field only for a proxy route: a direct route with a proxy
+          is refused by the kernel's own validation, so the field would be an
+          invitation to an invalid configuration. */}
+      <If when={props.route().kind === "proxy"}>
+        <SettingRow label="代理">
+          <Field
+            testID={`field-route-${props.index()}-proxy`}
+            label="代理地址"
+            value={props.route().proxy ?? ""}
+            placeholder="http://127.0.0.1:17890"
+            onChange={(value) =>
+              props.onEdit(props.index(), { proxy: value === "" ? undefined : value })
+            }
+          />
+        </SettingRow>
+      </If>
+      <SettingRow label="启用">
+        <Toggle
+          testID={`switch-route-${props.index()}-enabled`}
+          label="启用这条线路"
+          checked={props.route().enabled}
+          onChange={(checked) => props.onEdit(props.index(), { enabled: checked })}
+        />
+        <View class="flex-1" />
+        <View
+          role="button"
+          accessibilityLabel="测试连接"
+          testID={`probe-route-${props.index()}`}
+          class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+          style={{ paddingVertical: 4 }}
+          hoverStyle={{ backgroundColor: token("hover") }}
+          activeStyle={{ backgroundColor: token("selected") }}
+          onPress={() => props.onProbe(props.route())}
+        >
+          <Text class="text-foreground" style={{ fontSize: 11 }}>
+            测试连接
+          </Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="删除这条线路"
+          testID={`delete-route-${props.index()}`}
+          class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+          style={{ paddingVertical: 4 }}
+          hoverStyle={{ backgroundColor: token("hover") }}
+          onPress={() => props.onDelete()}
+        >
+          <Text style={{ fontSize: 11, color: token("danger") }}>删除</Text>
+        </View>
+      </SettingRow>
+      <Text
+        testID={`probe-note-${props.index()}`}
+        style={{
+          fontSize: 10,
+          lineHeight: 14,
+          color:
+            props.probe().phase === "ok"
+              ? token("success")
+              : props.probe().phase === "failed"
+                ? token("danger")
+                : token("muted-foreground"),
+        }}
+      >
+        {probeLine(props.probe())}
+      </Text>
+      {props.route().disabledWhy ? (
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
+          未启用：{props.route().disabledWhy}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 /// The settings tab: one card, grouped the way the Go `settingsPane` groups.
 ///
-/// Every value here is a real reading of the running configuration, never a
-/// placeholder: the bound address, each configured route with its counters and
-/// the reason a disabled route is disabled, the kernel's own last failure, and
-/// the request stream. Nothing is editable in this build except the two
-/// actions the Go panel also offers — 立即应用 (restart with the same
-/// configuration) and 取消 (back to the panel).
+/// # What is editable, and what is not
+///
+/// 连接:
+///  * **监听地址** — a real input. The kernel reads it at `spawn`, so it
+///    takes effect on the next start; the row says so, the same words the
+///    Go panel uses.
+///  * **运行状态** — a read-only fact (the Go `running()`).
+///  * **每条线路** — 名称 / 服务器 / SNI / 代理 / 启用, all editable, plus a
+///    real 测试连接 and 添加/删除. The route's counters and the reason a
+///    disabled route is disabled stay visible.
+///  * **立即应用** — hands the draft to `Listener.apply`, which validates,
+///    replaces the kernel's configuration and restarts it. **取消** discards
+///    the draft and goes back to the panel (the Go `revertRoutes` is the
+///    button that would be 放弃改动; 取消 is the Go panel's own close).
+///
+/// 其他:
+///  * **开机自启** — a real switch over the OS login item
+///    (`Application.setLaunchAtLogin`), read back after every write.
+///  * **保留期** — a real input, in MiB, applied to the kernel's delta
+///    history budget.
+///
+/// **Not here**: 自动更新 / 更新镜像 / 软件更新 are absent because this build
+/// has no updater — inventing a row that pretends would be the same defect
+/// as the read-only fields in the other direction. 显示区间 (the chart's
+/// window) is a constant in `ledger.ts`, not kernel configuration; it is
+/// stated in the chart caption instead of offered as a field that would
+/// change nothing.
+/// Whether the OS opens the app at login, as the system last said.
+///
+/// Module-level, like every other fact this screen reads: the settings tab's
+/// 开机自启 switch and the tray's checkbox are two views of one login item,
+/// and two signals would let them disagree after one write. It starts
+/// `false` and is corrected asynchronously (`App`'s effect), because on
+/// macOS the first read can resolve `false` while the user waits for Login
+/// Items approval.
+const launchAtLogin = signal(false);
+/// Whether the platform reported a login item at all (`null` until the first
+/// read). A headless run and a platform without login items report `false`,
+/// and the settings row says so in words instead of offering a switch that
+/// would do nothing — the Go `autoStartRow`'s 当前平台不支持 branch.
+const loginItemAvailable = signal<boolean | null>(null);
+
 function SettingsPane(props: {
   selected: () => string;
   onSelect: (id: string) => void;
   onClose: () => void;
 }) {
+  // One probe slot per route id, and one notice for the last apply/probe
+  // outcome. Both are signals so the rows re-render when a promise settles.
+  const probes = signal<Record<string, ProbeState>>({});
+  const applyNote = signal("");
+  const applyNoteErr = signal(false);
+
+  /// The draft's routes, replaced immutably so a signal's equality check sees
+  /// a change. Every edit goes through here: one write path, one shape.
+  function edit(index: number, patch: Partial<Route>): void {
+    draftRoutes.set(draftRoutes().map((route, at) => (at === index ? { ...route, ...patch } : route)));
+  }
+
+  /// Runs one 测试连接 for `route`, as the Go `testEditingRoute` does: the
+  /// **draft's** fields, not the applied ones, because the user is asking
+  /// "does this edit work". The promise's rejection is the kernel's message.
+  function runProbe(route: Route): void {
+    const id = route.id;
+    probes.set({ ...probes(), [id]: { phase: "testing" } });
+    void listener.probe(toSpec(route)).then(
+      (report) => {
+        probes.set({
+          ...probes(),
+          [id]: {
+            phase: "ok",
+            protocol: report.protocol,
+            handshakeMs: report.handshakeMs,
+            rttMs: report.rttMs,
+            transport: report.transport,
+            dcz2: report.dcz2,
+          },
+        });
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        probes.set({ ...probes(), [id]: { phase: "failed", message } });
+      },
+    );
+  }
+
+  /// The real 立即应用: validate, replace the kernel's configuration, restart
+  /// it, and report what happened.
+  ///
+  /// The draft is what is applied — not the rows, not the defaults — and the
+  /// readback (`listener.activeRoutes`, `listener.listenAddress`) is what the
+  /// panel prints afterwards. The dirty flag clears only when the apply
+  /// succeeded, so a refused edit keeps its 「有改动尚未生效」 line and the
+  /// user can fix it.
+  ///
+  /// # Why the call is wrapped
+  ///
+  /// `apply`'s `Result` becomes an **exception** across the bridge
+  /// (`Err(String)` throws), not a returned value: a refused edit would
+  /// otherwise escape the press handler and abort the frame. Catching it puts
+  /// the kernel's own sentence in the notice, which is the Go
+  /// `applyRoutes`'s `setNotice("线路配置有误，未应用：…")` — the same words,
+  /// on the same line, with the draft still editable.
+  function apply(): void {
+    const routes = draftRoutes();
+    let outcome: { applied: boolean; restarted: boolean; error: string };
+    try {
+      outcome = listener.apply(
+        routes.map(toSpec),
+        draftListen(),
+        draftHistoryMb() * 1024 * 1024,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      applyNote.set(`配置有误，未应用：${message}`);
+      applyNoteErr.set(true);
+      refresh();
+      return;
+    }
+    if (!outcome.applied) {
+      applyNote.set(
+        outcome.error !== ""
+          ? `应用失败：${outcome.error}`
+          : "应用失败：内核没有接受这份配置",
+      );
+      applyNoteErr.set(true);
+      refresh();
+      return;
+    }
+    appliedRoutes.set(appliedKey(routes));
+    applyNote.set(outcome.restarted ? "已应用新配置（隧道已重启）" : "已应用，下次启动生效");
+    applyNoteErr.set(false);
+    // The readback is read **now**, not on the next one-second poll: the row
+    // under the button has to show the new configuration the press produced.
+    refresh();
+  }
+
   return (
-    <Scroll class="flex-1" contentStyle={{ paddingHorizontal: 16, paddingBottom: 16 }}>
+    <Scroll
+      testID="settings-scroll"
+      class="flex-1"
+      contentStyle={{ paddingHorizontal: 16, paddingBottom: 16 }}
+    >
       <Card>
         <GroupTitle text="连接" first />
-        <SettingRow
-          testID="setting-listen"
-          label="监听地址"
-          value={`${host() || "127.0.0.1"}:${port() > 0 ? port() : LISTEN_PORT}`}
-        />
+        {/* 监听地址: editable, but the kernel holds its socket — the row
+            says 「需重启生效」 and the apply restarts when it runs. */}
+        <SettingRow testID="setting-listen" label="监听地址">
+          <Field
+            testID="field-listen"
+            label="监听地址"
+            value={draftListen()}
+            placeholder="127.0.0.1:18901"
+            onChange={(value) => draftListen.set(value)}
+            onSubmit={() => apply()}
+          />
+        </SettingRow>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 2 }}>
+          监听地址改动要重新绑定，点「立即应用」时隧道会短暂重启。
+        </Text>
         {/* The fallback is stated, not hidden: a client pointed at 18901 would
             reach the other instance. Nothing is printed when the requested port
             is the bound one — that healthy case needs no explanation. */}
@@ -2072,86 +2562,126 @@ function SettingsPane(props: {
           </Text>
         ) : null}
         <SettingRow
+          testID="setting-run"
           label="运行状态"
           value={`${running() ? "运行中" : "已停止"} · 已运行 ${duration(uptime())}`}
         />
+        <SettingRow
+          testID="setting-bound"
+          label="实际监听"
+          value={
+            port() > 0
+              ? `${host() || "127.0.0.1"}:${port()}`
+              : `未运行（下次启动用 ${draftListen()}）`
+          }
+        />
+        {/* The kernel's own configuration, read back from the native module
+            (`activeRoutes`), one clause per route: `id → server (SNI)`.
+            This is the row that proves an apply is real — the fields above
+            are the draft, and this is what the kernel would dial. Before the
+            routes were editable, the panel had no such line because there was
+            nothing that could differ. */}
+        <SettingRow testID="setting-active" label="内核配置">
+          <Text
+            class="text-foreground"
+            style={{ flex: 1, fontSize: 11, fontVariant: ["tabular-nums"], numberOfLines: 3 }}
+          >
+            {activeRouteLine(kernelRoutes())}
+          </Text>
+        </SettingRow>
         <Divider style={{ marginVertical: 4 }} />
 
         {/* The route table: the Go `routesSection` (`routes_pane.go:29`), as
-            rows in the 连接 group. A press selects the route the 立即应用
-            button will restart with; the counters are the kernel's own. */}
-        {ROUTES.map((route) => (
+            editable rows in the 连接 group. Each field is the draft's, every
+            keystroke writes the signal the apply sends; the counters are the
+            kernel's own.
+
+            `Each` rather than `draftRoutes().map`: a component body runs once,
+            so `.map` would build the rows from the first frame's array and
+            freeze every field at its initial value (`value` is read outside
+            any tracked JSX expression). `Each` hands a *accessor* per item
+            (`route()`) and per position (`index()`) that the row reads
+            inline, so a keystroke that writes the draft re-renders the row
+            it belongs to. This is the same rule the header note states for
+            `port()` and `running()`, applied to a list. */}
+        <Each of={draftRoutes()} key="index">
+          {(route, index) => (
+            <RouteRow
+              route={route}
+              index={index}
+              selected={props.selected}
+              onSelect={props.onSelect}
+              onEdit={edit}
+              onProbe={runProbe}
+              probe={() => probes()[route().id] ?? { phase: "idle" as const }}
+              onDelete={() => {
+                if (draftRoutes().length <= 1) {
+                  applyNote.set("至少保留一条线路（没有线路就连不上了）");
+                  applyNoteErr.set(true);
+                  return;
+                }
+                draftRoutes.set(draftRoutes().filter((_, row) => row !== index()));
+              }}
+            />
+          )}
+        </Each>
+
+        <View class="flex-row" style={{ paddingVertical: 4, gap: 6 }}>
           <View
-            testID={`route-${route.id}`}
-            onPress={() => props.onSelect(route.id)}
             role="button"
-            accessibilityLabel={`${route.id} 详情`}
-            style={{
-              backgroundColor: props.selected() === route.id ? token("panel") : "transparent",
-              borderRadius: 8,
-              paddingVertical: 6,
-              paddingHorizontal: 8,
-              gap: 3,
-            }}
+            accessibilityLabel="添加线路"
+            testID="add-route"
+            class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+            style={{ paddingVertical: 4 }}
             hoverStyle={{ backgroundColor: token("hover") }}
+            onPress={() =>
+              draftRoutes.set([
+                ...draftRoutes(),
+                {
+                  id: `线路${draftRoutes().length + 1}`,
+                  kind: "direct",
+                  server: "",
+                  enabled: false,
+                },
+              ])
+            }
           >
-            <View class="flex-row items-center" style={{ gap: 8 }}>
-              <Dot tone={route.enabled ? "ok" : "none"} size={6} />
-              <Text class="text-card-foreground" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                {route.id}
-              </Text>
-              <Tag text={route.enabled ? kindLabel(route.kind) : "已停用"} />
-              <View class="flex-1" />
-              {/* Per-route counters, read by the id the kernel tags its
-                  events with. Attempt-level: a failover counts one attempt
-                  on each route it tried. */}
-              <Text
-                class="text-muted-foreground"
-                style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
-              >
-                {listener.routeCarried(route.id)} 承载 · {listener.routeCompleted(route.id)} 成功 ·{" "}
-                {listener.routeFailed(route.id)} 失败
-              </Text>
-            </View>
-            <Text
-              class="text-muted-foreground"
-              style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], marginLeft: 14 }}
-            >
-              {route.server}
-              {route.serverName ? ` · SNI ${route.serverName}` : ""}
-              {route.proxy ? ` · 代理 ${route.proxy}` : ""}
+            <Text class="text-foreground" style={{ fontSize: 11 }}>
+              ＋ 添加线路
             </Text>
-            {route.disabledWhy ? (
-              <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 14 }}>
-                未启用：{route.disabledWhy}
-              </Text>
-            ) : null}
           </View>
-        ))}
+          <View class="flex-1" />
+          <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+            {dirty() ? "有改动尚未生效" : "与内核配置一致"}
+          </Text>
+        </View>
 
         <Divider style={{ marginVertical: 4 }} />
 
-        {/* The routes are this build's configuration, not editable fields, so
-            "applying" can only mean the one thing that really happens: the
-            client is restarted, re-reading the configuration and rebinding
-            the same port. */}
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 6 }}>
-          「立即应用」会重启客户端并按上方配置重新监听；线路列表不是本界面的可编辑字段。
-        </Text>
+        {/* The one thing that makes the edit real: apply validates the draft,
+            replaces the kernel's configuration and restarts it. */}
+        {applyNote() ? (
+          <Text
+            testID="apply-note"
+            style={{
+              fontSize: 10.5,
+              lineHeight: 14,
+              paddingBottom: 4,
+              color: applyNoteErr() ? token("danger") : token("success"),
+            }}
+          >
+            {applyNote()}
+          </Text>
+        ) : null}
         <View class="flex-row" style={{ gap: 8, paddingBottom: 4 }}>
           <View
             role="button"
             accessibilityLabel="立即应用"
+            testID="apply-settings"
             class="rounded-(--radius-control) bg-primary px-4"
             style={{ paddingVertical: 7 }}
             activeStyle={{ backgroundColor: token("selected") }}
-            onPress={() => {
-              // Stop and start in one press: the kernel runs on its own
-              // thread, so this blocks only for the rebind.
-              listener.stop();
-              listener.start();
-              refresh();
-            }}
+            onPress={() => apply()}
           >
             <Text class="text-primary-foreground" style={{ fontSize: 12, fontWeight: 600 }}>
               立即应用
@@ -2163,13 +2693,87 @@ function SettingsPane(props: {
             class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-4"
             style={{ paddingVertical: 7 }}
             hoverStyle={{ backgroundColor: token("hover") }}
-            onPress={() => props.onClose()}
+            onPress={() => {
+              // 取消 discards the draft: the panel it goes back to shows the
+              // kernel's configuration, so leaving edits behind would make the
+              // next visit start from values that were never applied.
+              draftRoutes.set(defaultRoutes());
+              draftListen.set("127.0.0.1:18901");
+              draftHistoryMb.set(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
+              appliedRoutes.set(appliedKey(defaultRoutes()));
+              applyNote.set("");
+              applyNoteErr.set(false);
+              props.onClose();
+            }}
           >
             <Text class="text-foreground" style={{ fontSize: 12 }}>
               取消
             </Text>
           </View>
         </View>
+
+        <GroupTitle text="其他" />
+        {/* 开机自启: a real login item, read back after the write — the Go
+            `autoStartRow`. A platform without one says so rather than showing
+            a switch that would do nothing. */}
+        <SettingRow label="开机自启">
+          {loginItemAvailable() === false ? (
+            <Text class="text-muted-foreground" style={{ fontSize: 11, flex: 1 }}>
+              当前平台不支持登录项
+            </Text>
+          ) : (
+            <>
+              <Toggle
+                testID="switch-launch-at-login"
+                label="开机自启"
+                checked={launchAtLogin()}
+                onChange={(checked) => {
+                  // Optimistic, then re-read: the switch follows the write at
+                  // once and the system's answer replaces it as soon as it
+                  // comes, including when the write was refused.
+                  launchAtLogin.set(checked);
+                  if (!isAvailable) return;
+                  const reread = (): void => {
+                    void Application.launchAtLogin().then(
+                      (on) => launchAtLogin.set(on),
+                      () => {},
+                    );
+                  };
+                  void Application.setLaunchAtLogin(checked).then(reread, reread);
+                }}
+              />
+              <Text class="text-muted-foreground" style={{ fontSize: 10.5, flex: 1 }}>
+                登录后自动驻留托盘，下次登录生效
+              </Text>
+            </>
+          )}
+        </SettingRow>
+        <Divider style={{ marginVertical: 4 }} />
+        {/* 保留期: the delta history's disk budget, in MiB — a real field the
+            apply sends, and the kernel's own budget printed beside it once
+            the apply has set one. */}
+        <SettingRow label="保留期">
+          <Field
+            testID="field-history-mb"
+            label="保留期（MiB）"
+            value={String(draftHistoryMb())}
+            placeholder="64"
+            onChange={(value) => {
+              const parsed = Number.parseInt(value, 10);
+              // A non-number keeps the last real value: a draft that could
+              // hold "abc" would send a budget the kernel cannot use, and an
+              // empty field would read as 0 MiB — a budget that turns the
+              // delta layer's history off without saying so.
+              if (Number.isFinite(parsed) && parsed > 0) draftHistoryMb.set(parsed);
+            }}
+          />
+          <Text class="text-muted-foreground" style={{ fontSize: 10.5, fontVariant: ["tabular-nums"] }}>
+            内核 {formatMiB(listener.historyBytes)}
+          </Text>
+        </SettingRow>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 4 }}>
+          磁盘上留多少 delta 基线；改完点「立即应用」生效。显示区间是图表的固定一小时窗口，不是内核配置，所以这里没有那一行。
+        </Text>
 
         <GroupTitle text="诊断" />
         {/* The two failures this panel can show: a start that failed and a
@@ -2206,6 +2810,18 @@ function SettingsPane(props: {
       </Card>
     </Scroll>
   );
+}
+
+/// Whether the draft differs from the configuration the kernel was applied
+/// with, as the Go `routesDirty` decides it: a comparison of two real
+/// configurations, not a flag a button sets.
+function dirty(): boolean {
+  return appliedKey(draftRoutes()) !== appliedRoutes();
+}
+
+/// A byte count as whole MiB, for the 保留期 row's readback.
+function formatMiB(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2283,8 +2899,10 @@ function Panel() {
 function App() {
   const tab = signal<"panel" | "settings">("panel");
   // The settings tab edits one route, so selection lives here: the route rows
-  // in 设置 and the settings pane must name the same route.
-  const selected = signal<string>(ROUTES[0].id);
+  // in 设置 and the settings pane must name the same route. The default is the
+  // draft's first id rather than a constant, because a route can be renamed —
+  // and `selected` is only a highlight, never what the kernel runs.
+  const selected = signal<string>(draftRoutes()[0]?.id ?? "");
   // The clock the footer's uptime and the notice's expiry both read. One
   // interval drives everything the screen shows as "live": the bridge facts
   // (`refresh`), the rate baseline, and this stamp.
@@ -2356,17 +2974,24 @@ function App() {
   // Items approval (`launchAtLogin()`'s own note), so the menu shows an
   // unchecked box until the system says otherwise, rather than promising a
   // setting this app has not read.
-  const launchAtLogin = signal(false);
+  //
+  // The signal is **module-level** (`launchAtLogin`, above): the settings
+  // tab's 开机自启 switch and the tray's checkbox must show one system fact,
+  // and two signals would let them disagree after one write.
   effect(() => {
     if (!isAvailable) return;
     let live = true;
     void Application.launchAtLogin().then(
       (on) => {
-        if (live) launchAtLogin.set(on);
+        if (!live) return;
+        launchAtLogin.set(on);
+        loginItemAvailable.set(true);
       },
       () => {
         // Not an error to show: a view that cannot launch at login simply has
-        // no login item, which is what the unchecked box says.
+        // no login item, which is what the unchecked box says. The settings
+        // row says so in words rather than showing a switch that does nothing.
+        if (live) loginItemAvailable.set(false);
       },
     );
     return () => {

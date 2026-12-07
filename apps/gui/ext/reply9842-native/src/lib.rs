@@ -32,6 +32,7 @@
 //! `Event::Failed` with the route id that was attempted.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,6 +42,26 @@ use r9842_client::{
     ClientHandle, Event, EventSink, FeaturePolicy, FeatureSwitch, Record, RouteConfig, RouteFit,
     RoutePolicy, RouteSnapshot,
 };
+
+/// Deadline for the one-shot probe's dial (DNS, TCP, TLS and `HELLO`).
+///
+/// The CLI's own startup probe uses ten seconds (`r9842-cli`'s
+/// `PROBE_HEAD_TIMEOUT`); the GUI's 测试连接 must bound the same work, because
+/// a black-holed address would otherwise sit on the panel's promise forever
+/// with no way to tell "slow" from "dead".
+const PROBE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `DELTA` feature bit (`docs/wire-v3.md` §5): `dcz2` request encoding.
+///
+/// Written as the wire value rather than a re-exported constant so this module
+/// keeps its two-dependency surface (`nsh-core` and the client kernel).
+const DELTA_BIT: u32 = 0x01;
+
+/// The ALPN every v3 peer negotiates (`r9842-transport`'s `ALPN`).
+///
+/// The handshake fails without it, so a probe that got this far is talking to
+/// a wire-v3 peer — a protocol label that is a measurement, not a promise.
+const PROTOCOL_LABEL: &str = "reply9842/3";
 
 /// What the nshm exports to TSX, imported from `reply9842-native`.
 #[native_module("reply9842-native")]
@@ -130,6 +151,99 @@ impl RouteSpec {
             Some(route)
         }
     }
+
+    /// [`Self::to_route`] with the reason it cannot be one.
+    ///
+    /// `new` may silently drop a spec (`filter_map`), because a constructor
+    /// cannot report and a half-configured app still has to start. An
+    /// **edit** is different: `apply`/`probe` are user actions that must say
+    /// what is wrong with what was typed, not drop a field and run with
+    /// something else. So this variant names the field, and the panel prints
+    /// it beside the button that refused.
+    fn checked_route(&self) -> Result<RouteConfig, String> {
+        let route = self.to_route().ok_or_else(|| {
+            if self.id.is_empty() {
+                "线路名称不能为空".to_owned()
+            } else {
+                format!("「{}」的服务器地址不能为空（host:port）", self.id)
+            }
+        })?;
+        if self.server.trim() != self.server {
+            return Err(format!("「{}」的服务器地址前后有空格", self.id));
+        }
+        // The kernel parses `server` itself at spawn; asking it here means the
+        // message lands on the field the user typed instead of in a start
+        // failure the panel shows somewhere else.
+        route.host_port().map_err(|error| error.to_string())?;
+        if self.kind == "proxy" && self.proxy.clone().unwrap_or_default().is_empty() {
+            return Err(format!(
+                "「{}」是代理线路，代理地址不能为空（如 http://127.0.0.1:17890）",
+                self.id
+            ));
+        }
+        Ok(route)
+    }
+}
+
+/// One route as the **kernel** holds it after an `apply`, read back for the
+/// panel and for tests.
+///
+/// This is the assertion a screen cannot make: `toSpec` once spelled
+/// `server_name` where the `JsObject` derive expects `serverName`, and the
+/// SNI silently defaulted to the loopback host. Reading the kernel's own
+/// routes catches that class of mistake where the panel cannot.
+#[derive(Debug, Clone, JsObject)]
+pub struct RouteReading {
+    /// Stable, user-visible id; the counter key the panel reads back.
+    id: String,
+    /// Tunnel `host:port` this route dials.
+    server: String,
+    /// TLS SNI the kernel presents (the route's own, or its default).
+    server_name: Option<String>,
+    /// HTTP `CONNECT` proxy of a proxy route; absent for a direct one.
+    proxy: Option<String>,
+    /// Certificate verification off.
+    insecure: bool,
+    /// Whether the kernel may select it.
+    enabled: bool,
+}
+
+/// What one `apply` did: whether the new configuration is the one the kernel
+/// now runs with, and why not when it is not.
+///
+/// `applied` is false only when a start refused the configuration after
+/// `spawn` (the routes were validated before the client was touched, so a
+/// rejected *edit* throws instead of returning this).
+#[derive(Debug, Clone, Default, JsObject)]
+pub struct ApplyOutcome {
+    /// The new configuration is what the kernel runs with (or, while
+    /// stopped, what the next `start` will run with).
+    applied: bool,
+    /// The client was stopped and started again with the new configuration.
+    /// `false` when it was stopped: nothing to restart.
+    restarted: bool,
+    /// The kernel's start failure after an apply; empty when none.
+    error: String,
+}
+
+/// What one 测试连接 really measured.
+///
+/// Every field is a reading of a real dial through `r9842-client`'s own
+/// transport: the handshake time is measured around `RoutePool::take`, the
+/// round trip around `Session::ping`, and the protocol is the ALPN the TLS
+/// layer required — not a promise copied from configuration.
+#[derive(Debug, Clone, JsObject)]
+pub struct ProbeReport {
+    /// Negotiated protocol (`reply9842/3`).
+    protocol: String,
+    /// Dial + TLS + `HELLO`, in milliseconds.
+    handshake_ms: u64,
+    /// `PING` round trip, in milliseconds.
+    rtt_ms: u64,
+    /// Transport actually used (`tcp`/`quic`).
+    transport: String,
+    /// Whether the server and this client negotiated the `DELTA` (dcz2) bit.
+    dcz2: bool,
 }
 
 /// Per-route and total counters, summed from the kernel's `Event` stream.
@@ -338,6 +452,22 @@ impl Accumulator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Adds rows for ids the accumulator has not seen yet, leaving every
+    /// existing row's counts alone.
+    ///
+    /// `apply` may rename, add or drop routes while the app runs. The
+    /// counters describe the app's run, not one configuration, so they stay;
+    /// only the *rows* follow the configuration, and a new id must be present
+    /// at zero rather than missing from the panel (`route_carried` on an
+    /// unknown id reads 0 either way, but `activeRoutes` and the row list do
+    /// not).
+    fn ensure_routes(&self, ids: &[String]) {
+        let mut state = self.state();
+        for id in ids {
+            state.routes.entry(id.clone()).or_default();
+        }
+    }
+
     fn emit(&self, event: &Event) {
         let mut state = self.state();
         match event {
@@ -479,12 +609,49 @@ static LAST: Mutex<Option<Weak<Accumulator>>> = Mutex::new(None);
 /// The `RoutePolicy` of the most recently started `Listener`, for the test
 /// recorder's `sample` method. Weak, same reason as `LAST`.
 static LAST_POLICY: Mutex<Option<Weak<RoutePolicy>>> = Mutex::new(None);
-/// The `RouteConfig`s of the most recently started `Listener`, cloned once at
-/// construction, for the test recorder's `routes` method. The same objects the
-/// kernel runs with, so a test asserts what *reached* the kernel rather than
-/// what the app meant to send.
+/// The `RouteConfig`s of the most recently started `Listener`, rewritten by
+/// every `apply`, for the test recorder's `routes`/`activeRoutes` methods.
+///
+/// **The same objects the kernel runs with**, not a copy of the app's intent:
+/// `apply` replaces this slot with the validated routes it handed the next
+/// `spawn`, so a test asserts what *reached* the kernel. That is the assertion
+/// the Owner's complaint needs — 「看着能输入但实际不生效」 is exactly the
+/// difference between this slot and the panel's text.
 static LAST_ROUTES: Mutex<Option<Vec<RouteConfig>>> = Mutex::new(None);
 static FAKE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A route list as the fake's JSON answer: one object per route, keys in a
+/// fixed order, a direct route's proxy `null` rather than `""` — "no proxy"
+/// and "an empty proxy" are different configurations.
+fn route_rows(routes: &[RouteConfig]) -> Vec<nsh_core::JsonValue> {
+    routes
+        .iter()
+        .map(|route| {
+            let proxy = match &route.target {
+                r9842_client::RouteTarget::Proxy { proxy } => {
+                    nsh_core::JsonValue::String(proxy.clone())
+                }
+                r9842_client::RouteTarget::Direct { .. } => nsh_core::JsonValue::Null,
+            };
+            nsh_core::JsonValue::Object(
+                [
+                    ("id", nsh_core::JsonValue::String(route.id.clone())),
+                    ("server", nsh_core::JsonValue::String(route.server.clone())),
+                    (
+                        "sni",
+                        nsh_core::JsonValue::String(route.sni().unwrap_or_default()),
+                    ),
+                    ("insecure", nsh_core::JsonValue::Bool(route.insecure)),
+                    ("enabled", nsh_core::JsonValue::Bool(route.enabled)),
+                    ("proxy", proxy),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+            )
+        })
+        .collect()
+}
 
 /// Feeds the live accumulator from `app.fake(...)` in headless tests.
 struct Recorder;
@@ -510,40 +677,20 @@ impl nsh_core::fake::Fake for Recorder {
                 .ok()
                 .and_then(|slot| slot.clone())
                 .ok_or_else(|| "no Listener is running".to_owned())?;
-            let rows: Vec<nsh_core::JsonValue> = routes
-                .iter()
-                .map(|route| {
-                    // The fake's answer is JSON. Keys are inserted in a fixed
-                    // order so the answer is one shape, and a direct route's
-                    // proxy is `null` rather than `""`: "no proxy" and "an
-                    // empty proxy" are different configurations.
-                    let proxy = match &route.target {
-                        r9842_client::RouteTarget::Proxy { proxy } => {
-                            nsh_core::JsonValue::String(proxy.clone())
-                        }
-                        r9842_client::RouteTarget::Direct { .. } => nsh_core::JsonValue::Null,
-                    };
-                    nsh_core::JsonValue::Object(
-                        [
-                            ("id", nsh_core::JsonValue::String(route.id.clone())),
-                            ("server", nsh_core::JsonValue::String(route.server.clone())),
-                            (
-                                "sni",
-                                nsh_core::JsonValue::String(
-                                    route.sni().unwrap_or_default(),
-                                ),
-                            ),
-                            ("insecure", nsh_core::JsonValue::Bool(route.insecure)),
-                            ("enabled", nsh_core::JsonValue::Bool(route.enabled)),
-                            ("proxy", proxy),
-                        ]
-                        .into_iter()
-                        .map(|(key, value)| (key.to_owned(), value))
-                        .collect(),
-                    )
-                })
-                .collect();
-            return Ok(nsh_core::JsonValue::Array(rows));
+            return Ok(nsh_core::JsonValue::Array(route_rows(&routes)));
+        }
+        // `activeRoutes`: what the kernel is configured with **now**, which
+        // `LAST_ROUTES` is updated to by every `apply`. The settings tests
+        // read this after pressing 立即应用: a screen cannot prove the
+        // kernel's configuration changed, and this method is the kernel's
+        // own answer.
+        if method == "activeRoutes" {
+            let routes = LAST_ROUTES
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .ok_or_else(|| "no Listener is running".to_owned())?;
+            return Ok(nsh_core::JsonValue::Array(route_rows(&routes)));
         }
         let accumulator = LAST
             .lock()
@@ -683,7 +830,6 @@ impl nsh_core::fake::Fake for Recorder {
 }
 
 /// A `&'static str` from a test's string, for `Record`'s encoding fields.
-///
 /// `Record` stores encodings as `&'static str` (the kernel's set is fixed and
 /// small), so a fake's arbitrary string has to be interned. The set is
 /// bounded — a test names one of three encodings — and the fake only runs in
@@ -763,6 +909,22 @@ impl RouteQuality {
 /// returns once the socket is bound, so every getter below reports a bound
 /// socket, not an intent. Dropping the object (`dispose()`, or the collector)
 /// shuts the client down and joins its thread.
+///
+/// # The configuration is writable
+///
+/// `routes`, `listen` and `history_bytes` are **configuration**, and the
+/// panel edits them: `apply` replaces them, restarts the kernel when it
+/// runs, and reports what the kernel is now configured with
+/// ([`Listener::active_routes`], [`Listener::listen_address`]). Before this,
+/// the values were fixed at construction and 「立即应用」 could only restart
+/// the same configuration — a button whose name promised an edit that did
+/// not exist.
+///
+/// They sit behind mutexes for one reason: every method is `&self` (a class
+/// member), while `apply` rewrites all three. The locks are taken for the
+/// length of one field read or write, never across a start, because `ensure`
+/// holds the handle's lock while it reads the configuration it is about to
+/// load.
 #[class]
 pub struct Listener {
     handle: Mutex<Option<ClientHandle>>,
@@ -771,7 +933,11 @@ pub struct Listener {
     /// constructor was given a port, in which case that port is the app's
     /// fixed address, so an ordinary client can be pointed at the GUI once
     /// instead of re-reading a port the OS picked.
-    listen: std::net::SocketAddr,
+    ///
+    /// Writable through [`Listener::apply`]: a new listen address only takes
+    /// effect on the next start, which is why the apply restarts a running
+    /// client.
+    listen: Mutex<SocketAddr>,
     /// Whether the running listener had to take an ephemeral port because the
     /// requested one was taken. Cleared on every start, set by `ensure`.
     fallback: Mutex<bool>,
@@ -780,7 +946,17 @@ pub struct Listener {
     failures: AtomicU64,
     error: Mutex<Option<String>>,
     /// The routes every start runs with, in configuration order.
-    routes: Vec<RouteConfig>,
+    ///
+    /// Writable through [`Listener::apply`]: the kernel is handed this
+    /// vector by value at every `spawn` (`cfg.routes = self.routes.clone()`),
+    /// so a replaced vector is the configuration the next start runs.
+    routes: Mutex<Vec<RouteConfig>>,
+    /// The delta base history's byte budget (`Config::history_bytes`).
+    ///
+    /// Writable through [`Listener::apply`] for the same reason as the
+    /// routes: it is read at `spawn`, so a new budget is the one the next
+    /// start enforces.
+    history_bytes: Mutex<u64>,
     /// Request and byte counts from the kernel's events.
     stats: Arc<Accumulator>,
     /// The running client's `RoutePolicy`: where the per-route throughput fit
@@ -830,11 +1006,12 @@ impl Listener {
         let listener = Self {
             handle: Mutex::new(None),
             started,
-            listen: std::net::SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(0))),
+            listen: Mutex::new(std::net::SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(0)))),
             fallback: Mutex::new(false),
             failures: AtomicU64::new(0),
             error: Mutex::new(None),
-            routes,
+            routes: Mutex::new(routes),
+            history_bytes: Mutex::new(HISTORY_BYTES),
             stats,
             policy: Mutex::new(None),
         };
@@ -842,6 +1019,237 @@ impl Listener {
         // constructor and a later press cannot disagree about configuration.
         listener.ensure();
         listener
+    }
+
+    /// The routes the kernel is configured with **now**, in order.
+    ///
+    /// The panel's readback after 「立即应用」: not the draft the inputs
+    /// hold, not the defaults the app started with — the `RouteConfig`s the
+    /// last successful `apply` (or the constructor) installed, which the
+    /// next `spawn` passes to the kernel. A test asserts this changed, and
+    /// with what.
+    pub fn active_routes(&self) -> Vec<RouteReading> {
+        self.route_list()
+            .iter()
+            .map(|route| RouteReading {
+                id: route.id.clone(),
+                server: route.server.clone(),
+                server_name: route.server_name.clone(),
+                proxy: match &route.target {
+                    r9842_client::RouteTarget::Proxy { proxy } => Some(proxy.clone()),
+                    r9842_client::RouteTarget::Direct { .. } => None,
+                },
+                insecure: route.insecure,
+                enabled: route.enabled,
+            })
+            .collect()
+    }
+
+    /// The listen address the next start will ask for, `host:port`.
+    ///
+    /// It is `0`'s port when the kernel takes whatever the OS gives — the
+    /// panel prints the bound port from `port` instead, and this is what an
+    /// edited 监听地址 becomes before the apply's restart.
+    #[getter]
+    pub fn listen_address(&self) -> String {
+        let listen = self
+            .listen
+            .lock()
+            .map(|addr| *addr)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner());
+        listen.to_string()
+    }
+
+    /// The delta history's byte budget the kernel runs with, in bytes.
+    ///
+    /// Read back by the panel's 保留期 row: a value the apply accepted is the
+    /// one the next start enforces, and the panel shows the number the kernel
+    /// will use rather than the one the user meant to type.
+    #[getter]
+    pub fn history_bytes(&self) -> u64 {
+        *self
+            .history_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Applies an edited configuration: replaces the routes, the listen
+    /// address and the history budget, then restarts a running client with
+    /// them.
+    ///
+    /// # What "apply" means, exactly
+    ///
+    /// 1. Every spec is validated first ([`RouteSpec::checked_route`]): an
+    ///    invalid edit refuses **before** the running kernel is touched, so a
+    ///    typo cannot take the tunnel down for a configuration that will
+    ///    disappear (the panel keeps the user's edit and shows the message).
+    /// 2. The new configuration replaces the old one.
+    /// 3. A running client is stopped and started again; a stopped client is
+    ///    left stopped (the next `start` runs the new configuration).
+    /// 4. The outcome names what happened, including a start failure: the
+    ///    panel prints the kernel's own words instead of "applied".
+    ///
+    /// # The counters survive
+    ///
+    /// The accumulator is the app's run, not one socket's, so `requests`
+    /// keeps counting across an apply — the Go GUI's `applyRoutes` restarts
+    /// its Runner the same way. A new route id starts at zero because it
+    /// never carried anything, which is a reading, not a gap.
+    ///
+    /// # Errors
+    ///
+    /// A string for the panel when any spec is invalid, or when the restart
+    /// cannot bind (the kernel's message). The configuration is **kept** in
+    /// the second case: the user's edit is what a retry should use, and
+    /// silently reverting it would lose work.
+    pub fn apply(
+        &self,
+        routes: Vec<RouteSpec>,
+        listen: Option<String>,
+        history_bytes: Option<u64>,
+    ) -> Result<ApplyOutcome, String> {
+        if routes.is_empty() {
+            return Err("至少保留一条线路（没有线路就连不上了）".to_owned());
+        }
+        // Validate everything before changing anything: a refused edit must
+        // leave the running kernel exactly as it was.
+        let mut next = Vec::with_capacity(routes.len());
+        for spec in &routes {
+            next.push(spec.checked_route()?);
+        }
+        let mut ids = std::collections::HashSet::new();
+        for route in &next {
+            if !ids.insert(route.id.clone()) {
+                return Err(format!("已有一条线路叫「{}」，换个名字", route.id));
+            }
+        }
+        if !next.iter().any(|route| route.enabled) {
+            return Err("至少要启用一条线路，否则内核不会启动".to_owned());
+        }
+        let next_listen = match listen {
+            Some(text) => parse_listen(&text)?,
+            None => *self
+                .listen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        };
+        let next_history = history_bytes.unwrap_or_else(|| self.history_bytes());
+
+        // A listening kernel must see the new configuration, and `Config` is
+        // read once at `spawn`; restarting is the only way to change it.
+        let was_running = self.running();
+        if was_running {
+            self.stop();
+        }
+        let new_ids: Vec<String> = next.iter().map(|route| route.id.clone()).collect();
+        *self.routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        *self.listen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next_listen;
+        *self
+            .history_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_history;
+        if let Ok(mut last) = LAST_ROUTES.lock() {
+            *last = Some(self.route_list());
+        }
+        // The accumulator keeps what it saw, but the rows are the configured
+        // routes: a new id must appear at zero rather than be missing.
+        self.stats.ensure_routes(&new_ids);
+
+        if !was_running {
+            return Ok(ApplyOutcome {
+                applied: true,
+                restarted: false,
+                error: String::new(),
+            });
+        }
+        // The stop dropped the previous handle on a thread of its own; `ensure`
+        // already waits out the closing socket (12 × 25 ms) before falling
+        // back, which is why a press that rebinds the same port succeeds.
+        let started = self.ensure();
+        Ok(ApplyOutcome {
+            applied: started,
+            restarted: true,
+            error: self.error(),
+        })
+    }
+
+    /// Does one real dial through the kernel's own transport to `spec`.
+    ///
+    /// This is the Go `ProbeRoute` (`routes_pane.go`'s 测试连接) rebuilt on
+    /// this side's client: a **fresh** `RoutePool` and one lease, i.e. DNS,
+    /// TCP, TLS and `HELLO` exactly as a request would do them, then one
+    /// `PING` for the round trip. It never touches the running listener:
+    /// a probe is a question about a draft, and a draft must not disturb the
+    /// tunnel that carries traffic.
+    ///
+    /// The dial rejects with the kernel's own error text (`tls handshake
+    /// eof`, `connection closed by peer`, `remote error 1003: …`), which the
+    /// panel prints verbatim — the Go panel's rule.
+    ///
+    /// # Why it resolves instead of blocking
+    ///
+    /// A dial's budget is ten seconds; running it in the JS call would freeze
+    /// the window that has to show the result. The call returns a promise
+    /// whose work runs on a **plain thread** that builds its own current-
+    /// thread runtime — not the core's blocking pool, because the app's event
+    /// loop is not tokio and `spawn_blocking` would need a runtime it does not
+    /// have. The Go GUI's `probeAsync` returns a goroutine for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// The call returns `Err` when the spec is invalid (before anything runs).
+    /// The promise rejects with the kernel's message when the dial fails or
+    /// the ping times out; a success resolves with the measurements.
+    pub fn probe(&self, spec: RouteSpec) -> Result<Later<ProbeReport>, String> {
+        let receiver = self.probe_channel(spec)?;
+        Ok(Later::new(async move {
+            receiver.await.map_err(|_| "探测已取消".to_owned())?
+        }))
+    }
+
+    /// The promise's actual wiring: validate, dial on a thread of its own,
+    /// and hand the result to a one-shot channel.
+    ///
+    /// Split out of `probe` so a test can drive the same thread hop and the
+    /// same `run_probe` without `nsh`'s private `Later::into_future`: the
+    /// test awaits this receiver, which is what the promise awaits.
+    fn probe_channel(
+        &self,
+        spec: RouteSpec,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<ProbeReport, String>>, String> {
+        let route = spec.checked_route()?;
+        let listen = *self
+            .listen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cfg = r9842_client::Config::new(listen, route.server.clone());
+        cfg.routes = vec![route];
+        cfg.features = FeaturePolicy {
+            delta: FeatureSwitch::On,
+            downlink_zstd: FeatureSwitch::Off,
+            resume: FeatureSwitch::Off,
+        };
+        cfg.history_dir = self.history_dir();
+        cfg.history_bytes = self.history_bytes();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<Result<ProbeReport, String>>();
+        std::thread::Builder::new()
+            .name("r9842-probe".to_owned())
+            .spawn(move || {
+                // `send` fails only when the caller dropped the promise
+                // (a test that ended, a component that unmounted): the probe
+                // still ran, and its result has nowhere to go.
+                let _ = sender.send(run_probe(cfg, PROBE_DIAL_TIMEOUT));
+            })
+            .map_err(|error| format!("无法启动探测线程：{error}"))?;
+        Ok(receiver)
+    }
+
+    /// The routes the kernel runs with, in configuration order (one copy).
+    fn route_list(&self) -> Vec<RouteConfig> {
+        self.routes
+            .lock()
+            .map(|routes| routes.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     /// The address the kernel bound, `host:port` (`127.0.0.1:51234`).
@@ -903,7 +1311,10 @@ impl Listener {
     /// failed start can still say which number it was trying to take.
     #[getter]
     pub fn listen_port(&self) -> u16 {
-        self.listen.port()
+        self.listen
+            .lock()
+            .map(|addr| addr.port())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().port())
     }
 
     /// Whether the running listener is on an ephemeral port because the
@@ -987,7 +1398,7 @@ impl Listener {
     /// kernel's synthesized `["default"]`. The panel can tell "the kernel
     /// knows my rows" from "it invented one".
     pub fn route_ids(&self) -> Vec<String> {
-        self.routes.iter().map(|route| route.id.clone()).collect()
+        self.route_list().iter().map(|route| route.id.clone()).collect()
     }
 
     /// Requests the kernel started, since this listener was created.
@@ -1222,7 +1633,21 @@ impl Listener {
         if let Ok(mut slot) = self.fallback.lock() {
             *slot = false;
         }
-        let requested = self.listen;
+        let requested = *self
+            .listen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // One copy of the configuration this start loads: `apply` may replace
+        // it while this runs, and one start must run one configuration,
+        // not a mix of an old listen address with new routes.
+        let routes = self.route_list();
+        let history_bytes = self.history_bytes();
+        let upstream = routes
+            .iter()
+            .find(|route| route.enabled)
+            .or_else(|| routes.first())
+            .map(|route| route.server.clone())
+            .unwrap_or_else(|| "127.0.0.1:28443".to_owned());
         let mut addr = requested;
         let mut last_error = None;
         // One attempt at the requested port, then a short retry for the
@@ -1249,8 +1674,8 @@ impl Listener {
                     std::thread::sleep(Duration::from_millis(RETRY_MS));
                 }
             }
-            let mut cfg = r9842_client::Config::new(addr, self.upstream_host());
-            cfg.routes = self.routes.clone();
+            let mut cfg = r9842_client::Config::new(addr, upstream.clone());
+            cfg.routes = routes.clone();
             // The delta layer on, which is what this panel exists to show.
             //
             // Without it every request is `identity` — the kernel's default
@@ -1271,7 +1696,7 @@ impl Listener {
                 resume: FeatureSwitch::Off,
             };
             cfg.history_dir = self.history_dir();
-            cfg.history_bytes = HISTORY_BYTES;
+            cfg.history_bytes = history_bytes;
             match r9842_client::spawn(
                 cfg,
                 Arc::new(AccumulatorSink(Arc::clone(&self.stats))) as Arc<dyn EventSink>,
@@ -1312,11 +1737,16 @@ impl Listener {
 
     /// The `Host` the kernel forwards upstream: the first enabled route's
     /// tunnel authority, so it agrees with the route a request is sent to.
+    ///
+    /// Kept out of the start path (which copies the whole configuration once)
+    /// for callers that only want the host, and for the tests' clarity.
+    #[allow(dead_code)]
     fn upstream_host(&self) -> String {
-        self.routes
+        let routes = self.route_list();
+        routes
             .iter()
             .find(|route| route.enabled)
-            .or_else(|| self.routes.first())
+            .or_else(|| routes.first())
             .map(|route| route.server.clone())
             .unwrap_or_else(|| "127.0.0.1:28443".to_owned())
     }
@@ -1355,6 +1785,110 @@ impl Listener {
         // `ClientHandle::local_addr` is the bound socket, never a request.
         Some(addr)
     }
+}
+
+/// Parses the panel's 监听地址 field into the address a start would bind.
+///
+/// Accepts `host:port` where the host is `127.0.0.1`, `0.0.0.0` or `localhost`
+/// — the three a local HTTP entry point is ever given — and resolves
+/// `localhost` to IPv4, because the kernel binds a `SocketAddr` and a name
+/// that resolved differently on two systems would make the fixed port a
+/// promise this app cannot keep. A `0` port asks the OS for one, which is what
+/// the kernel does anyway; anything else must be the app's real port.
+///
+/// # Errors
+///
+/// A sentence naming what is wrong, for the row's own message rather than a
+/// generic "invalid address".
+fn parse_listen(text: &str) -> Result<SocketAddr, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("监听地址不能为空，例如 127.0.0.1:18901".to_owned());
+    }
+    let (host, port) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| format!("监听地址要写成 host:port，收到 {trimmed:?}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("监听地址的端口不是 0–65535 的数字：{port:?}"))?;
+    let ip = match host.trim() {
+        "127.0.0.1" => std::net::Ipv4Addr::LOCALHOST,
+        "0.0.0.0" => std::net::Ipv4Addr::UNSPECIFIED,
+        // `localhost` is the one name this app accepts, and it means IPv4 here
+        // for the reason in the doc above.
+        "localhost" => std::net::Ipv4Addr::LOCALHOST,
+        other => {
+            return Err(format!(
+                "监听地址只支持 127.0.0.1 / 0.0.0.0 / localhost，收到 {other:?}"
+            ));
+        }
+    };
+    Ok(SocketAddr::new(std::net::IpAddr::V4(ip), port))
+}
+
+/// One real probe of `cfg`'s single route, on a runtime of its own.
+///
+/// Built exactly like the CLI's startup `probe_tunnel` (`r9842-cli`): a fresh
+/// `RoutePool` (no listener, no request path), one `take` that performs DNS,
+/// TCP, TLS with ALPN and `HELLO`, then a `PING` for the round trip. The
+/// session is released not-reusable, so a probe never seeds a pool a request
+/// could later use.
+///
+/// Returns the measurements, or the kernel's own error text — the Go
+/// `ProbeRoute`'s `explainDialErr` rule: the message is the diagnosis, and the
+/// panel prints it verbatim rather than mapping it to a friendlier sentence
+/// that would hide which layer failed.
+fn run_probe(cfg: r9842_client::Config, dial_budget: Duration) -> Result<ProbeReport, String> {
+    // `spawn` normalizes (and would reject an invalid configuration);
+    // the probe does the same so the `HELLO` it sends is the one a real start
+    // would send, and a bad `delta = On` policy fails here with the kernel's
+    // own words rather than silently probing with the layer off.
+    let cfg = cfg
+        .normalize()
+        .map_err(|error| format!("探测配置无效：{error}"))?;
+    let route = cfg
+        .routes
+        .first()
+        .cloned()
+        .ok_or_else(|| "没有可测试的线路".to_owned())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("无法建立探测用的运行时：{error}"))?;
+    let result = runtime.block_on(async move {
+        let pool = r9842_client::tunnel::RoutePool::with_limits(1, dial_budget);
+        let start = Instant::now();
+        let mut leased = pool
+            .take(&route, &cfg, dial_budget)
+            .await
+            .map_err(|error| format!("隧道握手到 {} 失败：{error}", route.server))?;
+        let handshake_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // The ALPN is required by the transport (`r9842-transport::ALPN`), so a
+        // session that exists negotiated it: the protocol label and the dcz2
+        // bit are readings of this handshake, not promises copied from
+        // configuration. The bits are compared numerically so this module does
+        // not need the wire crate's types.
+        let transport = leased.transport.to_owned();
+        let dcz2 = leased.session.features().bits() & DELTA_BIT != 0;
+        let pong_start = Instant::now();
+        let ping = leased.session.ping(1).await;
+        let rtt_ms = u64::try_from(pong_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // A probe's session is never reused: it proved reachability, and its
+        // `PING` state says nothing about a request's. Detach it either way.
+        leased.release(false);
+        ping.map_err(|error| {
+            format!("握手成功（{handshake_ms} ms）但 PING 失败：{error}")
+        })?;
+        Ok::<ProbeReport, String>(ProbeReport {
+            protocol: PROTOCOL_LABEL.to_owned(),
+            handshake_ms,
+            rtt_ms,
+            transport,
+            dcz2,
+        })
+    });
+    runtime.shutdown_timeout(Duration::from_millis(0));
+    result
 }
 
 #[cfg(test)]
@@ -1847,5 +2381,396 @@ mod tests {
         assert_eq!(listener.port(), port);
         assert!(!listener.port_fallback());
         listener.stop();
+    }
+
+    // -----------------------------------------------------------------
+    // The configuration is writable: apply really changes what the kernel
+    // is configured with, which is the defect the Owner reported.
+    // -----------------------------------------------------------------
+
+    /// The Owner's complaint in one test: 「设置页面没对啊，我改不了设置」.
+    ///
+    /// An edit that reaches `apply` must be the configuration the kernel
+    /// **runs**, and the readback must be the edited values — not the app's
+    /// defaults, not the draft the inputs held. This asserts all three
+    /// routes' fields, because the panel's rows edit `server`, `serverName`,
+    /// `proxy` and `enabled` independently.
+    #[test]
+    fn an_apply_changes_the_configuration_the_kernel_runs_with() {
+        let listener = Listener::new(Some(vec![spec("本地隧道(Rust)", "127.0.0.1:1", "direct")]), None);
+        assert!(listener.running(), "{:?}", listener.error());
+
+        let edited = vec![
+            RouteSpec {
+                server_name: Some("magpie.aiweb.xin".to_owned()),
+                server: "127.0.0.1:28445".to_owned(),
+                ..spec("本地隧道(Rust)", "127.0.0.1:28445", "direct")
+            },
+            RouteSpec {
+                proxy: Some("http://127.0.0.1:17890".to_owned()),
+                enabled: Some(false),
+                ..spec("Clash", "127.0.0.1:28445", "proxy")
+            },
+        ];
+        let outcome = listener
+            .apply(edited, None, None)
+            .expect("an editable configuration");
+        assert!(outcome.applied, "the apply must take effect: {outcome:?}");
+        assert!(outcome.restarted, "a running listener is restarted");
+        assert!(listener.running(), "{:?}", listener.error());
+
+        let active = listener.active_routes();
+        assert_eq!(active.len(), 2, "the new list, not the old one");
+        assert_eq!(active[0].id, "本地隧道(Rust)");
+        assert_eq!(active[0].server, "127.0.0.1:28445", "the edited server is what the kernel holds");
+        assert_eq!(active[0].server_name.as_deref(), Some("magpie.aiweb.xin"));
+        assert!(active[0].enabled);
+        assert_eq!(active[1].id, "Clash");
+        assert_eq!(active[1].proxy.as_deref(), Some("http://127.0.0.1:17890"));
+        assert!(!active[1].enabled, "the switch reaches the kernel too");
+        // And the ids are what the panel reads back for its rows and counters.
+        assert_eq!(listener.route_ids(), vec!["本地隧道(Rust)", "Clash"]);
+        // The port survived the restart: a fixed address that moved on every
+        // apply would be a new address for every client pointing at it.
+        assert!(listener.port() > 0);
+        listener.stop();
+    }
+
+    /// A renamed route is the new id the kernel knows, and its zero counters
+    /// are the truth (it never carried anything), not a missing row.
+    #[test]
+    fn a_renamed_route_gets_a_zero_row_in_the_accumulator() {
+        let listener = Listener::new(Some(vec![spec("旧名", "127.0.0.1:1", "direct")]), None);
+        listener.stats.emit(&Event::Completed {
+            record: record("旧名", 100, 200),
+        });
+        assert_eq!(listener.route_carried("旧名".to_owned()), 0);
+        assert_eq!(listener.route_completed("旧名".to_owned()), 1);
+
+        listener
+            .apply(vec![spec("新名", "127.0.0.1:2", "direct")], None, None)
+            .expect("a valid rename");
+        assert_eq!(listener.route_ids(), vec!["新名"]);
+        assert_eq!(
+            listener.route_completed("新名".to_owned()),
+            0,
+            "the renamed route never carried anything"
+        );
+        // The run's totals are the app's, not one configuration's: they stay.
+        assert_eq!(listener.requests_completed(), 1);
+        listener.stop();
+    }
+
+    /// The listen address is editable, and a stopped listener takes the new
+    /// one on the next start.
+    ///
+    /// The address is the one field the Go panel also has, and the reason it
+    /// needs a restart: a running kernel holds its socket. The apply while
+    /// stopped therefore records the edit and says `restarted: false`, which
+    /// is the honest answer — nothing was running to restart.
+    #[test]
+    fn an_apply_while_stopped_records_the_new_listen_address() {
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+        let port = free.local_addr().expect("a bound addr").port();
+        drop(free);
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(port));
+        listener.stop();
+
+        let outcome = listener
+            .apply(
+                vec![spec("x", "127.0.0.1:1", "direct")],
+                Some(format!("127.0.0.1:{port}")),
+                None,
+            )
+            .expect("a valid listen address");
+        assert!(outcome.applied);
+        assert!(!outcome.restarted, "nothing ran to restart");
+        assert_eq!(listener.listen_address(), format!("127.0.0.1:{port}"));
+        assert_eq!(listener.listen_port(), port);
+        // The next start binds the edited address. A stop drops its handle on
+        // another thread, so retry briefly, as the panel's press would.
+        let mut started = false;
+        for _ in 0..50 {
+            if listener.start() {
+                started = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started, "{:?}", listener.error());
+        assert_eq!(listener.port(), port);
+        listener.stop();
+    }
+
+    /// A malformed listen address is refused with a sentence that names it,
+    /// and the running kernel is untouched.
+    #[test]
+    fn a_bad_listen_address_is_refused_and_the_kernel_keeps_running() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        assert!(listener.running());
+        let error = listener
+            .apply(
+                vec![spec("x", "127.0.0.1:1", "direct")],
+                Some("127.0.0.1:not-a-port".to_owned()),
+                None,
+            )
+            .expect_err("a port that is not a number");
+        assert!(error.contains("端口"), "the message names the port: {error}");
+        assert!(listener.running(), "a refused edit must not stop the kernel");
+        assert_eq!(listener.listen_address(), "127.0.0.1:0");
+        listener.stop();
+    }
+
+    /// An invalid route refuses before anything changes: the panel keeps the
+    /// user's edit, and the kernel keeps running with the old configuration.
+    ///
+    /// This is the one ordering that matters for safety: 「立即应用」 must
+    /// never take the tunnel down for a configuration that will be rejected.
+    #[test]
+    fn an_invalid_route_is_refused_before_the_kernel_is_touched() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let before = listener.active_routes();
+
+        let no_server = vec![spec("x", "", "direct")];
+        assert!(listener.apply(no_server, None, None).is_err());
+
+        let duplicates = vec![spec("x", "127.0.0.1:1", "direct"), spec("x", "127.0.0.1:2", "direct")];
+        let error = listener.apply(duplicates, None, None).expect_err("a duplicate id");
+        assert!(error.contains("已有一条线路"), "{error}");
+
+        let all_disabled = vec![RouteSpec {
+            enabled: Some(false),
+            ..spec("x", "127.0.0.1:1", "direct")
+        }];
+        let error = listener.apply(all_disabled, None, None).expect_err("no enabled route");
+        assert!(error.contains("至少要启用一条"), "{error}");
+
+        let empty: Vec<RouteSpec> = Vec::new();
+        assert!(listener.apply(empty, None, None).is_err());
+
+        // Nothing changed: same routes, same socket, still running.
+        assert!(listener.running());
+        assert_eq!(
+            listener.active_routes().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            before.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(listener.route_ids(), vec!["x"]);
+        listener.stop();
+    }
+
+    /// The history budget is configuration too: an applied value is what the
+    /// kernel's next start enforces, and the panel's readback says so.
+    #[test]
+    fn an_apply_changes_the_history_budget() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        assert_eq!(listener.history_bytes(), HISTORY_BYTES);
+        listener
+            .apply(
+                vec![spec("x", "127.0.0.1:1", "direct")],
+                None,
+                Some(32 * 1024 * 1024),
+            )
+            .expect("a budget");
+        assert_eq!(listener.history_bytes(), 32 * 1024 * 1024);
+        listener
+            .apply(vec![spec("x", "127.0.0.1:1", "direct")], None, None)
+            .expect("an apply that keeps the budget");
+        assert_eq!(
+            listener.history_bytes(),
+            32 * 1024 * 1024,
+            "an absent budget keeps the applied one, not the compile-time default"
+        );
+        listener.stop();
+    }
+
+    // -----------------------------------------------------------------
+    // 测试连接: one real dial, through the kernel's own transport
+    // -----------------------------------------------------------------
+
+    /// A wire-v3 test server kept alive for one test.
+    ///
+    /// `handle` and `runtime` are held, not read: they are what keeps the
+    /// accept loop alive for the test's duration, and dropping either would
+    /// stop the server the probe is about to dial.
+    struct LiveServer {
+        addr: SocketAddr,
+        #[allow(dead_code)]
+        handle: r9842_testserver::TestServerHandle,
+        /// **Multi-threaded on purpose**: the probe blocks the test's thread
+        /// inside a runtime of its own, and a current-thread runtime would
+        /// never poll the accept loop while that happens (the first version
+        /// of this test timed out at the TLS handshake for exactly that
+        /// reason). Worker threads run the server independently of the
+        /// caller.
+        #[allow(dead_code)]
+        runtime: tokio::runtime::Runtime,
+    }
+
+    /// Starts the repository's own wire-v3 test server on a free loopback
+    /// port, with its accept loop running on the runtime's workers.
+    ///
+    /// The certificate covers `localhost` **and** `magpie.aiweb.xin`, which
+    /// lets a test present the SNI the loopback tunnel deployment needs; the
+    /// client skips verification (`insecure`), as that deployment does.
+    fn start_test_server() -> LiveServer {
+        use r9842_testserver::{ServerOptions, TestServer};
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "magpie.aiweb.xin".to_owned(),
+        ])
+        .expect("a self-signed certificate");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a server runtime");
+        // `spawn` starts the workers; without it, a multi-thread runtime has
+        // no thread polling its tasks until `block_on` is called, and the
+        // `start` future below would be the last thing it ever runs.
+        runtime.spawn(async { std::future::pending::<()>().await });
+        let handle = runtime
+            .block_on(async {
+                TestServer::start(
+                    ("127.0.0.1", 0),
+                    cert_pem.as_bytes(),
+                    key_pem.as_bytes(),
+                    "http://127.0.0.1:1",
+                    ServerOptions::default(),
+                )
+                .await
+            })
+            .expect("the test server starts");
+        LiveServer {
+            addr: handle.local_addr(),
+            handle,
+            runtime,
+        }
+    }
+
+    /// A probe against the real test server reports real measurements, and
+    /// the protocol the peer negotiated.
+    ///
+    /// This is the button's whole premise: the numbers are one dial's elapsed
+    /// times, so a test asserts them against a live peer rather than against
+    /// a stub this module wrote.
+    #[test]
+    fn a_probe_reports_a_real_handshake_and_round_trip() {
+        let server = start_test_server();
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let mut tunnel = spec("本地隧道(Rust)", &format!("{}", server.addr), "direct");
+        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
+        tunnel.insecure = Some(true);
+        let report = listener
+            .probe_blocking(tunnel)
+            .expect("the test server answers");
+        assert_eq!(report.protocol, "reply9842/3");
+        assert_eq!(report.transport, "tcp");
+        // The test server advertises DELTA|DOWNLINK_ZSTD|RESUME and this
+        // client asks for DELTA: the intersection is a real negotiation.
+        assert!(report.dcz2, "the test server and this client agree on dcz2");
+        assert!(report.rtt_ms < 10_000, "a round trip to loopback is fast");
+        // The probe is a fresh dial: the running listener's socket is
+        // untouched, and it is still listening.
+        assert!(listener.running());
+        assert!(listener.port() > 0);
+        drop(server);
+        listener.stop();
+    }
+
+    /// The **promise** path resolves with the same report the blocking path
+    /// returns — the wiring the panel uses.
+    ///
+    /// A test awaits the very one-shot channel `probe`'s promise awaits, so
+    /// the thread hop and the `run_probe` are the app's own; only the JS
+    /// bridge is absent.
+    #[test]
+    fn a_probe_s_promise_resolves_with_the_report() {
+        let server = start_test_server();
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let mut tunnel = spec("本地隧道(Rust)", &format!("{}", server.addr), "direct");
+        tunnel.insecure = Some(true);
+        let receiver = listener.probe_channel(tunnel).expect("a valid spec");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let resolved = runtime.block_on(receiver);
+        runtime.shutdown_timeout(Duration::from_millis(0));
+        let report = resolved
+            .expect("the sender lives until the probe ends")
+            .expect("the test server answers");
+        assert_eq!(report.protocol, "reply9842/3");
+        assert!(report.handshake_ms < 10_000);
+        drop(server);
+        listener.stop();
+    }
+
+    /// A probe to a dead address rejects with the kernel's own words, which
+    /// is what the Go panel prints instead of "failed".
+    #[test]
+    fn a_probe_to_a_dead_address_rejects_with_the_kernel_error() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+        let addr = probe.local_addr().expect("a bound addr");
+        // Closing the probe socket makes the address dead: nothing listens
+        // there when the dial arrives.
+        drop(probe);
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let mut dead = spec("dead", &format!("{addr}"), "direct");
+        dead.insecure = Some(true);
+        let error = listener
+            .probe_blocking(dead)
+            .expect_err("nothing listens there");
+        assert!(
+            error.contains("握手") || error.contains("connection") || error.contains("unreachable"),
+            "the message is the kernel's diagnosis: {error}"
+        );
+        listener.stop();
+    }
+
+    /// The probe refuses an invalid spec before it dials anything.
+    #[test]
+    fn a_probe_refuses_an_invalid_spec_before_dialing() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let error = listener
+            .probe(spec("x", "", "direct"))
+            .err()
+            .expect("an empty server is not dialable");
+        assert!(error.contains("服务器地址"), "{error}");
+        let error = listener
+            .probe(spec("", "127.0.0.1:1", "direct"))
+            .err()
+            .expect("an empty id is not dialable");
+        assert!(error.contains("名称"), "{error}");
+        let mut proxy = spec("Clash", "127.0.0.1:28445", "proxy");
+        proxy.proxy = Some(String::new());
+        let error = listener.probe(proxy).err().expect("a proxy without one");
+        assert!(error.contains("代理地址"), "{error}");
+        listener.stop();
+    }
+}
+
+#[cfg(test)]
+impl Listener {
+    /// The synchronous probe the promise performs: the same work, without the
+    /// thread hop, so a test can assert the report's fields (`Later<T>` hands
+    /// its value to JS, not to Rust).
+    fn probe_blocking(&self, spec: RouteSpec) -> Result<ProbeReport, String> {
+        let route = spec.checked_route()?;
+        let listen = *self
+            .listen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cfg = r9842_client::Config::new(listen, route.server.clone());
+        cfg.routes = vec![route];
+        cfg.features = FeaturePolicy {
+            delta: FeatureSwitch::On,
+            downlink_zstd: FeatureSwitch::Off,
+            resume: FeatureSwitch::Off,
+        };
+        cfg.history_dir = self.history_dir();
+        cfg.history_bytes = self.history_bytes();
+        run_probe(cfg, PROBE_DIAL_TIMEOUT)
     }
 }
