@@ -3,10 +3,13 @@ import {
   axisTicks,
   bucketLatencyMs,
   bucketSeries,
+  bucketTrafficBytes,
   bucketsWithVolume,
+  clockHM,
   clockOf,
   encodingTone,
   emptyChartNote,
+  emptyTrafficNote,
   formatBytes,
   formatMs,
   formatRate,
@@ -15,11 +18,18 @@ import {
   hasLatencySample,
   lastTotals,
   latencyHasGaps,
+  latencyPath,
+  latencyPeakLabel,
+  latencyPeakMs,
+  latencyReadings,
   MIN_BAR_PX,
   MIN_WIRE_PX,
   overheadBytes,
   pairText,
+  peakTrafficBucket,
+  peakVolumeBucket,
   perMinute,
+  plotFrame,
   plotY,
   ratioText,
   rowVerdict,
@@ -27,10 +37,18 @@ import {
   savedShare,
   savingsHeadline,
   shortPath,
+  slotSpanText,
   sumRecords,
+  timeAxisTicks,
+  trafficBarSegments,
+  trafficGeometry,
+  trafficLatencySummary,
+  trafficPeak,
+  trafficSummary,
   type RecordView,
   type VolumeBucket,
   VOLUME_BUCKETS,
+  VOLUME_SLOT_MS,
   VOLUME_WINDOW_MS,
   volumeBarSegments,
   volumeGeometry,
@@ -283,8 +301,11 @@ test("a time and a path are formatted for a row", () => {
 test("the hero shows a measured dcz2 request's saving", async () => {
   const app = await open("./App.tsx");
   // Before any request: no hero, and the card says what it is waiting for.
+  // The check is on the headline figure, not on the bare word: the chart
+  // captions below legitimately say `绿=省下`, and a substring test on `省下 `
+  // would fail on a legend that explains a chart with no hero in it.
   expect(app.texts().join("\n")).toContain("这个窗口里还没有请求");
-  expect(app.texts().join("\n")).not.toContain("省下 ");
+  expect(app.texts().join("\n")).not.toContain("省下 1");
 
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.wait(1200);
@@ -668,6 +689,7 @@ function bucketOf(overrides: Partial<VolumeBucket> = {}): VolumeBucket {
     count: 0,
     upRaw: 0,
     upWire: 0,
+    downWire: 0,
     msTotal: 0,
     msSamples: 0,
     ...overrides,
@@ -1068,3 +1090,435 @@ test("the latency line says 断点=无样本 only when it really breaks", async 
   expect(screen).toContain("延迟");
   expect(screen).not.toContain("断点=无样本");
 });
+
+// ---------------------------------------------------------------------------
+// 卡 2「流量与延迟」：柱的分层、延迟的归一化、断点，都有单测
+// ---------------------------------------------------------------------------
+
+/// `trafficBarSegments` splits a slot's total tunnel bytes into the two
+/// directions, with the **shared** existence floor the two Go charts use.
+///
+/// The arithmetic here is the Go `trafficPlot`'s: `bar = total/max × plotH`,
+/// `up = bar × upWire/total`, `down = bar - up`. The clamps are the Go
+/// `trafficBarHeight`'s (1% of the peak → at least `minBarPx`; a sub-pixel
+/// column draws nothing), plus the one this card needs for its two layers:
+/// a layer that exists is at least 1px, so a 99% downlink slot still shows a
+/// sliver of uplink.
+test("trafficBarSegments splits the tunnel bytes into up and down", () => {
+  const plotH = 150;
+  // The peak slot: a full column, split exactly in the ratio of the two
+  // directions — 40 KB up against 60 KB down is 40% / 60%.
+  const peak = trafficBarSegments(40_000, 60_000, 100_000, plotH);
+  close(peak.bar, 150);
+  close(peak.up, 60);
+  close(peak.down, 90);
+  // The split is exact: the two layers always add up to the column, so a
+  // reader comparing the colours compares the two directions, not rounding.
+  close(peak.up + peak.down, peak.bar);
+
+  // A slot at 10% of the peak: proportional, no floor triggered.
+  const tenPercent = trafficBarSegments(4_000, 6_000, 100_000, plotH);
+  close(tenPercent.bar, 15);
+  close(tenPercent.up, 6);
+  close(tenPercent.down, 9);
+
+  // Exactly 1% of the peak, sub-pixel at this plot height: lifted to
+  // `MIN_BAR_PX` — the same standard as the volume card's rule 1.
+  const onePercent = trafficBarSegments(400, 600, 100_000, plotH);
+  close(onePercent.bar, MIN_BAR_PX);
+  close(onePercent.up, MIN_BAR_PX * 0.4);
+  close(onePercent.down, MIN_BAR_PX * 0.6);
+
+  // 0.1% of the peak: sub-pixel, and the second layer drawn would cover the
+  // first — the whole column is not drawn (the volume card's rule 2, for the
+  // same reason).
+  expect(trafficBarSegments(40, 60, 100_000, plotH)).toEqual({ bar: 0, up: 0, down: 0 });
+
+  // All uplink: no green layer at all, which is a real state (a request whose
+  // response had no body), not a clamp firing.
+  const upOnly = trafficBarSegments(100_000, 0, 100_000, plotH);
+  close(upOnly.bar, 150);
+  close(upOnly.up, 150);
+  expect(upOnly.down).toBe(0);
+
+  // All downlink: no blue layer, and the whole column is green.
+  const downOnly = trafficBarSegments(0, 100_000, 100_000, plotH);
+  close(downOnly.bar, 150);
+  expect(downOnly.up).toBe(0);
+  close(downOnly.down, 150);
+
+  // A tiny uplink against a large downlink still shows a 1px blue sliver:
+  // "something was sent" must survive a 99.9% downlink share.
+  const sliver = trafficBarSegments(100, 99_900, 100_000, plotH);
+  close(sliver.bar, 150);
+  close(sliver.up, MIN_WIRE_PX);
+  close(sliver.down, 149);
+
+  // The divisors: all zero, never a NaN.
+  expect(trafficBarSegments(0, 0, 100_000, plotH)).toEqual({ bar: 0, up: 0, down: 0 });
+  expect(trafficBarSegments(10, 10, 0, plotH)).toEqual({ bar: 0, up: 0, down: 0 });
+  expect(trafficBarSegments(10, 10, 100_000, 0)).toEqual({ bar: 0, up: 0, down: 0 });
+});
+
+/// The traffic chart's full scale is the largest **slot total** (up + down),
+/// not the largest single direction — the Go `trafficPlot`'s `maxBytes`.
+///
+/// A slot with 1 KB up and 1 KB down has to draw the same height as one with
+/// 2 KB up and nothing down: both are 2 KB through the tunnel.
+test("trafficPeak normalises by the slot's total, both directions", () => {
+  const buckets = [
+    bucketOf({ upWire: 1_000, downWire: 1_000 }),
+    bucketOf({ upWire: 2_000, downWire: 0 }),
+    bucketOf({ upWire: 100, downWire: 900 }),
+  ];
+  // Both 2 KB slots tie; the third is 1 KB. The peak is 2 KB.
+  expect(trafficPeak(buckets)).toBe(2_000);
+  // The empty case is the divisor's floor, never 0.
+  expect(trafficPeak([bucketOf()])).toBe(1);
+  expect(bucketTrafficBytes(buckets[0])).toBe(2_000);
+});
+
+/// The latency readings: `current` is the latest sampled slot, `peak` the
+/// worst one, `mean` over the samples only.
+///
+/// This is the second quantity the traffic card plots, and its normalisation
+/// is what the Owner's "延迟线看不清" complaint was about: a line with no
+/// printed scale cannot be read. The three numbers are the scale's proof.
+test("latencyReadings gives current, peak and a sample-weighted mean", () => {
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  // Slot 3: one sample of 200 ms (the peak).
+  buckets[3] = bucketOf({ count: 1, msTotal: 200, msSamples: 1 });
+  // Slot 10: two samples averaging 50 ms (the latest sample in the window).
+  buckets[10] = bucketOf({ count: 2, msTotal: 100, msSamples: 2 });
+  // Slot 20: a request with no measured round trip — not a sample.
+  buckets[20] = bucketOf({ count: 1, upWire: 500, msTotal: 0, msSamples: 0 });
+
+  const readings = latencyReadings(buckets);
+  // `current` walks forward to the last *sampled* slot: 50 ms, not the 0 the
+  // slot-20 request would have contributed if it were counted.
+  expect(readings.current).toBe(50);
+  expect(readings.peak).toBe(200);
+  // The mean is weighted by samples: (200 + 100) / (1 + 2) = 100 ms, not the
+  // arithmetic mean of the two slot averages (125).
+  expect(readings.mean).toBe(100);
+
+  // Nothing sampled at all: all three are absent, never a fake zero.
+  const empty = latencyReadings(Array.from({ length: VOLUME_BUCKETS }, () => bucketOf()));
+  expect(empty).toEqual({ current: null, peak: null, mean: null });
+  expect(latencyPeakMs(Array.from({ length: VOLUME_BUCKETS }, () => bucketOf()))).toBe(1);
+});
+
+/// The latency line breaks at a hole and marks **both** ends of the break.
+///
+/// The Owner's second clarity point: "断点处不清楚是断了还是数据为 0". A
+/// missing segment is only readable as "no sample" if the line visibly stops
+/// and restarts — hence a disc at each side of the hole, and none where the
+/// hole is merely before the first sample or after the last.
+test("latencyPath breaks at a hole and marks both ends", () => {
+  const height = 128;
+  const width = 300; // 10pt per slot, so a centre is easy to state
+  const frame = plotFrame(width, height, VOLUME_BUCKETS);
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  // Two samples, a hole of one slot, two more: one break, four vertices in
+  // two runs, and two endpoint discs.
+  buckets[3] = bucketOf({ count: 1, msTotal: 100, msSamples: 1 });
+  buckets[4] = bucketOf({ count: 1, msTotal: 50, msSamples: 1 });
+  // Slot 5 is the hole.
+  buckets[6] = bucketOf({ count: 1, msTotal: 25, msSamples: 1 });
+  buckets[7] = bucketOf({ count: 1, msTotal: 75, msSamples: 1 });
+
+  const path = latencyPath(buckets, frame);
+  expect(path.maxMs).toBe(100);
+  expect(path.runs).toHaveLength(2);
+  expect(path.runs[0]).toHaveLength(2);
+  expect(path.runs[1]).toHaveLength(2);
+  expect(path.dots).toHaveLength(0);
+  // One disc on each side of the hole: slots 4 and 6, at their centres and
+  // their own heights (50 ms → half scale, 25 ms → a quarter).
+  expect(path.breakDots).toHaveLength(2);
+  close(path.breakDots[0].x, 4.5 * (width / VOLUME_BUCKETS));
+  close(path.breakDots[0].y, plotY(0.5, frame.top, frame.base));
+  close(path.breakDots[1].x, 6.5 * (width / VOLUME_BUCKETS));
+  close(path.breakDots[1].y, plotY(0.25, frame.top, frame.base));
+
+  // A hole before the first sample or after the last one is not a break: no
+  // line exists on one side of it (Go's `latencyHasGaps`).
+  const leading = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  leading[5] = bucketOf({ count: 1, msTotal: 40, msSamples: 1 });
+  leading[6] = bucketOf({ count: 1, msTotal: 40, msSamples: 1 });
+  const leadingPath = latencyPath(leading, frame);
+  expect(leadingPath.breakDots).toHaveLength(0);
+
+  // Adjacent sampled slots are one run and no break at all.
+  const adjacent = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  adjacent[9] = bucketOf({ count: 1, msTotal: 30, msSamples: 1 });
+  adjacent[10] = bucketOf({ count: 1, msTotal: 30, msSamples: 1 });
+  adjacent[11] = bucketOf({ count: 1, msTotal: 30, msSamples: 1 });
+  const adjacentPath = latencyPath(adjacent, frame);
+  expect(adjacentPath.runs).toHaveLength(1);
+  expect(adjacentPath.breakDots).toHaveLength(0);
+
+  // A lone sample beside a hole is still a sample: `latencyHasGaps` says so,
+  // so the walker must mark the break too, or the legend would explain a
+  // break the plot draws no endpoint for.
+  const lone = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  lone[10] = bucketOf({ count: 1, msTotal: 40, msSamples: 1 });
+  lone[14] = bucketOf({ count: 1, msTotal: 80, msSamples: 1 });
+  expect(latencyHasGaps(lone)).toBe(true);
+  const lonePath = latencyPath(lone, frame);
+  expect(lonePath.runs).toHaveLength(0);
+  expect(lonePath.dots).toHaveLength(2);
+  expect(lonePath.breakDots).toHaveLength(2);
+});
+
+/// `trafficGeometry` shares the frame with the volume card (same slots, same
+/// centres) and normalises the line on its own peak.
+test("trafficGeometry lays out columns and the line on one frame", () => {
+  const width = 300;
+  const height = 128;
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  // Slot 1: 1 KB up, 1 KB down, 100 ms — the peak of both scales. Slot 2 is
+  // its neighbour, so the two form one run.
+  buckets[1] = bucketOf({ count: 1, upWire: 1_000, downWire: 1_000, msTotal: 100, msSamples: 1 });
+  buckets[2] = bucketOf({ count: 1, upWire: 500, downWire: 500, msTotal: 50, msSamples: 1 });
+  // Slots 3..7 are the hole. Slot 8 has 100 B up only and 25 ms: the second
+  // run's start, and the break's other end.
+  buckets[8] = bucketOf({ count: 1, upWire: 100, downWire: 0, msTotal: 25, msSamples: 1 });
+  // Slot 12: traffic, no measured round trip — a column with no vertex.
+  buckets[12] = bucketOf({ count: 1, upWire: 500, downWire: 0, msTotal: 0, msSamples: 0 });
+
+  const geometry = trafficGeometry(buckets, width, height);
+  const slot = width / VOLUME_BUCKETS;
+  expect(geometry.columns.map((column) => column.index)).toEqual([1, 2, 8, 12]);
+  for (const column of geometry.columns) {
+    close(column.x + column.width / 2, (column.index + 0.5) * slot);
+  }
+  // The peak slot reaches the scale's top and splits 50/50.
+  const peak = geometry.columns[0];
+  close(peak.bar, geometry.plotH);
+  close(peak.up, geometry.plotH / 2);
+  close(peak.down, geometry.plotH / 2);
+  // The uplink-only slot is pure blue: no green layer, which the segments say
+  // as `down = 0` rather than a false sliver.
+  expect(geometry.columns[2].down).toBe(0);
+  // The latency scale is its own peak (100 ms), the samples are two runs
+  // (slots 1–2 and slot 8 alone), and the hole between them is marked by a
+  // disc on each side: slot 2's ending vertex and slot 8's start.
+  expect(geometry.maxMs).toBe(100);
+  expect(geometry.latencyRuns).toHaveLength(1);
+  expect(geometry.latencyRuns[0]).toHaveLength(2);
+  expect(geometry.latencyDots).toHaveLength(1);
+  expect(geometry.latencyBreakDots).toHaveLength(2);
+  close(geometry.latencyBreakDots[0].x, 2.5 * slot);
+  close(geometry.latencyBreakDots[1].x, 8.5 * slot);
+
+  // Empty series: no columns, the frame still exists (the axis needs it).
+  const empty = trafficGeometry(
+    Array.from({ length: VOLUME_BUCKETS }, () => bucketOf()),
+    width,
+    height,
+  );
+  expect(empty.columns).toHaveLength(0);
+  close(empty.base - empty.top, empty.plotH);
+});
+
+/// The three time ticks are real clocks, and the peak-slot text names a real
+/// two-minute span.
+///
+/// This is the answer to "图看不出在说什么": a column has to be matchable to
+/// a moment without arithmetic.
+test("the time axis prints real clocks at the window's edges", () => {
+  const start = new Date(2026, 11, 7, 14, 20, 0, 0).getTime();
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, (_, index) =>
+    bucketOf({ startMs: start + index * VOLUME_SLOT_MS }),
+  );
+  const ticks = timeAxisTicks(buckets);
+  expect(ticks).toHaveLength(3);
+  expect(ticks[0]).toEqual({ frac: 0, align: "left", label: "14:20" });
+  expect(ticks[1]).toEqual({ frac: 0.5, align: "center", label: "14:50" });
+  expect(ticks[2]).toEqual({ frac: 1, align: "right", label: "15:20" });
+  expect(slotSpanText(start + 2 * VOLUME_SLOT_MS)).toBe("14:24–14:26");
+  expect(clockHM(start)).toBe("14:20");
+  // No buckets, no ticks: the empty card prints its note instead of an axis.
+  expect(timeAxisTicks([])).toHaveLength(0);
+});
+
+/// The traffic card's summaries name both directions, its own latency scale,
+/// and the holes.
+test("the traffic summaries state the totals and the latency scale", () => {
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
+  buckets[3] = bucketOf({
+    count: 1,
+    upWire: 1_000,
+    downWire: 4_000,
+    msTotal: 200,
+    msSamples: 1,
+  });
+  buckets[12] = bucketOf({ count: 1, upWire: 500, downWire: 500, msTotal: 50, msSamples: 1 });
+  // A hole between 3 and 12, so both summary lines must say there is one.
+  const gaps = latencyHasGaps(buckets);
+  expect(gaps).toBe(true);
+
+  // ↑1,500 B ↓4,500 B over two requests — exact bytes, as the rows print them.
+  expect(trafficSummary(buckets)).toBe(
+    "最近 1 小时 · ↑1.5 KB · ↓4.4 KB · 2 次请求",
+  );
+  // Current is the latest sample (50 ms), peak the worst (200 ms), mean
+  // weighted by samples: 250 / 2 = 125 ms.
+  expect(trafficLatencySummary(buckets, gaps)).toBe(
+    "延迟（毫秒）当前 50 ms / 峰值 200 ms / 均值 125 ms · 断点=无样本",
+  );
+  // No samples at all: the line is absent, and a break is still stated.
+  const silent = Array.from({ length: VOLUME_BUCKETS }, (_, index) =>
+    index === 0 ? bucketOf({ count: 1, upWire: 100, downWire: 100 }) : bucketOf(),
+  );
+  expect(trafficLatencySummary(silent, false)).toBe(
+    "延迟 —（窗口内没有测到隧道往返）",
+  );
+  // The printed peak is the scale's top, stated in the same unit as the
+  // summary: `延迟峰值 200 ms`.
+  expect(latencyPeakLabel(200)).toBe("延迟峰值 200 ms");
+  expect(latencyPeakLabel(null)).toBe("延迟峰值 —");
+  // No traffic at all: no summary sentence, the card's empty note instead.
+  expect(trafficSummary(Array.from({ length: VOLUME_BUCKETS }, () => bucketOf()))).toBe(
+    null,
+  );
+});
+
+/// The peak column is named by its **clock span**, and ties go to the newer
+/// slot.
+test("the peak bucket is named by its two minutes", () => {
+  const start = new Date(2026, 11, 7, 14, 20, 0, 0).getTime();
+  const buckets = Array.from({ length: VOLUME_BUCKETS }, (_, index) =>
+    bucketOf({ startMs: start + index * VOLUME_SLOT_MS }),
+  );
+  buckets[4] = bucketOf({ startMs: buckets[4].startMs, upRaw: 900, upWire: 90 });
+  buckets[9] = bucketOf({ startMs: buckets[9].startMs, upRaw: 900, upWire: 90 });
+  // The tie goes to the newer slot: the reader checking "was that just now?"
+  // should land on the recent bar.
+  expect(peakVolumeBucket(buckets)).toBe(buckets[9]);
+  // The same slots carry tunnel traffic (up only), so the traffic peak is the
+  // newer one too — the two cards can name different peaks, and this fixture
+  // happens to make them agree.
+  expect(peakTrafficBucket(buckets)).toBe(buckets[9]);
+});
+
+/// The traffic card's empty note names its own case, not the volume card's.
+test("emptyTrafficNote names the case it is in", () => {
+  const now = new Date(2026, 11, 7, 15, 20, 0, 0).getTime();
+  expect(emptyTrafficNote([], now)).toBe("等待第一个请求经过本地代理");
+  // History outside the hour: say when the last one was, never "waiting".
+  const old = view({ timeMs: now - 2 * VOLUME_WINDOW_MS });
+  expect(emptyTrafficNote([old], now).startsWith("最近 1 小时没有请求（最近一条在 ")).toBe(
+    true,
+  );
+  // A request in the window with no tunnel bytes at all: the card is empty
+  // but "no requests" would contradict the stream.
+  const inWindow = view({ timeMs: now - 1_000, upWire: 0, downWire: 0 });
+  expect(emptyTrafficNote([inWindow], now)).toBe(
+    "窗口内的请求没有可计的隧道字节（上下行都是 0）",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 两张图在屏幕上：标题、口径说明、时间刻度、延迟刻度
+// ---------------------------------------------------------------------------
+
+/// Both cards are on the first screen, in the Go panel's order, each with its
+/// title, its caption and its own legend.
+test("both chart cards are on screen with their captions", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  const screen = texts.join("\n");
+
+  // The two titles, in reading order: the volume card, then the traffic card.
+  const volume = texts.indexOf("上行体积对比");
+  const traffic = texts.indexOf("流量与延迟");
+  expect(volume).toBeGreaterThan(-1);
+  expect(traffic).toBeGreaterThan(volume);
+  // Both title lines precede the status line and the stream.
+  expect(texts.indexOf("运行中")).toBeGreaterThan(traffic);
+
+  // The two decks (口径说明), in user language and naming the measure.
+  expect(screen).toContain("每格 2 分钟 · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发");
+  expect(screen).toContain(
+    "每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）",
+  );
+  expect(app.shows("id:caption-volume")).toBe(true);
+  expect(app.shows("id:caption-traffic")).toBe(true);
+
+  // The cards are tall enough to be read: both plot areas exist as boxes, and
+  // the empty states fill the plot's place (not the card's centre).
+  const volumeEmpty = app.layout("id:volume-empty");
+  const trafficEmpty = app.layout("id:traffic-empty");
+  expect(volumeEmpty).toBeDefined();
+  expect(trafficEmpty).toBeDefined();
+  expect(volumeEmpty!.height).toBeGreaterThan(100);
+  expect(trafficEmpty!.height).toBeGreaterThan(100);
+});
+
+/// With traffic, both cards draw their legends and both print a real clock
+/// axis; the traffic card's latency scale is a number, not a dash.
+test("both charts draw legends, clocks and a latency scale", async () => {
+  const app = await open("./App.tsx");
+  // A request with both directions and a measured round trip, so the traffic
+  // card has a column and a line sample.
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(1, { downWire: 4_000, downRaw: 8_000, msTotal: 120 }),
+  ]);
+  await app.wait(1200);
+
+  const texts = app.texts();
+  const screen = texts.join("\n");
+
+  // 卡 1: title, both legend swatches (the series colours), a real clock axis,
+  // and the window's totals.
+  expect(screen).toContain("上行体积对比");
+  expect(screen).toContain("实际发送");
+  expect(app.viewStyle("id:legend-saved")!.backgroundColor).toBe("#4ec38aff");
+  expect(app.viewStyle("id:legend-wire")!.backgroundColor).toBe("#4c9ef0ff");
+  expect(app.shows("id:axis-volume")).toBe(true);
+  // The three HH:MM labels exist. Their exact values depend on the clock the
+  // suite runs at, so the assertion is the shape: three `HH:MM` labels, each
+  // two minutes coarser than the request rows but the same reading, and the
+  // middle one exactly thirty minutes after the first.
+  const axis = timeAxisTicks(
+    bucketSeries(
+      [view({ timeMs: Date.now() - 1_000, upRaw: 10_000, upWire: 1_000, msTotal: 100 })],
+      Date.now(),
+    ),
+  );
+  const labels = axis.map((tick) => tick.label);
+  expect(labels.filter((label) => /^\d{2}:\d{2}$/.test(label))).toHaveLength(3);
+  expect(halfHourAfter(labels[0])).toBe(labels[1]);
+  // The peak column is named by its own two-minute span, not by a fraction.
+  expect(screen).toContain("最高柱 ");
+  expect(screen).toMatch(/最高柱 \d{2}:\d{2}–\d{2}:\d{2}/);
+
+  // 卡 2: title, both direction swatches and the line key, a clock axis, and
+  // the latency scale printed as a number.
+  expect(screen).toContain("流量与延迟");
+  expect(screen).toContain("上行");
+  expect(screen).toContain("下行");
+  expect(screen).toContain("延迟（毫秒，右侧刻度）");
+  expect(app.viewStyle("id:legend-up")!.backgroundColor).toBe("#4c9ef0ff");
+  expect(app.viewStyle("id:legend-down")!.backgroundColor).toBe("#4ec38aff");
+  expect(app.shows("id:legend-latency")).toBe(true);
+  expect(app.shows("id:axis-traffic")).toBe(true);
+  expect(screen).toContain("延迟峰值");
+  expect(screen).toContain("延迟（毫秒）当前");
+  // The latency key's core is the brighter amber, and its halo is dark ink.
+  expect(app.viewStyle("id:legend-latency")!.backgroundColor).toBe("#0000009e");
+  expect(screen).toContain("↑");
+  expect(screen).toContain("↓");
+});
+
+/// `14:20` → `14:50`: the middle tick is exactly half an hour after the first,
+/// stated as a clock so the test does not have to reconstruct a Date.
+function halfHourAfter(label: string): string {
+  const match = label.match(/^(\d{2}):(\d{2})$/);
+  if (match === null) return "";
+  const minutes = Number(match[1]) * 60 + Number(match[2]) + 30;
+  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
+  return `${pad(Math.floor((minutes / 60) % 24))}:${pad(minutes % 60)}`;
+}

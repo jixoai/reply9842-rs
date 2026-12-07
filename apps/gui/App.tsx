@@ -5,16 +5,21 @@ import { Tab, Tabs } from "nsh/base";
 import { Listener } from "reply9842-native";
 import {
   axisTicks,
+  axisTickYs,
   bucketsWithVolume,
+  bucketLatencyMs,
   bucketSeries,
   clockOf,
   emptyChartNote,
+  emptyTrafficNote,
   encodingTone,
   formatBytes,
   formatMs,
   formatRate,
   grouped,
   latencyHasGaps,
+  latencyPeakLabel,
+  latencyReadings,
   NO_TOTALS,
   overheadBytes,
   pairText,
@@ -25,15 +30,24 @@ import {
   savedShare,
   savingsHeadline,
   shortPath,
-  type LatencyPoint,
-  type RecordView,
-  type Totals,
-  type VolumeBucket,
-  type VolumeGeometry,
+  timeAxisTicks,
+  trafficBarSegments,
+  trafficGeometry,
+  trafficLatencySummary,
+  trafficPeak,
+  trafficSummary,
+  volumeBarSegments,
   volumeGeometry,
   volumePeak,
-  volumeReadings,
-  volumeSummary,
+  volumeSummaryWithPeak,
+  type LatencyPoint,
+  type RecordView,
+  type TimeTick,
+  type Totals,
+  type TrafficColumn,
+  type VolumeBucket,
+  type VolumeColumn,
+  type VolumeGeometry,
 } from "./ledger";
 
 /// # What this screen is about
@@ -700,45 +714,232 @@ function SavedCard(props: { scale: () => Scale; onScale: (id: string) => void })
 }
 
 // ---------------------------------------------------------------------------
-// ①b 上行体积对比 — the shape of what the headline totalled
+// ①b 两张图：上行体积对比 + 流量与延迟（Go 版的双图表）
 // ---------------------------------------------------------------------------
+//
+// # 为什么是两张，而不是一张塞两种量纲
+//
+// Owner 的决定：「沿用 mygo 版本的设计。双图表。」Go 版的 `panelPane`
+// (`cmd/gui/view.go:344-345`) 把两张卡上下叠着，各自回答一个问题：
+//
+//   卡 1「上行体积对比」——省了多少：柱高是原始明文体积，蓝=实发、绿=省下。
+//                          这是本产品的卖点。
+//   卡 2「流量与延迟」  ——现在顺不顺：柱高是隧道流量（上行+下行两层），
+//                          琥珀线是平均延迟。卡 1 完全看不见这些维度。
+//
+// 上一轮把两者塞进一张图：柱讲「省下」、线讲「延迟」，共用一套 y 轴却没有
+// 第二个刻度，读者看到柱子不知道是总量还是省下量，看到线不知道它压在柱子上
+// 哪一段。拆成两张之后，每张图只有一种柱、一种量纲归属，线只出现在它自己
+// 那张图里。
+//
+// # 两张图都做了什么来「变清晰」
+//
+// 1. 横轴给真实时钟（`timeAxisTicks`）：起点/中点/终点三个 `HH:MM`，不是
+//    「60 分前 / 现在」——后者要读者在脑子里做减法。
+// 2. 标题下一行口径说明（`ChartCaption`）：一句话写清柱高是什么、颜色是什么、
+//    线是什么量纲。用用户语言，不写 `up_raw`。
+// 3. 延迟刻度单独标（卡 2 右上角 `延迟峰值 N ms`，画在图内），因为一张图两种
+//    量纲必须各自标刻度。
+// 4. 图下一行摘要点名最高柱是哪两分钟（`最高柱 14:24–14:26`），补上 hover 的
+//    缺席。
+//
+// # 为什么是 Canvas 而不是堆叠 View
+//
+// 柱的两段必须是一条连续轮廓：整根画圆角再覆盖底段，接缝是形状内部的一条直
+// 边，外轮廓两端仍是圆角（Go 的 `pt.Fill(..., min(2, bw/2))`）。折线要真斜线
+// （`lineTo`），任何轴向对齐的 View 都给不出。几何全部算在 `ledger.ts`，所以
+// 能单测。
 
-/// The chart card the Owner asked for: "go 版本的那种图表都没了？".
+/// A card's deck: the title line, then one sentence stating what the columns
+/// and colours mean.
+///
+/// The Owner's first clarity complaint was "有柱子但不知道每根代表哪段时间、
+/// 柱高是总量还是省下量". The title alone cannot answer either. This caption is
+/// the answer, in user language (`柱高 = 该时段上行明文体积（字节）`), and it
+/// never names a field like `up_raw`: a reader should not need the kernel's
+/// vocabulary to read the screen.
+function ChartCaption(props: { children?: unknown; testID?: string }) {
+  return (
+    <Text
+      testID={props.testID}
+      class="text-muted-foreground"
+      style={{ fontSize: 11, lineHeight: 15, letterSpacing: 0.1, marginBottom: 6 }}
+    >
+      {props.children as never}
+    </Text>
+  );
+}
+
+/// The time axis under a plot: the window's start, middle and end as real
+/// clocks, at 11px.
+///
+/// The labels are `View`s, not canvas text, for two reasons: `nsh test` and
+/// accessibility must be able to read them (a render test asserts the times
+/// exist), and a canvas cannot draw text that survives a window resize without
+/// re-running `draw`.
+///
+/// The width of the byte-tick gutter both plots reserve on their left.
+///
+/// One constant, not two copies: the two cards stack in one column, and if
+/// their gutters differed by even a few points their columns would not line up
+/// on one x — which is what makes two charts read as one instrument.
+const PLOT_AXIS_WIDTH = 86;
+/// The gap between that gutter and the plot.
+const PLOT_GAP = 6;
+
+/// The time axis under a plot: the window's start, middle and end as real
+/// clocks, at 11px.
+///
+/// The labels are `View`s, not canvas text, for two reasons: `nsh test` and
+/// accessibility must be able to read them (a render test asserts the times
+/// exist), and a canvas cannot draw text that survives a window resize without
+/// re-running `draw`.
+///
+/// The row is inset by the same gutter the canvas sits beside (`gutter`), so
+/// the first clock starts exactly under the plot's left edge and the last ends
+/// exactly under its right edge: `0%` of the remaining width is the first slot's
+/// left edge, `100%` the last slot's right edge. Without the inset the clocks
+/// would hang under the byte labels and no label would sit above its column.
+/// `translate` with a percentage moves the middle label by its **own** width,
+/// which centres it without measuring it.
+function TimeAxis(props: { buckets: VolumeBucket[]; testID?: string; gutter?: number }) {
+  const ticks = timeAxisTicks(props.buckets);
+  return (
+    <View testID={props.testID} class="flex-row" style={{ marginTop: 2 }}>
+      <View style={{ width: props.gutter ?? PLOT_AXIS_WIDTH }} />
+      <View style={{ flex: 1, position: "relative", height: 16 }}>
+        <Each of={ticks} key="index">
+          {(tick: () => TimeTick) => (
+            <Text
+              class="text-muted-foreground"
+              style={{
+                position: "absolute",
+                left: tick().align === "right" ? undefined : `${tick().frac * 100}%`,
+                right: tick().align === "right" ? 0 : undefined,
+                translate: tick().align === "center" ? ["-50%", 0] : undefined,
+                fontSize: 11,
+                lineHeight: 16,
+                fontVariant: ["tabular-nums"],
+                letterSpacing: 0.1,
+              }}
+            >
+              {tick().label}
+            </Text>
+          )}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+/// The legend swatch: a drawn rounded square in a series colour.
+///
+/// Drawn, not `■`: a font without the glyph renders a tofu box, while a 7×7
+/// view is the same in any font. The colour is the theme's own series token,
+/// the same fill the canvas paints, so the legend cannot drift from the bars.
+function LegendSwatch(props: { color: string; label: string; testID?: string }) {
+  return (
+    <View class="flex-row items-center" style={{ gap: 4 }}>
+      <View
+        testID={props.testID}
+        style={{
+          width: 7,
+          height: 7,
+          borderRadius: 1.5,
+          backgroundColor: props.color,
+        }}
+      />
+      <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+/// The latency key: a short line with its dark halo, not a square.
+///
+/// Two square keys beside one line key would read as three kinds of column.
+/// The key's core thickness is the plot's own line width, so the legend shows
+/// the weight a reader will look for in the plot; the halo around it is the
+/// same dark understudy the plot paints, which is how "this bright line sits
+/// on top of the bars" reads at legend size too.
+function LegendLine(props: { label: string; testID?: string }) {
+  return (
+    <View class="flex-row items-center" style={{ gap: 4 }}>
+      <View
+        testID={props.testID}
+        style={{
+          width: 13,
+          height: LATENCY_HALO,
+          borderRadius: LATENCY_HALO / 2,
+          backgroundColor: token("latency-halo"),
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <View
+          style={{
+            width: 13,
+            height: LATENCY_WIDTH,
+            borderRadius: LATENCY_WIDTH / 2,
+            backgroundColor: token("latency"),
+          }}
+        />
+      </View>
+      <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+/// The latency line's weight, 2pt as the Go `latencyLineWidth`.
+///
+/// 2.0 rather than 1.4: a 1.4 line antialiases into a faint ghost on the glass
+/// card, and at 2px with round caps even a sparse line reads as a line.
+const LATENCY_WIDTH = 2;
+/// The line's dark understudy: 2pt wider, 1pt of ink on each side
+/// (Go's `latencyHaloWidth = latencyLineWidth + 2`).
+const LATENCY_HALO = LATENCY_WIDTH + 2;
+/// A lone sample's dot **radius**: 3pt.
+///
+/// Bigger than the line (2pt) so one sample reads as a measured point, and
+/// bigger than a break endpoint (2pt) so the two marks are different marks:
+/// "a sample happened here" is a 6pt dot, "the line stops here" is a 4pt one.
+/// Drawn with its own halo, or a single bright dot on a dark bare area reads as
+/// a dust speck.
+const LATENCY_DOT_RADIUS = 3;
+/// A break endpoint's radius: 2pt.
+///
+/// Half of a lone sample's, so a dense stretch of samples and the two ends of a
+/// hole cannot be confused with each other. The mark says only "no sample in the
+/// slot next to this one" — it carries no reading of its own.
+const LATENCY_BREAK_RADIUS = 2;
+
+/// The volume card: one column per slot, split into sent (blue) and saved
+/// (green), with real clock labels and a caption stating the measure.
 ///
 /// # What it answers
 ///
 /// The hero above gives one number for the whole window. This card gives the
-/// **shape** of that number: one column per time slot, each column split into
-/// the bytes that went on the wire (blue, at the bottom) and the bytes the
-/// tunnel saved (green, on top). The green segment's share of the column *is*
-/// the saving, so a reader can see at a glance which slots carried traffic and
-/// how much of each was avoided — without decoding a percentage.
+/// **shape** of that number: which two minutes carried traffic, and how much
+/// of each column the tunnel avoided. The green share of a column *is* the
+/// saving on that slot.
 ///
 /// # Where the numbers come from (and where they do not)
 ///
-/// The Go panel plots `stats.Agg.Series`, a 30-bucket series the collector
-/// accumulates on the server side. This side has no such series: the only
-/// history is the 50-entry `RecordView` ring, and each record carries its own
-/// `timeMs`. So the slots are cut from that ring by the records' own stamps
-/// (`bucketSeries` in `ledger.ts`), newest last. Nothing is interpolated:
-/// a slot with no record is a zero slot and draws no column.
+/// The Go panel plots `stats.Agg.Series`, a series the collector accumulates
+/// server-side. This side has no such series: the only history is the 50-entry
+/// `RecordView` ring, and each record carries its own `timeMs`. So the slots
+/// are cut from that ring by the records' own stamps (`bucketSeries`), newest
+/// last, and a slot with no record draws no column. Nothing is interpolated.
 ///
-/// # Why a Canvas rather than stacked `View`s
+/// # This card has no latency line
 ///
-/// Both work, but a column's two segments have to be **one rounded shape**:
-/// with two `View`s the seam between green and blue is two straight edges, and
-/// the column's top corner belongs to the green segment only. Painting the
-/// whole column rounded in green and then the wire part over it in blue gives
-/// one continuous outline, which is what the Go `pt.Fill(..., min(2, bw/2))`
-/// draws. Also, the latency line needs real slanted segments
-/// (`lineTo`), which no stack of axis-aligned `View`s can produce. The geometry
-/// is computed in `ledger.ts`, not in `draw`, so it is unit-testable.
-///
-/// # The empty state
-///
-/// No bars means no plot frame: an empty coordinate system reads as "the chart
-/// broke", while "启动代理后…" is an accurate instruction. The note is chosen
-/// from what the data actually is (`emptyChartNote`), never a blanket phrase.
+/// It used to. The line belongs to the second card (the Go panel's
+/// `trafficCard` owns the latency reading); drawing it here made two
+/// quantities share one scale with only one set of ticks. Removing it is what
+/// makes each column's height mean exactly one thing.
 function VolumeCard() {
   // One instant, one bucketing: the header, the bars and the caption must
   // describe the same hour. Reading `Date.now()` in three places would let a
@@ -749,49 +950,50 @@ function VolumeCard() {
         const now = Date.now();
         const buckets = bucketSeries(records(), now);
         const bars = bucketsWithVolume(buckets).length > 0;
-        const gaps = latencyHasGaps(buckets);
         return (
           <>
-            <View class="flex-row items-center" style={{ marginBottom: 8, gap: 8 }}>
+            <View class="flex-row items-center" style={{ marginBottom: 2, gap: 8 }}>
               <Caption strong>上行体积对比</Caption>
               <View class="flex-1" />
               {/* The legend only with bars to explain: `■ 省下 ■ 实际发送` in
-                  an empty card explains a thing that is not there. */}
-              {bars ? <VolumeLegend gaps={gaps} /> : null}
-              {/* The window is stated once, always: it is what the tick labels
-                  and the caption below both refer to. */}
-              <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-                {bars ? "最近 1 小时 · 每格 2 分钟" : "最近 1 小时"}
-              </Text>
+                  an empty card explains marks that are not there. */}
+              {bars ? (
+                <View class="flex-row items-center" style={{ gap: 10 }}>
+                  <LegendSwatch
+                    testID="legend-saved"
+                    color={token("down-bar")}
+                    label="省下"
+                  />
+                  <LegendSwatch
+                    testID="legend-wire"
+                    color={token("up-bar")}
+                    label="实际发送"
+                  />
+                </View>
+              ) : null}
             </View>
+
+            {/* The deck: what the height and the two colours are. Always
+                shown, empty or not — a reader arriving before the first
+                request still learns what the card will show. */}
+            <ChartCaption testID="caption-volume">
+              每格 2 分钟 · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发
+            </ChartCaption>
 
             {bars ? (
               <>
                 <VolumePlot buckets={buckets} />
-                {/* Two readings under the plot, the Go card's two summary
-                    lines: the window's own totals, then the latency reading
-                    and what the breaks in the line mean. */}
+                <TimeAxis buckets={buckets} testID="axis-volume" />
                 <Text
                   class="text-muted-foreground"
                   style={{
                     fontSize: 10.5,
-                    marginTop: 6,
+                    marginTop: 4,
                     fontVariant: ["tabular-nums"],
                     letterSpacing: 0.1,
                   }}
                 >
-                  {volumeSummary(buckets, records(), now)}
-                </Text>
-                <Text
-                  class="text-muted-foreground"
-                  style={{
-                    fontSize: 10.5,
-                    marginTop: 2,
-                    fontVariant: ["tabular-nums"],
-                    letterSpacing: 0.1,
-                  }}
-                >
-                  {latencyLine(buckets, gaps)}
+                  {volumeSummaryWithPeak(buckets, records(), now)}
                 </Text>
               </>
             ) : (
@@ -811,129 +1013,26 @@ function VolumeCard() {
   );
 }
 
-/// The line under the plot: the latency reading, and — only when the line
-/// really breaks — what a break means.
+/// The volume plot: the byte ticks in a gutter, and one Canvas for the
+/// columns and the baseline.
 ///
-/// `断点=无样本` is the Go card's wording, and it is in the same sentence as
-/// the reading for a reason: a line with a hole in it looks like a rendering
-/// failure unless the same place says "that hole is a missing sample".
-function latencyLine(buckets: VolumeBucket[], gaps: boolean): string {
-  const readings = volumeReadings(buckets);
-  const parts = [`延迟 均值 ${formatMs(readings.meanMs ?? 0)}`];
-  if (!(readings.meanMs !== null)) {
-    parts[0] = "延迟 —（窗口内没有测到隧道往返）";
-  }
-  if (gaps) parts.push("断点=无样本");
-  return parts.join(" · ");
-}
-
-/// `■ 省下` beside `■ 实际发送` and, when the latency line has holes, `■ 延迟`.
+/// The gutter is a fixed width (`axisWidth`), not a measured one: the labels
+/// are the peak's bytes, and a gutter that resized per frame would shift every
+/// bar sideways while the numbers change.
 ///
-/// The swatches are drawn views, not `■` characters: a font without the glyph
-/// renders a tofu box, while a 7×7 rounded view is the same in any font. The
-/// colours are the theme's own series tokens (`down-bar` / `up-bar` /
-/// `latency`), the same fills the canvas paints, so the legend cannot drift
-/// from the bars.
-///
-/// The latency key is a **line**, not a square, because the mark in the plot is
-/// a line: two square keys beside one line key would read as three kinds of
-/// column. It appears only when there are vertices to describe.
-function VolumeLegend(props: { gaps: boolean }) {
-  return (
-    <View class="flex-row items-center" style={{ gap: 10 }}>
-      <View class="flex-row items-center" style={{ gap: 4 }}>
-        <View
-          testID="legend-saved"
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 1.5,
-            backgroundColor: token("down-bar"),
-          }}
-        />
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          省下
-        </Text>
-      </View>
-      <View class="flex-row items-center" style={{ gap: 4 }}>
-        <View
-          testID="legend-wire"
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 1.5,
-            backgroundColor: token("up-bar"),
-          }}
-        />
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          实际发送
-        </Text>
-      </View>
-      <View class="flex-row items-center" style={{ gap: 4 }}>
-        <View
-          testID="legend-latency"
-          style={{
-            width: 11,
-            height: 2,
-            borderRadius: 1,
-            backgroundColor: token("latency"),
-          }}
-        />
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          延迟
-        </Text>
-      </View>
-      {props.gaps ? (
-        <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-          断点=无样本
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-/// The plot itself: the axis labels in a gutter, and one Canvas for the bars,
-/// the baseline and the latency line.
-///
-/// The gutter is a fixed width (`label` below), not a measured one: the labels
-/// are the peak's bytes (`axisTicks`), and a gutter that resized per frame would
-/// shift every bar sideways while the numbers change. 52pt holds `999 KB`.
+/// The gutter's top label says whose scale it is (`柱高峰值 1.2 MB`). Two
+/// cards print two gutters, and without the prefix they look like the same
+/// axis printed twice — which is precisely the misreading the split into two
+/// charts exists to prevent.
 function VolumePlot(props: { buckets: VolumeBucket[] }) {
   const plotHeight = 128;
-  const axisWidth = 52;
   const buckets = props.buckets;
-  const ticks = axisTicks(volumePeak(buckets));
-  const gaps = latencyHasGaps(buckets);
 
   return (
-    <View class="flex-row" style={{ gap: 6 }}>
+    <View class="flex-row" style={{ gap: PLOT_GAP }}>
       {/* The three byte labels, top / half / 0, positioned at the plot's own
           scale: a label placed by layout cannot land on the scale's y. */}
-      <View style={{ width: axisWidth, height: plotHeight, position: "relative" }}>
-        {(() => {
-          const geometry = volumeGeometry(buckets, 1, plotHeight);
-          // The same y the canvas uses, from the same function.
-          return ticks.map((label, index) => {
-            const frac = index === ticks.length - 1 ? 0 : 1 - index / (ticks.length - 1);
-            const y = plotY(frac, geometry.top, geometry.base);
-            return (
-              <Text
-                class="text-muted-foreground"
-                style={{
-                  position: "absolute",
-                  top: y - 7,
-                  right: 0,
-                  fontSize: 9,
-                  lineHeight: 14,
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {label}
-              </Text>
-            );
-          });
-        })()}
-      </View>
+      <ByteAxis ticks={axisTicks(volumePeak(buckets))} plotHeight={plotHeight} />
 
       <View style={{ flex: 1, height: plotHeight }}>
         <Canvas
@@ -948,25 +1047,58 @@ function VolumePlot(props: { buckets: VolumeBucket[] }) {
   );
 }
 
-/// Paints a laid-out plot: baseline, stacked columns, then the latency line.
+/// The byte gutter both plots share: the three labels at the plot's own
+/// y positions, in a fixed-width column.
 ///
-/// # The order, and why
+/// The width is fixed (86pt), not measured: the labels are the peak's bytes,
+/// and a gutter that resized per frame would shift every bar sideways while
+/// the numbers change. The column is deliberately **not** part of the canvas:
+/// a label placed by flex layout lands on a layout y, not on the scale's y, so
+/// each label is absolutely positioned at `plotY` of its fraction — the same
+/// conversion entry the columns and the line use.
 ///
-///  1. the baseline hairline (1px, no grid);
-///  2. bars — all of them, so the latency line crosses **over** the columns
-///     rather than being cut open by a later column;
-///  3. the latency halo (`LATENCY_HALO`), all runs;
-///  4. the latency line (`token("latency")`), all runs.
+/// The top label carries the prefix that says whose scale it is
+/// (`柱高峰值 1.2 MB`). Two cards print two gutters; without the prefix they
+/// look like one axis printed twice.
+function ByteAxis(props: { ticks: string[]; plotHeight: number }) {
+  // The three tick y's come from the shared frame math (`axisTickYs`), the
+  // same `plotY` the canvas uses: a label placed by flex layout would land on
+  // a layout y, not on the scale's y.
+  const ys = axisTickYs(props.plotHeight);
+  return (
+    <View
+      style={{ width: PLOT_AXIS_WIDTH, height: props.plotHeight, position: "relative" }}
+    >
+      <Each of={props.ticks} key="index">
+        {(label: () => string, index: () => number) => (
+          <Text
+            class="text-muted-foreground"
+            style={{
+              position: "absolute",
+              top: ys[index()] - 7,
+              right: 0,
+              fontSize: 9.5,
+              lineHeight: 14,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {index() === 0 ? `柱高峰值 ${label()}` : label()}
+          </Text>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/// Paints a laid-out volume plot: baseline, then the stacked columns.
 ///
-/// Painting halo-then-line for every run in one pass each (not halo+line per
-/// run) is the Go comment's point: per-run pairs let a later halo cover an
-/// earlier line's end. The halo exists because a 2pt amber line straight
-/// through a blue column body cuts it in two, and that reads as a rendering
-/// fault; a dark ring makes it read as a line **over** the bars.
+/// The order, and why: the baseline hairline first, then every column. This
+/// card draws no line (the second card owns the latency reading), so there is
+/// no occlusion to manage between marks.
 ///
-/// A single-point run is a dot, not a segment: `lineTo` from a point to itself
-/// draws nothing, and absent a dot the reading "one sample happened here"
-/// would be lost.
+/// Each column is painted green first (the whole column, rounded) and then
+/// blue over its bottom: the seam between the two is one straight edge inside
+/// the shape, and the outline stays rounded at both ends.
 function paintVolume(
   cx: CanvasRenderingContext2D,
   width: number,
@@ -979,68 +1111,344 @@ function paintVolume(
   cx.fillStyle = token("border");
   cx.fillRect(0, geometry.base, width, 1);
 
-  // Columns. Green first (the whole column, rounded), then blue over the
-  // bottom: the seam between the two is one straight edge inside the shape,
-  // and the outline stays rounded at both ends.
   for (const column of geometry.columns) {
-    if (column.saved > 0) {
-      cx.fillStyle = token("down-bar");
-      cx.beginPath();
-      cx.roundRect(column.x, geometry.base - column.bar, column.width, column.bar, 2);
-      cx.fill();
-    }
-    if (column.wire > 0) {
-      cx.fillStyle = token("up-bar");
-      cx.beginPath();
-      cx.roundRect(
-        column.x,
-        geometry.base - column.wire,
-        column.width,
-        column.wire,
-        Math.min(2, column.width / 2),
-      );
-      cx.fill();
-    }
+    paintVolumeColumn(cx, column, geometry.base);
+  }
+}
+
+/// One stacked column: the saved segment rounded as the whole shape, the wire
+/// segment laid over its bottom.
+function paintVolumeColumn(
+  cx: CanvasRenderingContext2D,
+  column: VolumeColumn,
+  base: number,
+): void {
+  if (column.saved > 0) {
+    cx.fillStyle = token("down-bar");
+    cx.beginPath();
+    cx.roundRect(column.x, base - column.bar, column.width, column.bar, 2);
+    cx.fill();
+  }
+  if (column.wire > 0) {
+    cx.fillStyle = token("up-bar");
+    cx.beginPath();
+    cx.roundRect(
+      column.x,
+      base - column.wire,
+      column.width,
+      column.wire,
+      Math.min(2, column.width / 2),
+    );
+    cx.fill();
+  }
+}
+
+/// The traffic card: tunnel bytes in both directions as one stacked column,
+/// and the average latency as a line on its own scale.
+///
+/// # What it answers that the card above cannot
+///
+/// The volume card answers "how much of the upload was saved". It cannot show
+/// "is it flowing right now": a connection at 99.9% compression may still be
+/// crawling. This card's columns are `upWire + downWire` — the tunnel's whole
+/// traffic through that slot, not the plaintext — and its line is the mean
+/// round trip of the requests sampled in that slot.
+///
+/// # Two quantities, one drawing area, two printed scales
+///
+/// The columns are normalised on the window's largest slot (`trafficPeak`);
+/// the line on the window's worst sampled mean (`latencyPeakMs`). Both scales
+/// are printed where they apply — the byte peak in the left gutter, the
+/// latency peak inside the plot's top right corner — because a line's height
+/// against an unlabelled second scale means nothing.
+///
+/// # The line is painted last, over a dark halo
+///
+/// Order: columns, then the halo, then the amber line. The halo is a solid
+/// dark stroke 2pt wider than the line, so where the line crosses a column it
+/// reads as a line **over** the bars rather than the column being cut in two.
+/// Painting the halo and the line in two passes (all haloes, then all lines)
+/// keeps a later run's halo from covering an earlier run's line end.
+function TrafficCard() {
+  return (
+    <Card>
+      {(() => {
+        const now = Date.now();
+        const buckets = bucketSeries(records(), now);
+        const columns = buckets.filter(
+          (bucket) => bucket.upWire + bucket.downWire > 0,
+        ).length;
+        const gaps = latencyHasGaps(buckets);
+        return (
+          <>
+            <View class="flex-row items-center" style={{ marginBottom: 2, gap: 8 }}>
+              <Caption strong>流量与延迟</Caption>
+              <View class="flex-1" />
+              {columns > 0 ? (
+                <View class="flex-row items-center" style={{ gap: 10 }}>
+                  <LegendSwatch testID="legend-up" color={token("up-bar")} label="上行" />
+                  <LegendSwatch
+                    testID="legend-down"
+                    color={token("down-bar")}
+                    label="下行"
+                  />
+                  <LegendLine testID="legend-latency" label="延迟（毫秒，右侧刻度）" />
+                  {gaps ? (
+                    <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+                      断点=无样本
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+
+            <ChartCaption testID="caption-traffic">
+              每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）
+            </ChartCaption>
+
+            {columns > 0 ? (
+              <>
+                <TrafficPlot buckets={buckets} />
+                <TimeAxis buckets={buckets} testID="axis-traffic" />
+                <Text
+                  class="text-muted-foreground"
+                  style={{
+                    fontSize: 10.5,
+                    marginTop: 4,
+                    fontVariant: ["tabular-nums"],
+                    letterSpacing: 0.1,
+                  }}
+                >
+                  {trafficSummary(buckets)}
+                </Text>
+                <Text
+                  class="text-muted-foreground"
+                  style={{
+                    fontSize: 10.5,
+                    marginTop: 2,
+                    fontVariant: ["tabular-nums"],
+                    letterSpacing: 0.1,
+                  }}
+                >
+                  {trafficLatencySummary(buckets, gaps)}
+                </Text>
+              </>
+            ) : (
+              <View
+                testID="traffic-empty"
+                style={{ minHeight: 132, alignItems: "center", justifyContent: "center" }}
+              >
+                <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
+                  {emptyTrafficNote(records(), now)}
+                </Text>
+              </View>
+            )}
+          </>
+        );
+      })()}
+    </Card>
+  );
+}
+
+/// The traffic plot: the byte ticks in a gutter, one Canvas for the columns,
+/// the latency halo and the latency line, and the latency scale printed above
+/// that Canvas.
+///
+/// The latency label is a `View`, not canvas text: it must be readable to
+/// `nsh test` and to accessibility, and it is a layout fact (top right of the
+/// plot), not a computed y.
+function TrafficPlot(props: { buckets: VolumeBucket[] }) {
+  const plotHeight = 128;
+  const buckets = props.buckets;
+  const readings = latencyReadings(buckets);
+
+  return (
+    <View class="flex-row" style={{ gap: PLOT_GAP }}>
+      <ByteAxis ticks={axisTicks(trafficPeak(buckets))} plotHeight={plotHeight} />
+
+      <View style={{ flex: 1 }}>
+        {/* The latency scale sits **above** the canvas, not over it. Its first
+            version floated inside the plot's top right corner, which is exactly
+            where a peak column's top and the peak latency vertex land — the
+            plate then covered the very mark it describes (measured in the real
+            screenshot: the line's highest vertex was hidden behind the label).
+            A row of its own can cover nothing. */}
+        <View class="flex-row items-center" style={{ height: 16 }}>
+          <View class="flex-1" />
+          <LatencyScale peak={readings.peak} />
+        </View>
+        <View style={{ height: plotHeight, position: "relative" }}>
+          <Canvas
+            style={{ flex: 1 }}
+            draw={(cx, size) => {
+              const geometry = trafficGeometry(buckets, size.width, size.height);
+              paintTraffic(cx, size.width, size.height, geometry);
+            }}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/// The latency scale's plate: the amber number **on a dark plate**.
+///
+/// The plate is the same dark ink the line's halo uses, so the two read as one
+/// instrument: a bright mark on a dark understudy. It is a plate rather than
+/// bare text because the label is amber on the card's translucent background,
+/// where the contrast alone is marginal.
+function LatencyScale(props: { peak: number | null }) {
+  return (
+    <View
+      style={{
+        paddingHorizontal: 5,
+        borderRadius: 4,
+        backgroundColor: token("latency-halo"),
+      }}
+    >
+      <Text
+        testID="axis-latency"
+        style={{
+          fontSize: 10,
+          lineHeight: 14,
+          fontVariant: ["tabular-nums"],
+          color: token("latency"),
+        }}
+      >
+        {latencyPeakLabel(props.peak)}
+      </Text>
+    </View>
+  );
+}
+
+/// Paints a laid-out traffic plot.
+///
+/// The order, and why it cannot change:
+///
+///  1. the baseline hairline;
+///  2. **all** columns — green (down) as the whole rounded outline, blue (up)
+///     over its bottom. A column is one rounded shape painted twice, so the
+///     two directions share an edge instead of stacking two rounded boxes;
+///  3. the latency halo: every break endpoint's disc, every run, every lone
+///     sample's disc, all in the dark understudy;
+///  4. the latency line, in the same order in the amber.
+///
+/// Painting the columns first is what lets the line read as **over** the bars;
+/// painting halo-then-line for every run in one pass each (not halo+line per
+/// run) is the Go comment's point: per-run pairs let a later halo cover an
+/// earlier line's end.
+///
+/// Break endpoints are painted **before** the segments in both passes, so a
+/// segment's round cap lands on the endpoint's disc instead of beside it: the
+/// disc is the same ink, so the join is invisible where they overlap and the
+/// disc stands alone where the line stops.
+function paintTraffic(
+  cx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  geometry: {
+    base: number;
+    columns: TrafficColumn[];
+    latencyRuns: LatencyPoint[][];
+    latencyDots: LatencyPoint[];
+    latencyBreakDots: LatencyPoint[];
+  },
+): void {
+  cx.clearRect(0, 0, width, height);
+
+  // Baseline: the 0 B line. One hairline, no grid.
+  cx.fillStyle = token("border");
+  cx.fillRect(0, geometry.base, width, 1);
+
+  for (const column of geometry.columns) {
+    paintTrafficColumn(cx, column, geometry.base);
   }
 
   // The latency line: a dark halo pass, then the amber pass.
   cx.lineWidth = LATENCY_HALO;
-  cx.strokeStyle = token("background");
+  cx.strokeStyle = token("latency-halo");
+  for (const point of geometry.latencyBreakDots) {
+    paintDisc(cx, point, LATENCY_BREAK_RADIUS + 1, token("latency-halo"));
+  }
   for (const run of geometry.latencyRuns) strokePolyline(cx, run);
-  for (const point of geometry.latencyDots) paintDot(cx, point, LATENCY_HALO, token("background"));
+  for (const point of geometry.latencyDots) {
+    paintDisc(cx, point, LATENCY_DOT_RADIUS + 1, token("latency-halo"));
+  }
 
   cx.lineWidth = LATENCY_WIDTH;
   cx.strokeStyle = token("latency");
+  for (const point of geometry.latencyBreakDots) {
+    paintDisc(cx, point, LATENCY_BREAK_RADIUS, token("latency"));
+  }
   for (const run of geometry.latencyRuns) strokePolyline(cx, run);
-  for (const point of geometry.latencyDots) paintDot(cx, point, LATENCY_WIDTH + 2, token("latency"));
+  for (const point of geometry.latencyDots) {
+    paintDisc(cx, point, LATENCY_DOT_RADIUS, token("latency"));
+  }
 }
 
-/// `latencyLineWidth` from the Go panel: 2pt, because 1.4 antialiases into a
-/// faint ghost on the glass card.
-const LATENCY_WIDTH = 2;
-/// The line's dark understudy, 2pt wider on each side (Go's `latencyHaloWidth`).
-const LATENCY_HALO = LATENCY_WIDTH + 2;
+/// One traffic column: green (down) as the whole rounded outline, blue (up)
+/// over its bottom.
+///
+/// The traffic card's layers are up (bottom) and down (top) — the opposite
+/// order of the volume card's wire/saved, because the two cards plot
+/// different quantities: "green = saved" belongs to the card above, and this
+/// one's caption says so in words rather than relying on a reader noticing the
+/// difference.
+function paintTrafficColumn(
+  cx: CanvasRenderingContext2D,
+  column: TrafficColumn,
+  base: number,
+): void {
+  if (column.down > 0) {
+    cx.fillStyle = token("down-bar");
+    cx.beginPath();
+    cx.roundRect(column.x, base - column.bar, column.width, column.bar, 2);
+    cx.fill();
+  }
+  if (column.up > 0) {
+    cx.fillStyle = token("up-bar");
+    cx.beginPath();
+    cx.roundRect(
+      column.x,
+      base - column.up,
+      column.width,
+      column.up,
+      Math.min(2, column.width / 2),
+    );
+    cx.fill();
+  }
+}
 
 /// One run of latency vertices as a real polyline: `lineTo`, round caps and
 /// joins, so a slanted segment stays slanted.
+///
+/// A run of one vertex paints nothing (`lineTo` from a point to itself draws
+/// no ink); the walker returns those as `latencyDots` and they are painted as
+/// discs instead.
 function strokePolyline(cx: CanvasRenderingContext2D, run: LatencyPoint[]): void {
   if (run.length < 2) return;
+  cx.lineCap = "round";
+  cx.lineJoin = "round";
   cx.beginPath();
   cx.moveTo(run[0].x, run[0].y);
   for (let i = 1; i < run.length; i += 1) cx.lineTo(run[i].x, run[i].y);
   cx.stroke();
 }
 
-/// A lone sample: a filled circle of diameter `size`, centred on the vertex.
-function paintDot(
+/// A filled disc of `radius` at `point`, painted in `color`.
+///
+/// The colour is a parameter, not read from `cx.fillStyle`: the two passes use
+/// the same geometry with different inks, and a function that took the current
+/// style would make the second pass's disc silently inherit the first's.
+function paintDisc(
   cx: CanvasRenderingContext2D,
   point: LatencyPoint,
-  size: number,
+  radius: number,
   color: string,
 ): void {
   cx.fillStyle = color;
   cx.beginPath();
-  cx.arc(point.x, point.y, size / 2, 0, Math.PI * 2);
+  cx.arc(point.x, point.y, radius, 0, Math.PI * 2);
   cx.fill();
 }
 
@@ -1571,16 +1979,23 @@ function SettingsPane(props: { selected: () => string; onClose: () => void }) {
 }
 
 // ---------------------------------------------------------------------------
-// Panel: four blocks, top to bottom
+// Panel: five blocks, top to bottom
 // ---------------------------------------------------------------------------
 
-/// The panel: ① hero, ①b the volume chart, ② one status line, ③ the stream.
-/// Then, collapsed, 高级.
+/// The panel: ① hero, then the Go panel's two charts (①b volume, ①c traffic),
+/// ② one status line, ③ the stream. Then, collapsed, 高级.
 ///
-/// The chart is not the "dashboard" the first rewrite removed: it is the shape
-/// of the one figure the hero states, one column per time slot with the wire
-/// bytes blue and the saved bytes green. The route picker, health percentage,
-/// quality matrix and latency ranking are still absent.
+/// The two charts are not the "dashboard" the first rewrite removed: each is
+/// one question with one measure on its own scale — "how much was saved" and
+/// "is it flowing right now". The route picker, health percentage, quality
+/// matrix and latency ranking are still absent.
+///
+/// The charts sit directly under the hero because they are the evidence for
+/// its number; the status line and the stream follow, scrollable. Both charts
+/// keep their own plot height (128pt, plus caption, axis and summary): the
+/// whole panel is taller than 900pt, and squeezing the plots to fit one screen
+/// is exactly what made the previous single chart unreadable. If the Owner's
+/// window cuts something off, what scrolls is the stream — not the charts.
 function Panel(props: {
   scale: () => Scale;
   onScale: (id: string) => void;
@@ -1594,6 +2009,9 @@ function Panel(props: {
       </View>
       <View style={{ paddingHorizontal: 18 }}>
         <VolumeCard />
+      </View>
+      <View style={{ paddingHorizontal: 18 }}>
+        <TrafficCard />
       </View>
       <StatusLine />
       <View style={{ paddingHorizontal: 18 }}>

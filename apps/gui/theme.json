@@ -46,7 +46,9 @@
       "field-edge": "rgba(30, 30, 38, 0.12)",
       "success": "#2f9e44",
       "warning": "#e8590c",
-      "danger": "#e03131"
+      "danger": "#e03131",
+      "latency": "#9a6410",
+      "latency-halo": "rgba(255, 255, 255, 0.78)"
     },
 
     "dark": {
@@ -99,7 +101,8 @@
       "meter-fill": "rgba(251, 251, 251, 0.92)",
       "up-bar": "#4c9ef0",
       "down-bar": "#4ec38a",
-      "latency": "#e0a94a"
+      "latency": "#ffc857",
+      "latency-halo": "rgba(0, 0, 0, 0.62)"
     }
   }
 }

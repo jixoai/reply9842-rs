@@ -329,7 +329,23 @@ export const VOLUME_BUCKETS = 30;
 /// chart and the headline can never describe different spans.
 export const VOLUME_WINDOW_MS = 60 * 60 * 1000;
 
-/// One time slot of the volume chart: the real bytes that landed in it.
+/// One slot's width: 30 slots across the hour, i.e. two minutes each.
+///
+/// A slot is only meaningful to a reader if they can say **which** two
+/// minutes it is: the axis labels (`timeAxisTicks`) and the peak-column line
+/// (`peakSlotText`) both print `start → start + SLOT_MS` as real clocks, and
+/// they read the width from here so the printed spans cannot drift from the
+/// grid the buckets were cut on.
+export const VOLUME_SLOT_MS = VOLUME_WINDOW_MS / VOLUME_BUCKETS;
+
+/// One time slot of the chart: the real bytes that landed in it.
+///
+/// Two charts read this one series: the volume card plots `upRaw` (with
+/// `upWire` as its bottom layer) and the traffic card plots
+/// `upWire + downWire` (with those two as its layers). The bucket carries
+/// both because they are different questions about the same two minutes —
+/// "how much was saved" and "how much moved" — and cutting the ring twice
+/// could let the two cards disagree about which requests fell in a slot.
 export type VolumeBucket = {
   /// Slot start, Unix ms (aligned to the bucket grid, not to a request).
   startMs: number;
@@ -340,6 +356,10 @@ export type VolumeBucket = {
   upRaw: number;
   /// Completed requests' tunnel bytes (encoding frames included).
   upWire: number;
+  /// Completed requests' tunnel bytes **coming back** — the response body as
+  /// the tunnel carried it. The traffic card's top layer; never added into
+  /// the volume card, which is about the upload only.
+  downWire: number;
   /// Completed requests' `msTotal` sum; `count` with a sample is what
   /// `hasLatencySample` reads.
   msTotal: number;
@@ -375,7 +395,7 @@ export function bucketSeries(records: RecordView[], now: number): VolumeBucket[]
   const buckets: VolumeBucket[] = [];
   // `width` divides a whole hour evenly (2,000 ms), so the grid and the hour
   // boundary line up exactly and no slot straddles the window's edge.
-  const width = VOLUME_WINDOW_MS / VOLUME_BUCKETS;
+  const width = VOLUME_SLOT_MS;
   // The end of the slot `now` is in, on the absolute grid: a slot is only
   // complete once its width has elapsed since the epoch multiple.
   const end = (Math.floor(now / width) + 1) * width;
@@ -386,6 +406,7 @@ export function bucketSeries(records: RecordView[], now: number): VolumeBucket[]
       count: 0,
       upRaw: 0,
       upWire: 0,
+      downWire: 0,
       msTotal: 0,
       msSamples: 0,
     });
@@ -406,6 +427,7 @@ export function bucketSeries(records: RecordView[], now: number): VolumeBucket[]
     if (!record.ok) continue;
     bucket.upRaw += record.upRaw;
     bucket.upWire += record.upWire;
+    bucket.downWire += record.downWire;
     if (record.msTotal > 0) {
       bucket.msTotal += record.msTotal;
       bucket.msSamples += 1;
@@ -525,6 +547,223 @@ export function volumeBarSegments(
   if (wireH > bar) wireH = bar;
 
   return { bar, wire: wireH, saved: bar - wireH };
+}
+
+// ---------------------------------------------------------------------------
+// 流量与延迟：第二张图（柱 = 上行 + 下行，线 = 本窗口的延迟）
+// ---------------------------------------------------------------------------
+
+/// The full-scale denominator of the traffic chart: the largest single slot's
+/// `upWire + downWire`, or 1 when there is none (never 0 — it is a divisor).
+///
+/// The Go `trafficPlot` (`view.go:699`) normalises by the **sum** of both
+/// directions for one reason: the two layers are stacked, so a slot's height
+/// has to mean "how much moved through this slot in both directions". Scaling
+/// up and down by separate peaks would let a slot with 1 KB up and 1 KB down
+/// draw taller than a slot with 40 KB up and no down.
+///
+/// Note this is a different denominator from the volume card's `upRaw`: the
+/// peak slot of one chart need not be the peak slot of the other. That is
+/// deliberate — each card answers its own question on its own full scale,
+/// and the axis ticks printed beside each card are that card's own.
+export function trafficPeak(buckets: VolumeBucket[]): number {
+  let peak = 1;
+  for (const bucket of buckets) {
+    const total = bucket.upWire + bucket.downWire;
+    if (total > peak) peak = total;
+  }
+  return peak;
+}
+
+/// One slot's tunnel bytes, both directions, added.
+export function bucketTrafficBytes(bucket: VolumeBucket): number {
+  return bucket.upWire + bucket.downWire;
+}
+
+/// A traffic column's two layers, in points.
+export type TrafficSegments = {
+  /// Total column height = this slot's `upWire + downWire` against the peak.
+  bar: number;
+  /// Blue, drawn from the baseline: request bytes written to the tunnel.
+  up: number;
+  /// Green, drawn on top: response bytes read from it.
+  down: number;
+};
+
+/// A traffic column's two layer heights, rule for rule the Go
+/// `trafficBarHeight` + the `trafficPlot` split (`view.go:699`):
+///
+/// ```text
+/// total  = upWire + downWire
+/// frac   = total / maxBytes
+/// bar    = frac * plotH                       // whole column
+/// up     = bar * upWire / total               // blue, bottom
+/// down   = bar - up                           // green, on top
+/// ```
+///
+/// # The clamps, and how they differ from the volume card's
+///
+/// The existence rule is the **same** one the Go panel shares between its two
+/// charts, because a small slot must not be treated differently on one card
+/// than on the other: a slot at or above `MIN_BAR_FRAC` of the peak but
+/// shorter than `MIN_BAR_PX` is lifted to `MIN_BAR_PX`; a slot under 1% keeps
+/// its true (possibly sub-pixel) height.
+///
+/// What differs is the layering. The volume card splits a fixed column into
+/// "what was sent" and "what was saved", and its clamps exist to keep the two
+/// **segments** visible (each ≥1px) at 99.9% compression. The traffic card's
+/// two layers are both real traffic, at comparable magnitudes, so no segment
+/// floor is needed — instead the split must be exact: `up + down` always
+/// equals `bar`, so a reader comparing the two colours is comparing the two
+/// directions and not a rounding artifact.
+///
+/// A column under 1px is returned as zeros rather than drawn: two sub-pixel
+/// rectangles land on one pixel row, the second drawn (green) covers the
+/// first (blue), and the column would read "all downlink" for a slot that was
+/// all uplink. Invisible is the honest option, exactly as on the volume card
+/// (rule 2 there).
+export function trafficBarSegments(
+  upWire: number,
+  downWire: number,
+  maxBytes: number,
+  plotH: number,
+): TrafficSegments {
+  const none: TrafficSegments = { bar: 0, up: 0, down: 0 };
+  const total = upWire + downWire;
+  if (!(total > 0) || !(maxBytes > 0) || !(plotH > 0)) return none;
+
+  const frac = total / maxBytes;
+  let bar = frac * plotH;
+  // The shared existence floor: real traffic above 1% of the peak gets 3px.
+  if (frac >= MIN_BAR_FRAC && bar < MIN_BAR_PX) bar = MIN_BAR_PX;
+  // Sub-pixel columns are not drawn at all (see the note above).
+  if (bar < MIN_WIRE_PX) return none;
+
+  let up = 0;
+  if (upWire > 0) {
+    up = (bar * upWire) / total;
+    // A layer that exists must be visible, or the column reads as one
+    // direction only. The floor is 1px, the same "existence" standard as the
+    // volume card's wire segment, and the other layer keeps the remainder.
+    if (up < MIN_WIRE_PX && downWire > 0) up = MIN_WIRE_PX;
+    if (up > bar) up = bar;
+  }
+  return { bar, up, down: bar - up };
+}
+
+/// The latency readings of the whole window, as the traffic card compares
+/// them: the last sampled slot, the worst slot, and the window's average —
+/// each `null` when nothing was sampled.
+///
+/// The Go `trafficSummary` (`view.go:886`) prints all three, and they answer
+/// three different questions: `current` is the latest slot with a sample
+/// ("how is it right now"), `peak` the worst slot in the window ("how bad did
+/// it get"), `mean` the window's average. Returning them together from one
+/// pass keeps the three numbers consistent with one another — computing a
+/// "current" from one traversal and a "peak" from another is how a line and a
+/// caption end up disagreeing.
+///
+/// A slot with requests but no measured round trip is not a sample
+/// (`hasLatencySample`), so it neither sets `current` nor moves `mean`: the
+/// average is over the samples, never over the requests.
+export type LatencyReadings = {
+  current: number | null;
+  peak: number | null;
+  mean: number | null;
+};
+
+export function latencyReadings(buckets: VolumeBucket[]): LatencyReadings {
+  let current: number | null = null;
+  let peak: number | null = null;
+  let msTotal = 0;
+  let msSamples = 0;
+  for (const bucket of buckets) {
+    if (!hasLatencySample(bucket)) continue;
+    const ms = bucket.msTotal / bucket.msSamples;
+    current = ms; // walks forward, so the last sampled slot wins
+    if (peak === null || ms > peak) peak = ms;
+    msTotal += bucket.msTotal;
+    msSamples += bucket.msSamples;
+  }
+  return {
+    current,
+    peak,
+    mean: msSamples > 0 ? msTotal / msSamples : null,
+  };
+}
+
+/// The latency scale's top label: `延迟峰值 180 ms`, or `延迟峰值 —`.
+///
+/// This label exists because the traffic plot **shares one drawing area
+/// between two quantities**. The left gutter labels the byte scale (the
+/// columns); the latency line is normalised on its own peak, so without a
+/// printed number a reader has no way to know what its height means. The Go
+/// panel put these readings only in the summary line below the plot; printing
+/// the peak at the top of the plot is what makes the line's scale readable
+/// *where the line is*.
+///
+/// `—` rather than `0 ms` with no sample: the scale has no top when nothing
+/// was measured, and `0 ms` would read as "instantaneous".
+export function latencyPeakLabel(peak: number | null): string {
+  return peak === null ? "延迟峰值 —" : `延迟峰值 ${formatMs(peak)}`;
+}
+
+/// The byte axis's top label, prefixed with which chart it belongs to:
+/// `柱高峰值 1.2 MB`.
+///
+/// Two cards, two byte axes, and each needs to say whose it is. Without the
+/// prefix a reader comparing the two cards' gutters sees the same shape twice
+/// and cannot tell the numbers describe different quantities (plaintext
+/// volume vs. tunnel traffic).
+export function trafficAxisLabel(peak: number): string {
+  const unit = byteUnit(peak);
+  return `柱高峰值 ${axisBytes(peak, unit)}`;
+}
+
+/// The traffic card's summary: `最近 1 小时 · ↑38 KB · ↓212 KB · 12 次请求`.
+///
+/// The Go `trafficSummary`'s first line, with the window named from the same
+/// constant the buckets were cut on. `↑`/`↓` rather than 上行/下行 in words:
+/// the legend right above already names the two colours, so four more
+/// characters here would only push the line toward an ellipsis at narrow
+/// widths.
+///
+/// Empty (no traffic at all) returns `null`: the card prints its empty state
+/// instead of an all-zero sentence.
+export function trafficSummary(buckets: VolumeBucket[]): string | null {
+  let up = 0;
+  let down = 0;
+  let requests = 0;
+  for (const bucket of buckets) {
+    up += bucket.upWire;
+    down += bucket.downWire;
+    requests += bucket.count;
+  }
+  if (requests === 0) return null;
+  return `最近 1 小时 · ↑${formatBytes(up)} · ↓${formatBytes(down)} · ${requests} 次请求`;
+}
+
+/// The traffic card's second summary line: the three latency readings and the
+/// holes, if any.
+///
+/// `延迟 当前 58 ms / 峰值 180 ms / 均值 96 ms` — the Go wording, with one
+/// addition the Owner asked for: `（毫秒）` after the word 延迟, because the
+/// line shares a card with a byte axis and `58 ms` alone could be read as
+/// bytes by someone scanning quickly.
+export function trafficLatencySummary(buckets: VolumeBucket[], gaps: boolean): string {
+  const readings = latencyReadings(buckets);
+  if (readings.mean === null) {
+    const parts = ["延迟 —（窗口内没有测到隧道往返）"];
+    if (gaps) parts.push("断点=无样本");
+    return parts.join(" · ");
+  }
+  const parts = [
+    `延迟（毫秒）当前 ${formatMs(readings.current ?? 0)} / 峰值 ${formatMs(
+      readings.peak ?? 0,
+    )} / 均值 ${formatMs(readings.mean)}`,
+  ];
+  if (gaps) parts.push("断点=无样本");
+  return parts.join(" · ");
 }
 
 /// The axis labels of a byte plot: `[peak, half, "0"]`, both byte labels in
@@ -737,8 +976,193 @@ export type VolumeColumn = {
 /// One vertex of the latency line.
 export type LatencyPoint = { x: number; y: number };
 
-/// The plot's whole picture, in canvas points. Drawing reads only this, so
-/// every number a test asserts is the number the canvas paints.
+/// The horizontal and vertical frame both plots share: the y of the two
+/// scale ends, the slot width and the bar width.
+///
+/// The two cards sit one above the other with the same gutter and the same
+/// 30-slot grid, so their columns must line up on one x and their baselines on
+/// one y. Factoring the frame out of the per-card geometry is what makes that
+/// a structural fact instead of two copies of the same arithmetic.
+export type PlotFrame = {
+  /// The y of frac = 0 (Go's `plotScale.base`).
+  top: number;
+  /// `base - top`: the height a peak column gets.
+  base: number;
+  plotH: number;
+  /// The width of one bucket slot in points.
+  slot: number;
+  /// The column width in points (a slot less the gap).
+  barWidth: number;
+};
+
+/// The y of a fraction on the scale: 0 → baseline, 1 → top.
+///
+/// The single conversion entry, as in the Go `plotScale.y` — the bar tops,
+/// bar bottoms, latency vertices and axis labels all pass through it, so one
+/// fraction always lands on one point.
+export function plotY(frac: number, top: number, base: number): number {
+  const f = Math.min(1, Math.max(0, frac));
+  return base - f * (base - top);
+}
+
+/// The y of a byte axis's three ticks (top, half, baseline) in a plot of
+/// `height` points.
+///
+/// The axis labels are placed by layout, not by the canvas, so they need the
+/// same two scale ends the canvas uses without a bucket series to measure:
+/// the frame's `top` and `base` are functions of the height alone (the slot
+/// width does not move them). Passing the bucket count here would make the
+/// labels depend on a number they do not use — and would be the one place a
+/// bucket-count change could silently move the ticks.
+export function axisTickYs(height: number): number[] {
+  const frame = plotFrame(1, height, 1);
+  return [frame.top, plotY(0.5, frame.top, frame.base), frame.base];
+}
+
+/// The rules both plots follow, in the order they apply:
+///
+///  1. the scale spans `PLOT_TOP_INSET + PLOT_TOP_HEADROOM` to
+///     `height - 1 - PLOT_BOTTOM_INSET` (Go's `newPlotScale`);
+///  2. `slot = width / bucketCount` — the bucket grid is the **whole** series,
+///     empty slots included, so time is linear across the chart and a quiet
+///     hour does not stretch its few bars (Go's `series` is always 30 long);
+///  3. `barWidth = max(slot - BAR_GAP, 1)` — 1pt is the floor that keeps 30
+///     slots readable (Go's `bw := max(slot-gap, 1)`);
+///  4. latency vertices are at the **bucket centres** (`(i + 0.5) * slot`),
+///     which is the same x the bars are centred on — the Go bug this fixes was
+///     the line sitting on slot boundaries, half a slot left of its own bars.
+export function plotFrame(width: number, height: number, count: number): PlotFrame {
+  const plotH = Math.max(0, height - 1 - PLOT_BOTTOM_INSET - (PLOT_TOP_INSET + PLOT_TOP_HEADROOM));
+  const top = PLOT_TOP_INSET + PLOT_TOP_HEADROOM;
+  const base = top + plotH;
+  if (!(width > 0) || !(height > 0) || count <= 0) {
+    return { top, base, plotH, slot: 0, barWidth: 0 };
+  }
+  const slot = width / count;
+  return { top, base, plotH, slot, barWidth: Math.max(slot - BAR_GAP, 1) };
+}
+
+/// The latency line's whole picture: its normalised runs, its lone samples
+/// and the endpoints that touch a hole.
+///
+/// # The scale
+///
+/// The line is normalised on its own peak — the largest **sampled mean** in
+/// the window (`maxMs`) — not on the bytes peak. Two quantities of different
+/// units share one drawing area, and giving the line the bytes scale would
+/// make its height meaningless (180 ms against a 1.2 MB peak is a flat scratch
+/// on the baseline).
+///
+/// # Runs, dots, and breaks
+///
+/// A run is a maximal stretch of sampled slots: it breaks where a slot has no
+/// sample, so the line is never drawn across a hole (the Go `runs`). A run of
+/// one vertex cannot be a segment (`lineTo` from a point to itself paints
+/// nothing), so it becomes a dot (`dots`).
+///
+/// `breakDots` are the vertices **adjacent to a hole**, one on each side:
+/// a reader must be able to tell "the line stopped here because no request was
+/// sampled" from "the line happened not to be drawn that far". Without the
+/// dots a hole in a line reads as a rendering fault. Only holes *between* two
+/// runs produce them: there is no line before the first sample or after the
+/// last one to break (Go's `latencyHasGaps`).
+export type LatencyPath = {
+  /// The latency scale's top, in ms (1 when nothing was sampled).
+  maxMs: number;
+  runs: LatencyPoint[][];
+  dots: LatencyPoint[];
+  breakDots: LatencyPoint[];
+};
+
+/// Walks the buckets once into the latency path.
+///
+/// One traversal means one answer for the lines, the dots and the gap marks —
+/// three separate walks that each decide "is this a sample" is how a line and
+/// its caption drift apart.
+export function latencyPath(buckets: VolumeBucket[], frame: PlotFrame): LatencyPath {
+  const maxMs = latencyPeakMs(buckets);
+  const runs: LatencyPoint[][] = [];
+  const dots: LatencyPoint[] = [];
+  const breakDots: LatencyPoint[] = [];
+  const slot = frame.slot;
+
+  let run: LatencyPoint[] = [];
+  let runStart = -1;
+  /// The index of the last sampled slot in the previous run, or -1 before any
+  /// run. A run of one sets it too: `latencyHasGaps` counts a lone sample as a
+  /// sample, so a hole beside it is a break, and the two walks have to agree
+  /// on where one starts.
+  let previousEnd = -1;
+  const flush = (index: number) => {
+    if (run.length === 0) return;
+    const first = runStart;
+    const last = index - 1;
+    if (run.length === 1) {
+      dots.push(run[0]);
+    } else {
+      runs.push(run);
+    }
+    // A hole sits between this run and the previous one when the sample
+    // indices are not adjacent. The vertices on both sides of that hole are
+    // the break's endpoints — the line's own end and the line's own start.
+    // A lone sample on either side has a dot at exactly that vertex, so the
+    // break's disc lands on it: one mark saying both "a sample here" and
+    // "the line stops here", which is the truth for a one-sample run.
+    if (previousEnd >= 0 && first > previousEnd + 1) {
+      const before = buckets[previousEnd];
+      const after = buckets[first];
+      breakDots.push({
+        x: (previousEnd + 0.5) * slot,
+        y: plotY(
+          (before.msTotal / before.msSamples) / maxMs,
+          frame.top,
+          frame.base,
+        ),
+      });
+      breakDots.push({
+        x: (first + 0.5) * slot,
+        y: plotY(
+          (after.msTotal / after.msSamples) / maxMs,
+          frame.top,
+          frame.base,
+        ),
+      });
+    }
+    previousEnd = last;
+    run = [];
+    runStart = -1;
+  };
+
+  for (let i = 0; i < buckets.length; i += 1) {
+    const ms = bucketLatencyMs(buckets[i]);
+    if (ms === null) {
+      flush(i);
+      continue;
+    }
+    if (runStart < 0) runStart = i;
+    run.push({
+      x: (i + 0.5) * slot,
+      y: plotY(ms / maxMs, frame.top, frame.base),
+    });
+  }
+  flush(buckets.length);
+
+  return { maxMs, runs, dots, breakDots };
+}
+
+/// The latency scale's denominator: the largest sampled mean in the window,
+/// or 1 when nothing was sampled (never 0 — it is a divisor).
+export function latencyPeakMs(buckets: VolumeBucket[]): number {
+  let maxMs = 1;
+  for (const bucket of buckets) {
+    const ms = bucketLatencyMs(bucket);
+    if (ms !== null && ms > maxMs) maxMs = ms;
+  }
+  return maxMs;
+}
+
+/// The plot's columns, in canvas points. Drawing reads only this, so every
+/// number a test asserts is the number the canvas paints.
 export type VolumeGeometry = {
   /// The y of frac = 0 (Go's `plotScale.base`).
   base: number;
@@ -754,114 +1178,289 @@ export type VolumeGeometry = {
   /// The brim of each single-point run: the vertices that must be drawn as a
   /// dot instead of a segment (`StrokePolyline` skips a lone point).
   latencyDots: LatencyPoint[];
+  /// The endpoints that touch a hole, one on each side (`latencyPath`).
+  latencyBreakDots: LatencyPoint[];
   /// The y of the byte ticks (frac 1, 0.5, 0), for the label column.
   tickYs: number[];
 };
 
-/// The y of a fraction on the scale: 0 → baseline, 1 → top.
+/// Lays out a volume plot of `width` × `height` points from the bucket
+/// series: the frame, then one column per slot that carries `upRaw`.
 ///
-/// The single conversion entry, as in the Go `plotScale.y` — the bar tops,
-/// bar bottoms, latency vertices and axis labels all pass through it, so one
-/// fraction always lands on one point.
-export function plotY(frac: number, top: number, base: number): number {
-  const f = Math.min(1, Math.max(0, frac));
-  return base - f * (base - top);
-}
-
-/// Lays out a plot of `width` × `height` points from the bucket series.
-///
-/// The rules, in the order they apply:
-///
-///  1. the scale spans `PLOT_TOP_INSET + PLOT_TOP_HEADROOM` to
-///     `height - 1 - PLOT_BOTTOM_INSET` (Go's `newPlotScale`);
-///  2. `slot = width / bucketCount` — the bucket grid is the **whole** series,
-///     empty slots included, so time is linear across the chart and a quiet
-///     hour does not stretch its few bars (Go's `series` is always 30 long);
-///  3. `barWidth = max(slot - BAR_GAP, 1)` — 1pt is the floor that keeps 30
-///     slots readable (Go's `bw := max(slot-gap, 1)`);
-///  4. a bucket's column geometry is `volumeBarSegments` verbatim;
-///  5. latency vertices are at the **bucket centres** (`(i + 0.5) * slot`),
-///     which is the same x the bars are centred on — the Go bug this fixes was
-///     the line sitting on slot boundaries, half a slot left of its own bars;
-///  6. the peak of the byte scale is `volumePeak` (largest single-slot
-///     `upRaw`), and the latency scale is the largest sampled mean in the
-///     window, each normalised on its own.
+/// A bucket's column geometry is `volumeBarSegments` verbatim (the five
+/// clamps, each tested case for case); the latency fields come from the shared
+/// `latencyPath` walker, which the traffic card's geometry also uses. This
+/// card paints only the columns — Go's `chartCard` has no line, its second
+/// card owns the latency reading — but the walker's answer is still computed
+/// here so a caller that wants both series from one grid cannot compute them
+/// two different ways.
 export function volumeGeometry(
   buckets: VolumeBucket[],
   width: number,
   height: number,
 ): VolumeGeometry {
-  const n = buckets.length;
-  const plotH = Math.max(0, height - 1 - PLOT_BOTTOM_INSET - (PLOT_TOP_INSET + PLOT_TOP_HEADROOM));
-  const top = PLOT_TOP_INSET + PLOT_TOP_HEADROOM;
-  const base = top + plotH;
-  const empty: VolumeGeometry = {
-    base,
-    top,
-    plotH,
+  const frame = plotFrame(width, height, buckets.length);
+  const path = latencyPath(buckets, frame);
+  const empty = (): VolumeGeometry => ({
+    base: frame.base,
+    top: frame.top,
+    plotH: frame.plotH,
     columns: [],
-    latencyRuns: [],
-    latencyDots: [],
-    tickYs: [top, plotY(0.5, top, base), base],
-  };
-  if (!(width > 0) || !(height > 0) || n === 0) return empty;
+    latencyRuns: path.runs,
+    latencyDots: path.dots,
+    latencyBreakDots: path.breakDots,
+    tickYs: [frame.top, plotY(0.5, frame.top, frame.base), frame.base],
+  });
+  if (frame.slot <= 0) return empty();
 
-  const slot = width / n;
-  const barWidth = Math.max(slot - BAR_GAP, 1);
   const peak = volumePeak(buckets);
-
   const columns: VolumeColumn[] = [];
-  for (let i = 0; i < n; i += 1) {
+  for (let i = 0; i < buckets.length; i += 1) {
     const bucket = buckets[i];
     if (!(bucket.upRaw > 0)) continue; // a quiet slot draws nothing at all
-    const segments = volumeBarSegments(bucket.upRaw, bucket.upWire, peak, plotH);
+    const segments = volumeBarSegments(bucket.upRaw, bucket.upWire, peak, frame.plotH);
     if (segments.bar <= 0) continue;
     columns.push({
       index: i,
-      x: i * slot + (slot - barWidth) / 2,
-      width: barWidth,
+      x: i * frame.slot + (frame.slot - frame.barWidth) / 2,
+      width: frame.barWidth,
       bar: segments.bar,
       wire: segments.wire,
       saved: segments.saved,
     });
   }
-
-  // The latency scale: the largest sampled mean in this window, and the same
-  // second conversion entry for its points.
-  let maxMs = 1;
-  for (const bucket of buckets) {
-    const ms = bucketLatencyMs(bucket);
-    if (ms !== null && ms > maxMs) maxMs = ms;
-  }
-  const latencyRuns: LatencyPoint[][] = [];
-  const latencyDots: LatencyPoint[] = [];
-  let run: LatencyPoint[] = [];
-  const flush = () => {
-    if (run.length === 1) latencyDots.push(run[0]);
-    else if (run.length > 1) latencyRuns.push(run);
-    run = [];
-  };
-  for (let i = 0; i < n; i += 1) {
-    const ms = bucketLatencyMs(buckets[i]);
-    if (ms === null) {
-      flush();
-      continue;
-    }
-    run.push({
-      x: (i + 0.5) * slot,
-      y: plotY(ms / maxMs, top, base),
-    });
-  }
-  flush();
-
   return {
-    base,
-    top,
-    plotH,
+    base: frame.base,
+    top: frame.top,
+    plotH: frame.plotH,
     columns,
-    latencyRuns,
-    latencyDots,
-    tickYs: [top, plotY(0.5, top, base), base],
+    latencyRuns: path.runs,
+    latencyDots: path.dots,
+    latencyBreakDots: path.breakDots,
+    tickYs: [frame.top, plotY(0.5, frame.top, frame.base), frame.base],
   };
 }
+
+/// A traffic column's painted geometry.
+export type TrafficColumn = {
+  /// Index into the bucket series.
+  index: number;
+  /// Left edge, in points, inside the canvas.
+  x: number;
+  /// The bar's width in points.
+  width: number;
+  /// Total height above the baseline (0: not drawn).
+  bar: number;
+  /// Blue layer height, drawn from the baseline up.
+  up: number;
+  /// Green layer height, drawn above the blue one.
+  down: number;
+};
+
+/// The traffic plot's whole picture.
+export type TrafficGeometry = {
+  base: number;
+  top: number;
+  plotH: number;
+  columns: TrafficColumn[];
+  /// The latency scale's top in ms (1 with no sample).
+  maxMs: number;
+  latencyRuns: LatencyPoint[][];
+  latencyDots: LatencyPoint[];
+  latencyBreakDots: LatencyPoint[];
+  tickYs: number[];
+};
+
+/// Lays out the traffic plot: one column per slot that carried any tunnel
+/// traffic, split into the two directions, plus the latency line on its own
+/// scale (the Go `trafficPlot`).
+///
+/// The two scales are computed here and nowhere else: the byte scale from
+/// `trafficPeak` (largest slot of `upWire + downWire`) and the latency scale
+/// from `latencyPeakMs` (largest sampled mean). Both share the same drawing
+/// frame — column tops and the peak latency vertex land on the same `top` —
+/// which is why each card must print its own axis numbers: equal heights do
+/// not mean equal quantities.
+export function trafficGeometry(
+  buckets: VolumeBucket[],
+  width: number,
+  height: number,
+): TrafficGeometry {
+  const frame = plotFrame(width, height, buckets.length);
+  const path = latencyPath(buckets, frame);
+  const empty: TrafficGeometry = {
+    base: frame.base,
+    top: frame.top,
+    plotH: frame.plotH,
+    columns: [],
+    maxMs: path.maxMs,
+    latencyRuns: path.runs,
+    latencyDots: path.dots,
+    latencyBreakDots: path.breakDots,
+    tickYs: [frame.top, plotY(0.5, frame.top, frame.base), frame.base],
+  };
+  if (frame.slot <= 0) return empty;
+
+  const peak = trafficPeak(buckets);
+  const columns: TrafficColumn[] = [];
+  for (let i = 0; i < buckets.length; i += 1) {
+    const bucket = buckets[i];
+    const total = bucketTrafficBytes(bucket);
+    if (!(total > 0)) continue;
+    const segments = trafficBarSegments(bucket.upWire, bucket.downWire, peak, frame.plotH);
+    if (segments.bar <= 0) continue;
+    columns.push({
+      index: i,
+      x: i * frame.slot + (frame.slot - frame.barWidth) / 2,
+      width: frame.barWidth,
+      bar: segments.bar,
+      up: segments.up,
+      down: segments.down,
+    });
+  }
+  return {
+    base: frame.base,
+    top: frame.top,
+    plotH: frame.plotH,
+    columns,
+    maxMs: path.maxMs,
+    latencyRuns: path.runs,
+    latencyDots: path.dots,
+    latencyBreakDots: path.breakDots,
+    tickYs: [frame.top, plotY(0.5, frame.top, frame.base), frame.base],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 横轴：真实时钟刻度（「图看不出在说什么」的第一件事）
+// ---------------------------------------------------------------------------
+
+/// A clock as a chart axis prints it: `14:20`, no seconds.
+///
+/// Seconds would turn every label into `14:20:07` — four more characters per
+/// label at 11px, and the slot is two minutes wide, so the seconds are noise
+/// that pushes labels into each other at the narrowest window.
+export function clockHM(timeMs: number): string {
+  const date = new Date(timeMs);
+  const pad = (value: number) => (value < 10 ? `0${value}` : String(value));
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/// One tick of the time axis: where it sits across the plot and what it says.
+export type TimeTick = {
+  /// Position across the plot: `0` is the left edge, `0.5` the middle, `1`
+  /// the right edge. A fraction rather than points, because the plot's width
+  /// is the canvas's — known to `draw`, not to the layout that places the
+  /// labels — and three ticks at the same fractions of any width stay aligned
+  /// to it.
+  frac: number;
+  /// Which edge of the label sits on the tick: the first and last labels
+  /// anchor to the plot's own edges (`left` / `right`), the middle one is
+  /// centred on its position.
+  align: "left" | "center" | "right";
+  label: string;
+};
+
+/// The three real clocks under a plot: the window's start, its middle, its
+/// end — `14:20` / `14:50` / `15:20`.
+///
+/// # Why these three, and why they are clocks
+///
+/// A reader who sees 30 columns and no labels can only say "the right-hand
+/// ones are recent". The Owner's complaint was exactly that: "图看不出在
+/// 说什么" — there is a bar, but which two minutes does it cover? The Go
+/// panel's axis said `60 分前 / 30 分前 / 现在`, which is a duration the reader
+/// has to subtract from the clock in their head; printing the actual times
+/// (the same `HH:MM` the request rows print) lets a column be matched to an
+/// event without arithmetic.
+///
+/// Three ticks rather than 30: one label per slot would collide at 30 slots
+/// and ~20pt each, and a reader can interpolate between three known points on
+/// a linear axis — which is what the caption's `每格 2 分钟` states.
+export function timeAxisTicks(buckets: VolumeBucket[]): TimeTick[] {
+  if (buckets.length === 0) return [];
+  const start = buckets[0].startMs;
+  const end = buckets[buckets.length - 1].startMs + VOLUME_SLOT_MS;
+  return [
+    { frac: 0, align: "left", label: clockHM(start) },
+    { frac: 0.5, align: "center", label: clockHM(start + VOLUME_WINDOW_MS / 2) },
+    { frac: 1, align: "right", label: clockHM(end) },
+  ];
+}
+
+/// One slot's span as a reader reads it: `14:24–14:26`.
+///
+/// The en dash, not a hyphen: it is a range, and the two clocks keep their
+/// `HH:MM` shape. Used by the summaries that name the peak column, so a
+/// reader can go from "the tallest bar" to "these two minutes" in one step.
+export function slotSpanText(startMs: number): string {
+  return `${clockHM(startMs)}–${clockHM(startMs + VOLUME_SLOT_MS)}`;
+}
+
+/// The volume card's summary, with the peak column named by its **clock**.
+///
+/// `最近 1 小时：207,766 B → 40,045 B · 省下 80.7% · 2 次请求 · 最高柱 14:24–14:26`
+///
+/// The trailing clause is the answer to "which bar is which two minutes",
+/// which the bars alone cannot give at 30 slots: the tallest column is named
+/// by its real span, so a reader can jump from the shape to the event list.
+/// It is omitted when no slot has volume — in that case `volumeSummary`'s
+/// empty note says what is going on instead.
+export function volumeSummaryWithPeak(
+  buckets: VolumeBucket[],
+  records: RecordView[],
+  now: number,
+): string {
+  const base = volumeSummary(buckets, records, now);
+  const peak = peakVolumeBucket(buckets);
+  if (peak === null) return base;
+  return `${base} · 最高柱 ${slotSpanText(peak.startMs)}`;
+}
+
+/// The slot that carried the most plaintext bytes, or `null` when no slot did.
+///
+/// Ties go to the **newest** slot: two slots with the same total are
+/// indistinguishable in the shape, and naming the recent one is what a reader
+/// checking "was that just now?" wants.
+export function peakVolumeBucket(buckets: VolumeBucket[]): VolumeBucket | null {
+  let best: VolumeBucket | null = null;
+  for (const bucket of buckets) {
+    if (!(bucket.upRaw > 0)) continue;
+    if (best === null || bucket.upRaw >= best.upRaw) best = bucket;
+  }
+  return best;
+}
+
+/// The slot that carried the most tunnel traffic, or `null`. The traffic
+/// card's counterpart of `peakVolumeBucket`, with its own measure.
+export function peakTrafficBucket(buckets: VolumeBucket[]): VolumeBucket | null {
+  let best: VolumeBucket | null = null;
+  for (const bucket of buckets) {
+    const total = bucketTrafficBytes(bucket);
+    if (!(total > 0)) continue;
+    if (best === null || total >= bucketTrafficBytes(best)) best = bucket;
+  }
+  return best;
+}
+
+/// What the traffic card says when it has no columns. The cases mirror
+/// `emptyChartNote`, with the traffic card's own subject (tunnel bytes in
+/// either direction, not plaintext upload):
+///
+///  * no requests at all in the window → wait for the first one (or say when
+///    the last one was, if the ring still holds history);
+///  * requests but neither direction moved a byte → the tunnel carried
+///    nothing measurable, which is not the same as "no requests".
+export function emptyTrafficNote(records: RecordView[], now: number): string {
+  const latest = records.length > 0 ? records[0] : null;
+  if (latest !== null && latest.timeMs < now - VOLUME_WINDOW_MS) {
+    return `最近 1 小时没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
+  }
+  if (latest !== null) {
+    return "窗口内的请求没有可计的隧道字节（上下行都是 0）";
+  }
+  return "等待第一个请求经过本地代理";
+}
+
+
 
