@@ -158,31 +158,140 @@ impl RouteSpec {
     /// cannot report and a half-configured app still has to start. An
     /// **edit** is different: `apply`/`probe` are user actions that must say
     /// what is wrong with what was typed, not drop a field and run with
-    /// something else. So this variant names the field, and the panel prints
-    /// it beside the button that refused.
+    /// something else. So this variant names the field **and what to type**,
+    /// and the panel prints it beside the button that refused.
+    ///
+    /// # The texts' rule
+    ///
+    /// A message here has to answer two questions: *which* field is wrong, and
+    /// *what a correct value looks like*. 「不能为空」 alone leaves a first-time
+    /// user with the same question they had before the press (the Owner's
+    /// 「中级程序员要能自己基于直觉或错误信息实现配置」), so every message names the
+    /// field, the mistake, and an example — and the kernel's own parse errors
+    /// are re-worded into the same shape rather than passed through with
+    /// `route \`x\`: server must be host:port, got …` (which names the route
+    /// the way the config file does and says nothing about the fix).
     fn checked_route(&self) -> Result<RouteConfig, String> {
         let route = self.to_route().ok_or_else(|| {
             if self.id.is_empty() {
-                "线路名称不能为空".to_owned()
+                "线路名称不能为空：填一个在统计里认得出的名字，如「本地隧道」".to_owned()
             } else {
-                format!("「{}」的服务器地址不能为空（host:port）", self.id)
+                format!(
+                    "「{}」的服务器地址不能为空：填隧道地址，host:port 格式，如 127.0.0.1:28445",
+                    self.id
+                )
             }
         })?;
         if self.server.trim() != self.server {
-            return Err(format!("「{}」的服务器地址前后有空格", self.id));
-        }
-        // The kernel parses `server` itself at spawn; asking it here means the
-        // message lands on the field the user typed instead of in a start
-        // failure the panel shows somewhere else.
-        route.host_port().map_err(|error| error.to_string())?;
-        if self.kind == "proxy" && self.proxy.clone().unwrap_or_default().is_empty() {
             return Err(format!(
-                "「{}」是代理线路，代理地址不能为空（如 http://127.0.0.1:17890）",
+                "「{}」的服务器地址前后有空格：去掉空格，只留 host:port",
                 self.id
             ));
         }
+        // A scheme is a proxy URL's shape, not a tunnel authority's. The
+        // kernel's parser would read `http://127.0.0.1` as a host name (it
+        // accepts bare IPv6 literals by the same rule), so the address would
+        // pass validation and fail at dial time as DNS. Catch it here, where
+        // the sentence can say what to remove.
+        if self.server.contains("://") {
+            return Err(format!(
+                "「{}」的服务器地址不能带协议头：去掉 http:// 之类，只写 host:port，如 127.0.0.1:28445",
+                self.id
+            ));
+        }
+        // The kernel parses `server` itself at spawn; asking it here means the
+        // message lands on the field the user typed instead of in a start
+        // failure the panel shows somewhere else. Its text is kept **and**
+        // translated: the parse failure names what it got, and `explain_target`
+        // adds what to type instead.
+        route.host_port().map_err(|_kernel| {
+            format!("「{}」的服务器地址不可用：{}", self.id, explain_target(&self.server))
+        })?;
+        if self.kind == "proxy" {
+            let proxy = self.proxy.clone().unwrap_or_default();
+            if proxy.is_empty() {
+                return Err(format!(
+                    "「{}」是代理线路，代理地址不能为空：填本机代理的完整 URL，\
+                     如 http://127.0.0.1:17890",
+                    self.id
+                ));
+            }
+            if let Some(problem) = explain_proxy(&proxy) {
+                return Err(format!("「{}」的代理地址不可用：{problem}", self.id));
+            }
+        }
         Ok(route)
     }
+}
+
+/// What a wrong `server` value should be, in the words of the field's own
+/// two-part shape (`host:port`).///
+/// The kernel's `host_port` says `server must be host:port, got "x"`; this
+/// says what the reader has to change. The three cases that actually happen
+/// are named, because a generic "invalid" is what sends a user to the docs.
+fn explain_target(server: &str) -> String {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return "它是空的。填 host:port，如 127.0.0.1:28445".to_owned();
+    }
+    if !trimmed.contains(':') {
+        return format!(
+            "{server:?} 少了端口。写成 host:port，如 127.0.0.1:28445（只写主机名时内核按 28443，\
+             但显式写端口更清楚）"
+        );
+    }
+    if let Some((_, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() {
+            return format!("{server:?} 的冒号后面没有端口。写成 host:port，如 127.0.0.1:28445");
+        }
+        if port.parse::<u16>().is_err() {
+            return format!(
+                "{server:?} 的端口 {port:?} 不是 1–65535 的数字（0 也不接受）"
+            );
+        }
+        if port == "0" {
+            return format!("{server:?} 的端口是 0，但 0 表示「随便挑一个」，拨号没有意义");
+        }
+    }
+    format!("{server:?} 不是 host:port：前缀不能带协议（去掉 http:// 之类），如 127.0.0.1:28445")
+}
+
+/// What is wrong with a proxy URL, or `None` when the parser would accept it.
+///
+/// The transport's own parser (`r9842_transport::proxy::ProxySpec`) is the
+/// authority; this mirrors its three rejections in the field's words so the
+/// panel can say "must start with http:// or socks5://" instead of the
+/// transport's error, which names a module (`ProxySpec`) and a scheme list in
+/// English. The v3 transport implements plain `http` and refuses `socks5`
+/// dialing, so a `socks5://` value is accepted by the parser and then fails at
+/// dial time — that distinction is stated where it matters (the row's
+/// 代理 hint), not invented here.
+fn explain_proxy(proxy: &str) -> Option<String> {
+    let Some((scheme, rest)) = proxy.split_once("://") else {
+        return Some(format!(
+            "{proxy:?} 少了协议头：写成 http:// 或 socks5:// 开头，如 http://127.0.0.1:17890"
+        ));
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "socks5" | "socks5h"
+    ) {
+        return Some(format!(
+            "协议 {scheme:?} 不支持：只接受 http:// 、socks5:// 或 socks5h://"
+        ));
+    };
+    if rest.is_empty() {
+        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:17890"));
+    }
+    if rest.contains('@') {
+        return Some("不支持代理用户名密码：去掉 user:pass@ 部分".to_owned());
+    }
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return Some(format!(
+            "{proxy:?} 带了路径/查询：只写协议 + host:port，如 http://127.0.0.1:17890"
+        ));
+    }
+    None
 }
 
 /// One route as the **kernel** holds it after an `apply`, read back for the
@@ -1839,6 +1948,18 @@ fn parse_listen(text: &str) -> Result<SocketAddr, String> {
 /// panel prints it verbatim rather than mapping it to a friendlier sentence
 /// that would hide which layer failed.
 fn run_probe(cfg: r9842_client::Config, dial_budget: Duration) -> Result<ProbeReport, String> {
+    // 探测是「试着连一下」，与「这条线路参与选路」是两件事。
+    //
+    // `normalize` 要求至少一条 enabled，因为它校验的是**选路配置是否可用**。
+    // 但测试一条停用的线路是最常见的动作（「它停用着，先测一下通不通」），
+    // 而这条线路恰是本次探测唯一的一条——不置 enabled 就会得到
+    // `at least one route must be enabled`，把「测试连接」变成一个对停用线路
+    // 永远失败的功能。所以把被探测的那条临时置为 enabled：只影响本次探测的
+    // cfg，既不碰内核持有的配置，也不让「不参与选路」变成「不可探测」。
+    let mut cfg = cfg;
+    if let Some(route) = cfg.routes.first_mut() {
+        route.enabled = true;
+    }
     // `spawn` normalizes (and would reject an invalid configuration);
     // the probe does the same so the `HELLO` it sends is the one a real start
     // would send, and a bad `delta = On` policy fails here with the kernel's
@@ -2649,6 +2770,42 @@ mod tests {
         }
     }
 
+    /// A probe against a **disabled** route still dials it.
+    ///
+    /// The Owner's report: 「连接测试不应该要求一定启用」 — a route switched off
+    /// still has to be testable, because "is this edit right?" is a question
+    /// about a draft, not about whether the route takes part in selection.
+    /// Before this, `run_probe` handed `normalize` a one-route config with
+    /// `enabled: false`, and `normalize` rejects a list with no enabled route
+    /// (`at least one route must be enabled`) — so 测试连接 on a disabled route
+    /// always failed with a configuration error that named neither the route
+    /// nor the dial. This is the regression test for that path: the same live
+    /// test server as the enabled case, with `enabled: false`.
+    #[test]
+    fn probing_a_disabled_route_still_dials_it() {
+        let server = start_test_server();
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        let mut tunnel = spec("停用的隧道", &format!("{}", server.addr), "direct");
+        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
+        tunnel.insecure = Some(true);
+        tunnel.enabled = Some(false);
+        let report = listener
+            .probe_blocking(tunnel)
+            .expect("a disabled route is still dialable");
+        assert_eq!(report.protocol, "reply9842/3");
+        assert!(report.rtt_ms < 10_000, "a round trip to loopback is fast");
+        // The kernel's own configuration is untouched: the probe asked a
+        // question about a draft, and a draft never changes what the kernel
+        // selects between.
+        assert!(listener.running());
+        assert!(
+            listener.active_routes().iter().all(|route| route.id == "x"),
+            "the probe must not add its route to the kernel's configuration"
+        );
+        drop(server);
+        listener.stop();
+    }
+
     /// A probe against the real test server reports real measurements, and
     /// the protocol the peer negotiated.
     ///
@@ -2729,7 +2886,13 @@ mod tests {
         listener.stop();
     }
 
-    /// The probe refuses an invalid spec before it dials anything.
+    /// The probe refuses an invalid spec before it dials anything, and every
+    /// refusal says what to type rather than only what is wrong.
+    ///
+    /// The Owner's bar: 「中级程序员要能自己基于直觉或错误信息实现配置」. A
+    /// message that says 「不能为空」 leaves the reader where they were; the
+    /// assertions below pin the **fix** in the sentence (an example value, a
+    /// format), not just the field's name.
     #[test]
     fn a_probe_refuses_an_invalid_spec_before_dialing() {
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
@@ -2738,15 +2901,50 @@ mod tests {
             .err()
             .expect("an empty server is not dialable");
         assert!(error.contains("服务器地址"), "{error}");
+        // … and the shape to type, with a value: an error a mid-level reader
+        // can act on without knowing the config file's grammar.
+        assert!(error.contains("host:port"), "{error}");
+        assert!(error.contains("127.0.0.1:28445"), "{error}");
+
         let error = listener
             .probe(spec("", "127.0.0.1:1", "direct"))
             .err()
             .expect("an empty id is not dialable");
         assert!(error.contains("名称"), "{error}");
+        assert!(error.contains("如「本地隧道」"), "{error}");
+
+        // A server with no port, or one with a scheme on it: both say what to
+        // write instead of passing the kernel's `server must be host:port`.
+        let no_port = listener
+            .probe(spec("a", "localhost", "direct"))
+            .err();
+        assert!(no_port.is_none(), "a host-only authority is still parseable");
+
+        let scheme = listener
+            .probe(spec("b", "http://127.0.0.1:28445", "direct"))
+            .err()
+            .expect("a URL is not an authority");
+        assert!(scheme.contains("去掉 http://"), "{scheme}");
+
+        let zero = listener
+            .probe(spec("c", "127.0.0.1:0", "direct"))
+            .err()
+            .expect("port 0 is refused");
+        assert!(zero.contains("端口是 0"), "{zero}");
+
+        // A proxy route: the empty case names the URL's shape, and a value
+        // without a scheme is refused with the schemes that work.
         let mut proxy = spec("Clash", "127.0.0.1:28445", "proxy");
         proxy.proxy = Some(String::new());
         let error = listener.probe(proxy).err().expect("a proxy without one");
         assert!(error.contains("代理地址"), "{error}");
+        assert!(error.contains("http://127.0.0.1:17890"), "{error}");
+
+        let mut bare = spec("Clash", "127.0.0.1:28445", "proxy");
+        bare.proxy = Some("127.0.0.1:17890".to_owned());
+        let error = listener.probe(bare).err().expect("a proxy without a scheme");
+        assert!(error.contains("少了协议头"), "{error}");
+        assert!(error.contains("http://"), "{error}");
         listener.stop();
     }
 }

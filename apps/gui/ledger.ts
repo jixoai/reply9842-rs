@@ -321,7 +321,8 @@ export function savedShare(total: Totals): string | null {
 /// record carrying its **own** `timeMs`. So the buckets here are computed from
 /// exactly those records and their real timestamps:
 ///
-///   * the window is the **last hour**, matching the hero's `最近一小时`;
+///   * the window is the span the 显示区间 row picked (the **last hour** by
+///     default, which is what the Go panel's `最近一小时` totals describe);
 ///   * the window is cut into `VOLUME_BUCKETS` equal slots, newest last;
 ///   * a record lands in the slot its `timeMs` falls in — no value is invented,
 ///     and a slot with no record stays a zeroed bucket (the chart draws nothing
@@ -339,17 +340,104 @@ export function savedShare(total: Totals): string | null {
 export const VOLUME_BUCKETS = 30;
 
 /// The window the chart spans: the last hour, the same span the hero's
-/// `最近一小时` scale totals. Not configurable here — one window means the
-/// chart and the headline can never describe different spans.
+/// `最近一小时` scale totals. The **default**, not the only choice: the
+/// settings page's 显示区间 picks another span and passes it in
+/// (`bucketSeries`'s third argument), so the bars and their summary keep
+/// naming the same span — that was the reason this used to be a constant.
 export const VOLUME_WINDOW_MS = 60 * 60 * 1000;
 
-/// One slot's width: 30 slots across the hour, i.e. two minutes each.
+/// The chart windows the settings page offers, with the Go
+/// `relayclient.WindowOptions`' span set (30 分钟 and 24 小时 were in the
+/// Go list; 15 分钟 replaces the two short ones because this side's ring
+/// holds 50 records, so a 1-minute window would usually be empty).
+///
+/// `value` is what persistence stores and the `Select`'s `onChange` reports;
+/// `ms` is the real span every chart function divides by. One table so the
+/// label, the value and the arithmetic cannot drift.
+export type ChartWindow = { value: string; title: string; ms: number };
+
+export const CHART_WINDOWS: ChartWindow[] = [
+  { value: "15m", title: "15 分钟", ms: 15 * 60 * 1000 },
+  { value: "1h", title: "1 小时", ms: 60 * 60 * 1000 },
+  { value: "6h", title: "6 小时", ms: 6 * 60 * 60 * 1000 },
+  { value: "24h", title: "24 小时", ms: 24 * 60 * 60 * 1000 },
+];
+
+/// The span a persisted `ChartWindow.value` names, or the default when the
+/// value is absent or unknown (an old storage entry, a hand-edited one).
+export function chartWindowMs(value: string | null | undefined): number {
+  const found = CHART_WINDOWS.find((window) => window.value === value);
+  return found === undefined ? VOLUME_WINDOW_MS : found.ms;
+}
+
+/// A span as a chart's summary names it: `1 小时`, `15 分钟`, `24 小时`.
+///
+/// The summary says `最近 1 小时：…`, so this is what keeps that sentence
+/// true after the 显示区间 row picks another span. A span the dropdown offers
+/// prints **its own title** (one word for the control and one for the
+/// sentence, from one table); anything else falls back to the arithmetic.
+export function windowLabel(ms: number): string {
+  const offered = CHART_WINDOWS.find((window) => window.ms === ms);
+  if (offered !== undefined) return offered.title;
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = ms / 3_600_000;
+  if (hours < 24) return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} 小时`;
+  const days = hours / 24;
+  return `${Number.isInteger(days) ? days : days.toFixed(1)} 天`;
+}
+
+/// One slot's width for a window: 30 slots always, so a longer span means
+/// coarser columns rather than more of them.
+///
+/// This is the same 30-bucket rule the window was cut on (`VOLUME_BUCKETS`),
+/// stated as a function because the width now depends on the span.
+export function slotMs(windowMs: number): number {
+  return windowMs / VOLUME_BUCKETS;
+}
+
+/// A slot's width as the caption says it: `2 分钟`, `30 秒`, `48 分钟`.
+///
+/// The caption used to hardcode `每格 2 分钟` beside a one-hour window; with
+/// a selectable span that sentence has to follow the window, or it would
+/// describe a grid the bars do not use.
+export function slotLabel(windowMs: number): string {
+  const width = slotMs(windowMs);
+  if (width < 60_000) return `${Math.round(width / 1_000)} 秒`;
+  const minutes = Math.round(width / 60_000);
+  if (minutes < 60) return `${minutes} 分钟`;
+  return `${Number.isInteger(minutes / 60) ? minutes / 60 : (minutes / 60).toFixed(1)} 小时`;
+}
+
+/// One slot's width in a **built** series, read from the buckets themselves
+/// so a summary cannot describe a different grid than the bars it sits under.
+export function slotWidthOf(buckets: VolumeBucket[]): number {
+  if (buckets.length < 2) return VOLUME_SLOT_MS;
+  const width = buckets[1].startMs - buckets[0].startMs;
+  return width > 0 ? width : VOLUME_SLOT_MS;
+}
+
+/// The span a **built** series covers, from its own slot grid: the window
+/// `bucketSeries` was given, read back off the data.
+///
+/// The callers that know the 显示区间 pass it explicitly (so the sentence
+/// matches the choice even for a synthetic series); this is the fallback for
+/// a series handed in without its span (a test's zeroed buckets, a caller
+/// that only has the rows).
+export function windowMsOf(buckets: VolumeBucket[]): number {
+  return slotWidthOf(buckets) * VOLUME_BUCKETS;
+}
+
+/// One slot's width of the **default** window: 30 slots across the hour,
+/// i.e. two minutes each. The span the 显示区间 row picks has its own width
+/// (`slotMs`); this stays the default's, so a caller that does not care about
+/// the span keeps exactly the two-minute grid it always had.
 ///
 /// A slot is only meaningful to a reader if they can say **which** two
 /// minutes it is: the axis labels (`timeAxisTicks`) and the peak-column line
 /// (`peakSlotText`) both print `start → start + SLOT_MS` as real clocks, and
-/// they read the width from here so the printed spans cannot drift from the
-/// grid the buckets were cut on.
+/// they read the width from the buckets (`slotWidthOf`) so the printed spans
+/// cannot drift from the grid the buckets were cut on.
 export const VOLUME_SLOT_MS = VOLUME_WINDOW_MS / VOLUME_BUCKETS;
 
 /// One time slot of the chart: the real bytes that landed in it.
@@ -383,8 +471,9 @@ export type VolumeBucket = {
   msSamples: number;
 };
 
-/// Cuts the record ring into `VOLUME_BUCKETS` slots of `VOLUME_WINDOW_MS`,
-/// newest slot last, from the records' own `timeMs`.
+/// Cuts the record ring into `VOLUME_BUCKETS` slots of `windowMs` (the last
+/// hour unless the 显示区间 row picked another span), newest slot last, from
+/// the records' own `timeMs`.
 ///
 /// # The slot grid is anchored to the clock, not to `now`
 ///
@@ -401,19 +490,23 @@ export type VolumeBucket = {
 ///
 /// Records outside the window are dropped, not clamped into the edge slots:
 /// clamping would claim a request happened in a slot it did not, and the ring
-/// is capped at 50 entries anyway, so the honest reading is "this hour".
+/// is capped at 50 entries anyway, so the honest reading is "this window".
 ///
 /// `now` is passed in rather than read here, so a test can pin the window
 /// and the screen can pass the same instant it shows in the footer.
-export function bucketSeries(records: RecordView[], now: number): VolumeBucket[] {
+export function bucketSeries(
+  records: RecordView[],
+  now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
+): VolumeBucket[] {
   const buckets: VolumeBucket[] = [];
-  // `width` divides a whole hour evenly (2,000 ms), so the grid and the hour
-  // boundary line up exactly and no slot straddles the window's edge.
-  const width = VOLUME_SLOT_MS;
+  // One width for every span: 30 slots across a whole number of milliseconds,
+  // so the grid and the window's edge line up exactly and no slot straddles it.
+  const width = windowMs / VOLUME_BUCKETS;
   // The end of the slot `now` is in, on the absolute grid: a slot is only
   // complete once its width has elapsed since the epoch multiple.
   const end = (Math.floor(now / width) + 1) * width;
-  const start = end - VOLUME_WINDOW_MS;
+  const start = end - windowMs;
   for (let i = 0; i < VOLUME_BUCKETS; i += 1) {
     buckets.push({
       startMs: start + i * width,
@@ -744,7 +837,10 @@ export function trafficAxisLabel(peak: number): string {
 ///
 /// Empty (no traffic at all) returns `null`: the card prints its empty state
 /// instead of an all-zero sentence.
-export function trafficSummary(buckets: VolumeBucket[]): string | null {
+export function trafficSummary(
+  buckets: VolumeBucket[],
+  windowMs: number = VOLUME_WINDOW_MS,
+): string | null {
   let up = 0;
   let down = 0;
   let requests = 0;
@@ -754,7 +850,9 @@ export function trafficSummary(buckets: VolumeBucket[]): string | null {
     requests += bucket.count;
   }
   if (requests === 0) return null;
-  return `最近 1 小时 · ↑${formatBytes(up)} · ↓${formatBytes(down)} · ${requests} 次请求`;
+  return `最近 ${windowLabel(windowMs)} · ↑${formatBytes(up)} · ↓${formatBytes(
+    down,
+  )} · ${requests} 次请求`;
 }
 
 /// The traffic card's second summary line: the three latency readings and the
@@ -909,17 +1007,25 @@ export function volumeReadings(buckets: VolumeBucket[]): VolumeReadings {
 /// The Go `chartSummary` (`view.go:1221`), with one deliberate difference:
 /// exact bytes rather than `humanBytes`, because the panel's own stream rows
 /// print exact bytes (`pairText`) and two roundings of the same quantity on
-/// one screen is the bug the hero card was written to avoid. The span is
-/// derived from the window, never hardcoded, so text and bars describe the
-/// same hour.
-export function volumeSummary(buckets: VolumeBucket[], records: RecordView[], now: number): string {
+/// one screen is the bug the hero card was written to avoid. The span is read
+/// off the buckets (`windowMsOf`), never hardcoded, so text and bars describe
+/// the same window after 显示区间 changes it.
+export function volumeSummary(
+  buckets: VolumeBucket[],
+  records: RecordView[],
+  now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
+): string {
   const readings = volumeReadings(buckets);
   if (!(readings.upRaw > 0)) {
-    return emptyChartNote(buckets, records, now);
+    return emptyChartNote(buckets, records, now, windowMs);
   }
   const saved = readings.upRaw - readings.upWire;
   const share = saved > 0 ? ` · 省下 ${((saved / readings.upRaw) * 100).toFixed(1)}%` : "";
-  return `最近 1 小时：${pairText(readings.upRaw, readings.upWire)}${share} · ${readings.requests} 次请求`;
+  return `最近 ${windowLabel(windowMs)}：${pairText(
+    readings.upRaw,
+    readings.upWire,
+  )}${share} · ${readings.requests} 次请求`;
 }
 
 /// What the chart says when it has no bars. Four cases, because the next step
@@ -930,13 +1036,17 @@ export function volumeSummary(buckets: VolumeBucket[], records: RecordView[], no
 ///    rather than contradict the "N requests" the stream shows;
 ///  * volume in the window but no drawable column → say the slot is too small
 ///    to draw, never "no requests";
-///  * volume only **outside** the hour → say the window is quiet and name when
-///    the last one was: the ring still holds that history, so "waiting for the
-///    first request" would read as data loss.
+///  * volume only **outside** the window → say the window is quiet and name
+///    when the last one was: the ring still holds that history, so "waiting
+///    for the first request" would read as data loss.
+///
+/// `windowMs` is the span the caller's chart covers (its 显示区间), so the
+/// quiet-window sentence names the window the reader is looking at.
 export function emptyChartNote(
   buckets: VolumeBucket[],
   records: RecordView[],
   _now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
 ): string {
   const readings = volumeReadings(buckets);
   if (readings.upRaw > 0) {
@@ -948,7 +1058,7 @@ export function emptyChartNote(
   // The ring is newest-first, so the first record is the latest one seen.
   const latest = records.length > 0 ? records[0] : null;
   if (latest !== null) {
-    return `最近 1 小时没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
+    return `最近 ${windowLabel(windowMs)}没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
   }
   return "等待第一个请求经过本地代理";
 }
@@ -1390,14 +1500,17 @@ export type TimeTick = {
 ///
 /// Three ticks rather than 30: one label per slot would collide at 30 slots
 /// and ~20pt each, and a reader can interpolate between three known points on
-/// a linear axis — which is what the caption's `每格 2 分钟` states.
+/// a linear axis — which is what the caption's `每格 …` states.
+///
+/// The middle is the series' own midpoint (`windowMsOf`), so a span other than
+/// an hour still gets a truthful middle tick.
 export function timeAxisTicks(buckets: VolumeBucket[]): TimeTick[] {
   if (buckets.length === 0) return [];
   const start = buckets[0].startMs;
-  const end = buckets[buckets.length - 1].startMs + VOLUME_SLOT_MS;
+  const end = buckets[buckets.length - 1].startMs + slotWidthOf(buckets);
   return [
     { frac: 0, align: "left", label: clockHM(start) },
-    { frac: 0.5, align: "center", label: clockHM(start + VOLUME_WINDOW_MS / 2) },
+    { frac: 0.5, align: "center", label: clockHM(start + windowMsOf(buckets) / 2) },
     { frac: 1, align: "right", label: clockHM(end) },
   ];
 }
@@ -1407,8 +1520,11 @@ export function timeAxisTicks(buckets: VolumeBucket[]): TimeTick[] {
 /// The en dash, not a hyphen: it is a range, and the two clocks keep their
 /// `HH:MM` shape. Used by the summaries that name the peak column, so a
 /// reader can go from "the tallest bar" to "these two minutes" in one step.
-export function slotSpanText(startMs: number): string {
-  return `${clockHM(startMs)}–${clockHM(startMs + VOLUME_SLOT_MS)}`;
+/// `widthMs` is the series' own slot width: a 24-hour window's slots are 48
+/// minutes, and naming a 2-minute span there would describe a bar that
+/// covers 48.
+export function slotSpanText(startMs: number, widthMs: number = VOLUME_SLOT_MS): string {
+  return `${clockHM(startMs)}–${clockHM(startMs + widthMs)}`;
 }
 
 /// The volume card's summary, with the peak column named by its **clock**.
@@ -1424,11 +1540,12 @@ export function volumeSummaryWithPeak(
   buckets: VolumeBucket[],
   records: RecordView[],
   now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
 ): string {
-  const base = volumeSummary(buckets, records, now);
+  const base = volumeSummary(buckets, records, now, windowMs);
   const peak = peakVolumeBucket(buckets);
   if (peak === null) return base;
-  return `${base} · 最高柱 ${slotSpanText(peak.startMs)}`;
+  return `${base} · 最高柱 ${slotSpanText(peak.startMs, slotWidthOf(buckets))}`;
 }
 
 /// The slot that carried the most plaintext bytes, or `null` when no slot did.
@@ -1465,10 +1582,17 @@ export function peakTrafficBucket(buckets: VolumeBucket[]): VolumeBucket | null 
 ///    the last one was, if the ring still holds history);
 ///  * requests but neither direction moved a byte → the tunnel carried
 ///    nothing measurable, which is not the same as "no requests".
-export function emptyTrafficNote(records: RecordView[], now: number): string {
+///
+/// `windowMs` is the span the caller's chart covers (its 显示区间), so the
+/// sentence names the window the reader is actually looking at.
+export function emptyTrafficNote(
+  records: RecordView[],
+  now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
+): string {
   const latest = records.length > 0 ? records[0] : null;
-  if (latest !== null && latest.timeMs < now - VOLUME_WINDOW_MS) {
-    return `最近 1 小时没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
+  if (latest !== null && latest.timeMs < now - windowMs) {
+    return `最近 ${windowLabel(windowMs)}没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
   }
   if (latest !== null) {
     return "窗口内的请求没有可计的隧道字节（上下行都是 0）";
@@ -1526,10 +1650,11 @@ export function volumeSummaryLines(
   buckets: VolumeBucket[],
   records: RecordView[],
   now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
 ): [string, string] {
   return [
     retentionStatsLine(records),
-    volumeSummaryWithPeak(buckets, records, now),
+    volumeSummaryWithPeak(buckets, records, now, windowMs),
   ];
 }
 
@@ -1548,15 +1673,19 @@ export type RouteMix = {
 /// The Go `routeMix` (`view.go:1755`) sums `Bucket.ByRoute.UpWire` over the
 /// window's series — the same span the two charts describe. This side has no
 /// per-bucket route breakdown (the ring carries one route per record), so the
-/// sum is over the records inside `VOLUME_WINDOW_MS` from `now`, which is the
-/// same hour the buckets were cut on. Mixing a longer span would put a
-/// 24-hour share beside a 1-hour chart, exactly the misreading the Go comment
-/// warns about.
+/// sum is over the records inside `windowMs` from `now`, which is the same
+/// span the buckets were cut on (the 显示区间 row's choice). Mixing a longer
+/// span would put a 24-hour share beside a 15-minute chart, exactly the
+/// misreading the Go comment warns about.
 ///
 /// Order: bytes descending, ties by id, so a steady second does not reorder
 /// rows (the Go `routeMix`'s sort, kept — map iteration order is random).
-export function routeMix(records: RecordView[], now: number): { rows: RouteMix[]; total: number } {
-  const start = now - VOLUME_WINDOW_MS;
+export function routeMix(
+  records: RecordView[],
+  now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
+): { rows: RouteMix[]; total: number } {
+  const start = now - windowMs;
   const byId = new Map<string, RouteMix>();
   let total = 0;
   for (const record of records) {
@@ -1602,8 +1731,12 @@ export type RouteMixChip = {
 /// (the Go `shown[:4]` rule), so the strip never grows into a second row.
 /// The percentage is `Math.round` of the byte share — whole percent, because
 /// the strip answers "roughly who", and the precise bytes are in the charts.
-export function routeMixChips(records: RecordView[], now: number): RouteMixChip[] | null {
-  const { rows, total } = routeMix(records, now);
+export function routeMixChips(
+  records: RecordView[],
+  now: number,
+  windowMs: number = VOLUME_WINDOW_MS,
+): RouteMixChip[] | null {
+  const { rows, total } = routeMix(records, now, windowMs);
   if (rows.length < 2 || total <= 0) return null;
   const share = (bytes: number) => Math.round((bytes / total) * 100);
   const shown = rows.slice(0, 4);

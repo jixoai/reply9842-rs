@@ -4,6 +4,7 @@ import {
   mount,
   Scroll,
   signal,
+  Storage,
   Text,
   token,
   View,
@@ -11,7 +12,8 @@ import {
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
-import { Input, Switch, Tab, Tabs } from "nsh/base";
+import { Input, Select, Switch, Tab, Tabs } from "nsh/base";
+import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
@@ -19,6 +21,8 @@ import {
   axisTicks,
   axisTickYs,
   bucketSeries,
+  chartWindowMs,
+  clockHM,
   clockOf,
   deltaRate,
   duration,
@@ -38,6 +42,8 @@ import {
   routeMixChips,
   rowVerdict,
   shortPath,
+  slotLabel,
+  slotWidthOf,
   timeAxisTicks,
   trafficGeometry,
   trafficLatencySummary,
@@ -47,6 +53,9 @@ import {
   volumeGeometry,
   volumePeak,
   volumeSummaryLines,
+  windowLabel,
+  windowMsOf,
+  CHART_WINDOWS,
   type ActiveRouteReading,
   type LatencyPoint,
   type ProbeState,
@@ -238,6 +247,25 @@ const HISTORY_BYTES_DEFAULT = 64 * 1024 * 1024;
 /// The history budget the apply sends, in MiB. The kernel's own budget is
 /// read back via `listener.historyBytes`.
 const draftHistoryMb = signal<number>(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
+
+/// The chart's span (显示区间): the value of `CHART_WINDOWS` the two plots and
+/// their summaries are cut on. This is **really** a chart parameter — the
+/// panels used to hardcode one hour in `ledger.ts` — and the settings page's
+/// 显示区间 row edits it. It defaults to the hour every earlier reading
+/// describes, and it is saved (`Storage`) so a restart keeps the choice.
+const chartWindow = signal<string>("1h");
+
+/// Where the 显示区间 choice is kept (`Storage`, the app's own key-value store
+/// that survives launches). Prefixed with the app's name so a key from another
+/// app in the same store cannot collide.
+const CHART_WINDOW_KEY = "reply9842.chartWindow";
+
+/// The span `chartWindow()` names, in milliseconds. Every chart caller reads
+/// this once and passes it down, so the bars, their slots, their axis and
+/// their sentences are cut on one number.
+function windowMs(): number {
+  return chartWindowMs(chartWindow());
+}
 
 /// The route ids the kernel was last **applied** with.
 ///
@@ -449,6 +477,33 @@ function refresh(): void {
 // Seed from the client the module started, so the first frame is already
 // truthful rather than showing empty fields for a second.
 refresh();
+
+// The 显示区间 choice from the last run, and the updater's own facts.
+//
+// Both are asynchronous reads of things outside the app (the storage file,
+// the runtime's package metadata), so the first frame shows the default and
+// the answers replace it. A failed read keeps the default rather than
+// showing an error: neither is something a user caused.
+void Storage.getItem(CHART_WINDOW_KEY).then(
+  (value) => {
+    if (value !== null) chartWindow.set(value);
+  },
+  () => {},
+);
+void Promise.resolve()
+  .then(() => updater.shellInfo())
+  .then(
+    (info) => {
+      if (info.version) shellVersion.set(info.version);
+      updaterPresent.set(info.version !== null && info.version !== undefined);
+    },
+    // `shellInfo` rejects only for code that is not a package at all (a
+    // development run): that is the "no updater here" answer, not an error.
+    () => {
+      shellVersion.set("");
+      updaterPresent.set(false);
+    },
+  );
 
 // ---------------------------------------------------------------------------
 // Shared primitives (kept from the previous design: same glass language)
@@ -744,7 +799,7 @@ function RouteMixStrip() {
       </Text>
       {/* `of` is a JSX expression, so the read inside it is tracked: the strip
           appears the second a second route starts carrying bytes. */}
-      <Each of={routeMixChips(records(), Date.now()) ?? []} key="index">
+      <Each of={routeMixChips(records(), Date.now(), windowMs()) ?? []} key="index">
         {(chip: () => RouteMixChip) => (
           <View class="flex-row items-center" style={{ gap: 5 }}>
             {/* Drawn dots, not glyphs: a 7px view is the same in any font, and
@@ -1074,18 +1129,21 @@ const LATENCY_BREAK_RADIUS = 2;
 /// height and their baselines land on the same y.
 function VolumeCard() {
   // One instant, one bucketing: the header, the bars and the caption must
-  // describe the same hour. Reading `Date.now()` in three places would let a
+  // describe the same span. Reading `Date.now()` in three places would let a
   // frame straddle a slot boundary and disagree with itself.
   return (
     <Card testID="card-volume" style={{ flex: 1 }}>
       {(() => {
         const now = Date.now();
-        const buckets = bucketSeries(records(), now);
+        // The span the 显示区间 row picked: one read, one bucketing, so the
+        // header, the bars, the axis and the captions describe the same span.
+        const span = windowMs();
+        const buckets = bucketSeries(records(), now, span);
         // A column exists where a slot carried plaintext volume — the same
         // predicate `bucketsWithVolume` used, inlined because this card no
         // longer imports it for one call.
         const bars = buckets.filter((bucket) => bucket.upRaw > 0).length > 0;
-        const lines = volumeSummaryLines(buckets, records(), now);
+        const lines = volumeSummaryLines(buckets, records(), now, span);
         return (
           <>
             <View class="flex-row items-center" style={{ marginBottom: 2, gap: 8 }}>
@@ -1113,7 +1171,7 @@ function VolumeCard() {
                 shown, empty or not — a reader arriving before the first
                 request still learns what the card will show. */}
             <ChartCaption testID="caption-volume">
-              每格 2 分钟 · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发
+              每格 {slotLabel(span)} · 柱高 = 该时段上行明文体积（字节）· 绿=省下 蓝=实发
             </ChartCaption>
 
             {bars ? (
@@ -1127,7 +1185,7 @@ function VolumeCard() {
                 style={{ flex: 1, minHeight: 132, alignItems: "center", justifyContent: "center" }}
               >
                 <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
-                  {emptyChartNote(buckets, records(), now)}
+                  {emptyChartNote(buckets, records(), now, span)}
                 </Text>
               </View>
             )}
@@ -1379,12 +1437,15 @@ function TrafficCard() {
     <Card testID="card-traffic" style={{ flex: 1 }}>
       {(() => {
         const now = Date.now();
-        const buckets = bucketSeries(records(), now);
+        // The same span the volume card above is cut on: both plots and both
+        // captions describe one window, which is what 显示区间 sets.
+        const span = windowMs();
+        const buckets = bucketSeries(records(), now, span);
         const columns = buckets.filter(
           (bucket) => bucket.upWire + bucket.downWire > 0,
         ).length;
         const gaps = latencyHasGaps(buckets);
-        const total = trafficSummary(buckets);
+        const total = trafficSummary(buckets, span);
         // The latency scale's peak, printed on the caption row (see below).
         const readings = latencyReadings(buckets);
         return (
@@ -1419,7 +1480,7 @@ function TrafficCard() {
                 so it cannot grow the row. */}
             <View class="flex-row items-center" style={{ marginBottom: 6, gap: 8 }}>
               <ChartCaption testID="caption-traffic" style={{ marginBottom: 0 }}>
-                每格 2 分钟 · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）
+                每格 {slotLabel(span)} · 柱高 = 隧道流量（上行+下行）· 琥珀线=平均延迟（毫秒，独立刻度）
               </ChartCaption>
               <View class="flex-1" />
               {columns > 0 ? <LatencyScale peak={readings.peak} /> : null}
@@ -1436,7 +1497,7 @@ function TrafficCard() {
                 style={{ flex: 1, minHeight: 132, alignItems: "center", justifyContent: "center" }}
               >
                 <Text class="text-muted-foreground" style={{ fontSize: 11.5 }}>
-                  {emptyTrafficNote(records(), now)}
+                  {emptyTrafficNote(records(), now, span)}
                 </Text>
               </View>
             )}
@@ -2111,6 +2172,18 @@ function kindLabel(kind: Route["kind"]): string {
   return "直连";
 }
 
+/// The 类型 dropdown's items: the three kinds the Go GUI configures
+/// (`route.Kinds`), with the same Chinese labels (`route.KindLabels`).
+///
+/// A table rather than three inline literals, so the dropdown and `kindLabel`
+/// cannot name a kind differently — the row's tag and the dropdown's choice
+/// have to say the same word about the same route.
+const KIND_ITEMS: { value: string; title: string }[] = [
+  { value: "direct", title: "直连" },
+  { value: "proxy", title: "代理" },
+  { value: "relay", title: "中转" },
+];
+
 /// A settings row: a fixed-width label, then a value (or control) that fills.
 ///
 /// The Go `configField`/`timeRow` shape (`view.go:1561`): the label column is
@@ -2168,6 +2241,7 @@ function Field(props: {
   placeholder?: string;
   testID?: string;
   label: string;
+  readonly?: boolean;
   onChange: (value: string) => void;
   onSubmit?: () => void;
 }) {
@@ -2177,6 +2251,7 @@ function Field(props: {
       accessibilityLabel={props.label}
       value={props.value}
       placeholder={props.placeholder}
+      readonly={props.readonly ?? false}
       onChange={(event) => props.onChange(event.value)}
       onSubmit={() => props.onSubmit?.()}
       // The style is the field's own material; the sheet's `InputStyle` wants
@@ -2200,6 +2275,121 @@ function Field(props: {
   );
 }
 
+/// The one-line explanation under a field: **what this is**, and **what to
+/// type**. The Go `configField` has no such line, and the Owner's report is
+/// exactly what its absence costs: 「和 Golang 不完全一致，我都看不明白，更别说
+/// 小白」 — a label like `SNI` names the field without saying what a correct
+/// value looks like, so the only way to learn it was to fail a handshake.
+///
+/// It is deliberately **not** inside the `SettingRow`: the row is a
+/// label-and-control grid, and a second line in it would either widen the
+/// label column for every row or break the x-alignment that makes the rows
+/// read as a table. So it hangs below, indented to the control's left edge
+/// (`LABEL_WIDTH + 12`), where it belongs to the field above it.
+const LABEL_WIDTH = 84;
+function Hint(props: { children?: unknown; testID?: string }) {
+  return (
+    <Text
+      testID={props.testID}
+      class="text-muted-foreground"
+      style={{
+        fontSize: 10.5,
+        lineHeight: 14,
+        paddingLeft: LABEL_WIDTH + 12,
+        paddingBottom: 2,
+      }}
+    >
+      {props.children as never}
+    </Text>
+  );
+}
+
+/// A `Select` on the glass, for a setting with a fixed set of values.
+///
+/// The Go `timeRow`'s control: a dropdown whose **labels** are the real values
+/// (`15 分钟`), while the value it reports is a stable key (`15m`) — the key is
+/// what a saved preference holds, so a label can be reworded without
+/// orphaning what the user picked.
+///
+/// # Why the trigger is drawn here
+///
+/// With no `trigger`, a desktop `Select` draws the chosen title only in a
+/// terminal (`▾` is printed there); on AppKit it renders no content at all —
+/// measured: the row drew an empty field-shaped rectangle, which reads as a
+/// broken control, not as a choice. Giving the trigger explicitly is the
+/// documented way to style it anyway (`SelectProps.trigger`: "What opens the
+/// list when pressed: the app's element"). The `Select` still owns the role,
+/// the keyboard, the value and the popup; this view is only its face.
+///
+/// # Why `value` is an accessor
+///
+/// A component body runs **once**, so `const current = props.items.find(…)`
+/// at the top would freeze the trigger's text at the frame the row was made:
+/// a choice would write the signal and the field would keep showing the old
+/// one — the exact defect the route rows' inline reads exist to avoid. `value`
+/// is therefore read inside the trigger's own JSX expression, where `nsh`
+/// subscribes, and the title is resolved there too.
+function Choice(props: {
+  value: () => string;
+  items: { value: string; title: string }[];
+  label: string;
+  testID?: string;
+  disabled?: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <View style={{ flex: 1 }}>
+      <Select
+        testID={props.testID}
+        accessibilityLabel={props.label}
+        items={props.items}
+        value={props.value()}
+        disabled={props.disabled ?? false}
+        onChange={(event) => {
+          if (event.value !== null) props.onChange(event.value);
+        }}
+        popupStyle={{
+          borderRadius: 9,
+          borderWidth: 1,
+          borderColor: token("glass-edge"),
+          backgroundColor: token("card"),
+        }}
+        itemStyle={{ fontSize: 11.5, color: token("foreground") }}
+        // The trigger's material: the same fill, rim and radius as the
+        // `<Input>` rows beside it, so a dropdown and a text field in one
+        // column do not read as two different kinds of control.
+        trigger={
+          <View
+            class="flex-row items-center"
+            style={{
+              height: 26,
+              paddingHorizontal: 8,
+              gap: 4,
+              borderRadius: 9,
+              borderWidth: 1,
+              borderColor: token("field-edge"),
+              backgroundColor: token("field"),
+            }}
+          >
+            <Text
+              class="text-foreground"
+              style={{ flex: 1, fontSize: 11.5, numberOfLines: 1 }}
+            >
+              {props.items.find((item) => item.value === props.value())?.title ?? props.value()}
+            </Text>
+            {/* Drawn as text, not a glyph from an icon font: `▾` is in every
+                system font, and a missing glyph here would be a tofu box on
+                the page's most-scanned control. */}
+            <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+              ▾
+            </Text>
+          </View>
+        }
+      />
+    </View>
+  );
+}
+
 /// An on/off switch with the Go `stateSwitch`'s shape: a track and a thumb,
 /// the thumb's **position** stating the state.
 ///
@@ -2213,12 +2403,14 @@ function Toggle(props: {
   checked: boolean;
   label: string;
   testID?: string;
+  disabled?: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
     <Switch
       testID={props.testID}
       checked={props.checked}
+      disabled={props.disabled ?? false}
       accessibilityLabel={props.label}
       onChange={(event) => props.onChange(event.checked)}
       trackClass="w-9 h-5 rounded-full bg-muted-foreground/40 checked:bg-success"
@@ -2297,26 +2489,63 @@ function RouteRow(props: {
           onChange={(value) => props.onEdit(props.index(), { id: value })}
         />
       </SettingRow>
+      <Hint>这一行的名字，只用来在统计和日志里认这条线路；同名会被拒绝。</Hint>
+      {/* 类型 as a real choice, not an implication of the presence of `proxy`.
+          Before this the only signal that a route could be anything but 直连
+          was a tag on the row's header, so a user filling in fields had no
+          way to learn that 代理 exists — the Owner's 「我都看不明白」. */}
+      <SettingRow label="类型">
+        <Choice
+          testID={`choice-route-${props.index()}-kind`}
+          label="线路类型"
+          value={() => props.route().kind}
+          items={KIND_ITEMS}
+          onChange={(value) =>
+            props.onEdit(props.index(), {
+              kind: value as Route["kind"],
+              // Leaving 代理 drops the proxy: a direct route with one is a
+              // configuration the kernel refuses, and a value hidden behind
+              // a closed field is worse than no value.
+              proxy: value === "proxy" ? props.route().proxy : undefined,
+            })
+          }
+        />
+      </SettingRow>
+      <Hint>
+        直连 = 本机直接连服务器；代理 = 先连本机 Clash 之类的 HTTP 代理再出去；
+        中转 = 服务端再转发一跳（本版与直连同一路径，只是标签不同）。
+      </Hint>
       <SettingRow label="服务器">
         <Field
           testID={`field-route-${props.index()}-server`}
           label="服务器地址"
           value={props.route().server}
-          placeholder="host:port"
+          placeholder="127.0.0.1:28445"
           onChange={(value) => props.onEdit(props.index(), { server: value })}
         />
       </SettingRow>
+      <Hint>
+        隧道地址，host:port 格式。直连填服务端真实地址；走 SSH 隧道就填隧道本机端
+        （如 127.0.0.1:28445）。
+      </Hint>
       <SettingRow label="SNI">
         <Field
           testID={`field-route-${props.index()}-sni`}
           label="证书域名"
           value={props.route().serverName ?? ""}
-          placeholder="证书上的域名，空=按服务器地址推定"
+          // The placeholder is an example of a real value now, not a
+          // definition: 「证书上的域名，空=按服务器地址推定」 was accurate
+          // and unreadable to anyone who does not already know TLS.
+          placeholder="magpie.aiweb.xin"
           onChange={(value) =>
             props.onEdit(props.index(), { serverName: value === "" ? undefined : value })
           }
         />
       </SettingRow>
+      <Hint>
+        TLS 证书上的域名。留空则用服务器地址里的主机名（填 127.0.0.1 就会用
+        127.0.0.1，通常证书对不上）。走隧道时填隧道证书的域名。
+      </Hint>
       {/* The proxy field only for a proxy route: a direct route with a proxy
           is refused by the kernel's own validation, so the field would be an
           invitation to an invalid configuration. */}
@@ -2332,6 +2561,10 @@ function RouteRow(props: {
             }
           />
         </SettingRow>
+        <Hint>
+          本机代理的完整 URL，必须带协议头：http:// （CONNECT 隧道）或 socks5://
+          。如 http://127.0.0.1:17890（Clash 默认混合端口）。不支持用户名密码。
+        </Hint>
       </If>
       <SettingRow label="启用">
         <Toggle
@@ -2367,6 +2600,9 @@ function RouteRow(props: {
           <Text style={{ fontSize: 11, color: token("danger") }}>删除</Text>
         </View>
       </SettingRow>
+      <Hint>
+        「启用」只决定这条线路参不参与选路，不影响「测试连接」：停用的线路照样可以测。
+      </Hint>
       <Text
         testID={`probe-note-${props.index()}`}
         style={{
@@ -2387,6 +2623,86 @@ function RouteRow(props: {
           未启用：{props.route().disabledWhy}
         </Text>
       ) : null}
+    </View>
+  );
+}
+
+/// The worked example, folded away behind a trigger.
+///
+/// # Why it exists
+///
+/// The Owner's report was 「和 Golang 不完全一致，我都看不明白，更别说小白」
+/// and the requirement that a mid-level programmer can get a working
+/// configuration from intuition or from an error message. Hints explain each
+/// field; this example shows the **combination** — the one deployment this
+/// app's defaults describe (an SSH tunnel to a remote Rust server), with the
+/// ssh command that makes the loopback address real. A field explained alone
+/// still leaves "which values go together" unanswered, and that is the step a
+/// first-time user fails on.
+///
+/// Closed by default: the settings card is already long, and an open
+/// five-line block would push the route rows below the fold on a small
+/// window. `Collapsible` keeps the trigger's role and keyboard; the panel is
+/// the app's own text.
+function ExampleConfig() {
+  const open = signal(false);
+  return (
+    <View style={{ paddingBottom: 4 }}>
+      <View
+        role="button"
+        testID="toggle-example"
+        accessibilityLabel="示例配置"
+        accessibilityState={{ expanded: open() }}
+        class="flex-row items-center"
+        style={{ paddingVertical: 3, gap: 4 }}
+        hoverStyle={{ backgroundColor: token("hover") }}
+        onPress={() => open.set(!open())}
+      >
+        <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+          {open() ? "▾" : "▸"}
+        </Text>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+          示例配置：走本机 SSH 隧道到远程 Rust 服务端
+        </Text>
+      </View>
+      <If when={open()}>
+        <View
+          testID="example-config"
+          class="rounded-(--radius-control) border border-glass-edge"
+          style={{
+            padding: 8,
+            marginTop: 2,
+            gap: 2,
+            backgroundColor: token("field"),
+          }}
+        >
+          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14 }}>
+            先在终端把隧道立起来（远程 28444 是服务端实际监听的口）：
+          </Text>
+          <Text
+            class="text-foreground"
+            style={{ fontSize: 10.5, lineHeight: 14, fontFamily: token("font-mono") }}
+          >
+            ssh -N -L 127.0.0.1:28445:127.0.0.1:28444 你的服务器
+          </Text>
+          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14, paddingTop: 3 }}>
+            然后一条线路这样填：
+          </Text>
+          <Text
+            class="text-muted-foreground"
+            style={{ fontSize: 10.5, lineHeight: 15, fontVariant: ["tabular-nums"] }}
+          >
+            类型　直连{"\n"}
+            服务器 127.0.0.1:28445{"\n"}
+            证书域名 magpie.aiweb.xin{"\n"}
+            启用　开
+          </Text>
+          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14, paddingTop: 3 }}>
+            证书域名必须是服务端证书上的名字：这里连的是 127.0.0.1，但证书签给
+            magpie.aiweb.xin，留空会用 127.0.0.1 而握手失败。
+          </Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -2413,13 +2729,22 @@ function RouteRow(props: {
 ///    (`Application.setLaunchAtLogin`), read back after every write.
 ///  * **保留期** — a real input, in MiB, applied to the kernel's delta
 ///    history budget.
+///  * **日志保留** — a stated fact, not a control: this kernel evicts history
+///    by bytes (the row above) and the request ring holds 50 entries; there
+///    is no time-based retention to set. The Go `retainRow` exists because
+///    its kernel has one; saying so beats leaving the row out.
+///  * **显示区间** — a real choice. `ledger.ts`'s bucketing takes the span:
+///    the bars, the axis, both captions and both summaries are cut on it.
 ///
-/// **Not here**: 自动更新 / 更新镜像 / 软件更新 are absent because this build
-/// has no updater — inventing a row that pretends would be the same defect
-/// as the read-only fields in the other direction. 显示区间 (the chart's
-/// window) is a constant in `ledger.ts`, not kernel configuration; it is
-/// stated in the chart caption instead of offered as a field that would
-/// change nothing.
+/// 更新:
+///  * **自动更新 / 更新镜像** — shown, disabled, and labelled with the reason:
+///    this build has no update source (`nsh.json` has no `"updater"`) and
+///    cannot replace itself. The Go rows exist; naming the absence is the
+///    difference between 「少了一项」 and 「这一项为什么不适用」.
+///  * **软件更新** — a real 检查更新 press that asks `nsh/updater`, and the
+///    status line beside it. With no manifest the answer is the honest "本构建
+///    没有更新源", not "已是最新".
+///
 /// Whether the OS opens the app at login, as the system last said.
 ///
 /// Module-level, like every other fact this screen reads: the settings tab's
@@ -2434,6 +2759,57 @@ const launchAtLogin = signal(false);
 /// and the settings row says so in words instead of offering a switch that
 /// would do nothing — the Go `autoStartRow`'s 当前平台不支持 branch.
 const loginItemAvailable = signal<boolean | null>(null);
+
+/// What the app says about version and updates: whether this build can
+/// replace itself, and what the last check found.
+///
+/// The Go panel's `updateRow` reads the same three facts from its `update`
+/// package. This build has no update manifest (`nsh.json` has no `"updater"`,
+/// and the app is installed from a local package), so the honest state is
+/// "the updater reports nothing" — which is a **stated** result, not a
+/// silently missing row: 什么都没显示 and 显示「不支持」 are two different
+/// things, and the Owner's complaint is about the first.
+const shellVersion = signal("");
+/// `true` when `nsh/updater`'s `shellInfo()` names a version: that is the
+/// only case in which a check could ever find a newer build.
+const updaterPresent = signal<boolean | null>(null);
+/// The last check's outcome: `"checking"`, the kernel's message, or the
+/// sentence a successful check produced.
+const updateNote = signal("");
+const updateErr = signal(false);
+
+/// Asks the updater whether a newer build exists — the Go `checkUpdate`.
+///
+/// No manifest means `checkForUpdate` resolves `null`: the app is not behind,
+/// or it does not update here. The two cases produce different sentences, and
+/// `shellInfo()` is what tells them apart (`version` is `null` when the app
+/// has no `"updater"` in `nsh.json`).
+function checkUpdates(): void {
+  updateNote.set("正在检查更新…");
+  updateErr.set(false);
+  void updater.checkForUpdate({ locale: "zh-CN" }).then(
+    (update) => {
+      if (update === null) {
+        updateNote.set(
+          updaterPresent() === false
+            ? "本构建没有更新源（nsh.json 未配置 updater），检查更新不会找到新版本"
+            : "已是最新版本",
+        );
+        updateErr.set(false);
+        return;
+      }
+      updateNote.set(
+        `发现新版本 ${update.version}${update.canInstall ? "，可在下次启动时安装" : "，需手动下载"}`,
+      );
+      updateErr.set(false);
+    },
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      updateNote.set(`检查失败：${message}`);
+      updateErr.set(true);
+    },
+  );
+}
 
 function SettingsPane(props: {
   selected: () => string;
@@ -2550,6 +2926,10 @@ function SettingsPane(props: {
             onSubmit={() => apply()}
           />
         </SettingRow>
+        <Hint>
+          本机 HTTP 入口：客户端（r9842 CLI、别的程序）把请求发到这个地址。host 只能是
+          127.0.0.1 / 0.0.0.0 / localhost，端口 1–65535。
+        </Hint>
         <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 2 }}>
           监听地址改动要重新绑定，点「立即应用」时隧道会短暂重启。
         </Text>
@@ -2655,6 +3035,15 @@ function SettingsPane(props: {
             {dirty() ? "有改动尚未生效" : "与内核配置一致"}
           </Text>
         </View>
+
+        {/* The example, collapsible, because the fields above have to be
+            learnable without failing a handshake first. The Owner's words
+            were 「中级程序员要能自己基于直觉或错误信息实现配置」: an
+            example that names every field's value — and the ssh command that
+            makes the loopback address real — is what turns 直觉 into a
+            working configuration. Closed by default so it does not push the
+            route rows off a narrow window. */}
+        <ExampleConfig />
 
         <Divider style={{ marginVertical: 4 }} />
 
@@ -2771,9 +3160,143 @@ function SettingsPane(props: {
             内核 {formatMiB(listener.historyBytes)}
           </Text>
         </SettingRow>
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 4 }}>
-          磁盘上留多少 delta 基线；改完点「立即应用」生效。显示区间是图表的固定一小时窗口，不是内核配置，所以这里没有那一行。
-        </Text>
+        <Hint>
+          磁盘上留多少 delta 基线（不是日志，是压缩用的历史报文），单位 MiB；改完点「立即应用」生效。
+        </Hint>
+        <Divider style={{ marginVertical: 4 }} />
+        {/* 日志保留（时间维度）: the Go `retainRow`'s control. This build has
+            no time-based retention at all — the ring holds 50 requests
+            (`RECENT_CAPACITY`) and the kernel evicts history by **bytes**
+            (the 保留期 row above) — so the row is a **stated fact** with the
+            fixed value, never an editable dropdown that would change nothing.
+            The Owner's complaint was that a missing row reads as a missing
+            feature; 显示「不支持，当前固定 N」 answers it without pretending. */}
+        <SettingRow testID="setting-retain-window" label="日志保留">
+          <Text
+            class="text-muted-foreground"
+            style={{ flex: 1, fontSize: 11, fontVariant: ["tabular-nums"] }}
+          >
+            内核不支持：不落盘请求历史，只有内存里最近 50 条请求
+          </Text>
+        </SettingRow>
+        <Hint>
+          Go 版把带时间戳的统计写进 client-stats.json 并按小时/天淘汰；Rust 链路不写这份文件，
+          请求流只有内存里一个 50 条的环（重启即清空）。磁盘上唯一的保留是 delta 基线，
+          按字节预算淘汰（见上面的保留期）。没有「留多久」可调，所以这一行是事实，不是下拉。
+        </Hint>
+        <Divider style={{ marginVertical: 4 }} />
+        {/* 显示区间: the chart's horizontal span — the Go `windowRow`, and
+            genuinely configurable here: `ledger.ts`'s bucketing takes the
+            span, so the bars, their axis, their captions and their summaries
+            all move together. Saved in the app's storage so a restart keeps
+            the choice. */}
+        <SettingRow label="显示区间">
+          <Choice
+            testID="choice-chart-window"
+            label="显示区间"
+            value={chartWindow}
+            items={CHART_WINDOWS.map((window) => ({
+              value: window.value,
+              title: window.title,
+            }))}
+            onChange={(value) => {
+              chartWindow.set(value);
+              void Storage.setItem(CHART_WINDOW_KEY, value).catch(() => {});
+            }}
+          />
+        </SettingRow>
+        <Hint>
+          两张图的横轴跨度（每格 = 跨度 ÷ 30）：{windowLabel(windowMs())} 是每格{" "}
+          {slotLabel(windowMs())}。只影响绘图与摘要，不改内核配置。
+        </Hint>
+
+        {/* 更新: the Go `autoUpdateRow` / `mirrorRow` / `updateRow` group.
+            This build has no update source (`nsh.json` has no `"updater"`),
+            so the switch and the mirror are **named and disabled with the
+            reason**, and 检查更新 is a real press that reports what the
+            updater said. Declaring the absence is the point: the Owner's
+            report is 「这个设置页面还是少了很多东西」, and a block that
+            silently does not exist is exactly that complaint. */}
+        <GroupTitle text="更新" />
+        <SettingRow label="自动更新">
+          <Toggle
+            testID="switch-auto-update"
+            label="自动更新"
+            checked={false}
+            // Disabled, not a switch that takes presses and forgets them: the
+            // Go panel greys its switch out on a dev build for the same
+            // reason («让开关看起来可用、点下去却什么都不做，比灰掉它更让人困惑»).
+            disabled
+            onChange={() => {}}
+          />
+          <Text
+            testID="note-auto-update"
+            class="text-muted-foreground"
+            style={{ flex: 1, fontSize: 10.5, lineHeight: 14 }}
+          >
+            本构建不支持自动更新（无更新源，也不可替换自身）
+          </Text>
+        </SettingRow>
+        <Hint>
+          Go 版会在启动时检查并安装新版本；这里安装的是本地打包的 .app，
+          没有签名更新源，进程替换不了自己。开关保留为禁用，是为了说清缺的是什么。
+        </Hint>
+        <SettingRow label="更新镜像">
+          {/* A read-only field, not a dead input: `<Input>` has no `disabled`
+              on this build, and `readonly` says the same thing the row's text
+              does — the value is a fact, not something to type. */}
+          <Field
+            testID="field-update-mirror"
+            label="更新镜像"
+            value=""
+            placeholder="留空＝自动（内置加速链）"
+            readonly
+            onChange={() => {}}
+          />
+          <Text
+            class="text-muted-foreground"
+            style={{ flex: 1, fontSize: 10.5, numberOfLines: 1 }}
+          >
+            本构建无更新源
+          </Text>
+        </SettingRow>
+        <Hint>
+          下载更新包用的镜像前缀，多个用英文逗号分隔。本构建没有更新源，填入不会生效。
+        </Hint>
+        <SettingRow label="软件更新">
+          <View
+            role="button"
+            accessibilityLabel="检查更新"
+            testID="check-update"
+            class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+            style={{ paddingVertical: 4 }}
+            hoverStyle={{ backgroundColor: token("hover") }}
+            activeStyle={{ backgroundColor: token("selected") }}
+            onPress={() => checkUpdates()}
+          >
+            <Text class="text-foreground" style={{ fontSize: 11 }}>
+              检查更新
+            </Text>
+          </View>
+          <Text
+            testID="note-update"
+            style={{
+              flex: 1,
+              fontSize: 10.5,
+              lineHeight: 14,
+              color: updateErr() ? token("danger") : token("muted-foreground"),
+            }}
+          >
+            {updateNote() ||
+              (shellVersion() !== ""
+                ? `当前版本 ${shellVersion()}`
+                : "当前版本未知（运行时未报告）")}
+          </Text>
+        </SettingRow>
+        <Hint>
+          按一次真的问更新源（`nsh/updater` 的 checkForUpdate）；没有更新源时它会
+          如实回答「本构建没有更新源」，而不是假装已是最新。
+        </Hint>
 
         <GroupTitle text="诊断" />
         {/* The two failures this panel can show: a start that failed and a
@@ -2868,7 +3391,7 @@ function Panel() {
       <If when={!running() && lastError() !== ""}>
         <FailureLine />
       </If>
-      <If when={routeMixChips(records(), Date.now()) !== null}>
+      <If when={routeMixChips(records(), Date.now(), windowMs()) !== null}>
         <RouteMixStrip />
       </If>
       <VolumeCard />

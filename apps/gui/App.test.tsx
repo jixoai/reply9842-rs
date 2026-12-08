@@ -2273,3 +2273,221 @@ test("测试连接 reports a real handshake to the tunnel deployment, or its ref
   // running with its applied configuration.
   expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
 });
+
+/// A **disabled** route is still dialable from the settings page.
+///
+/// The Owner's first report: 「连接测试不应该要求一定启用」. The root cause was
+/// in the kernel path — `run_probe` handed `Config::normalize` a one-route
+/// config with `enabled: false`, and `normalize` rejects a list with no
+/// enabled route, so 测试连接 on a disabled route always failed with
+/// `at least one route must be enabled`. The Rust side has its own test
+/// (`probing_a_disabled_route_still_dials_it`); this one proves the **panel**
+/// path reaches it: the row's 测试连接 button, a disabled row, and a result
+/// that is a dial's outcome rather than a configuration error.
+///
+/// The route used is the second default row (`Go 28443`, disabled), and its
+/// server is a real host that answers TCP but not this tunnel's ALPN, so the
+/// possible outcomes are: a handshake failure or a non-tunnel protocol — both
+/// real dial results. What must **not** appear is 「至少」 / 「no enabled
+/// route」 / 「探测配置无效」, which is the regression.
+test("测试连接 dials a route that is switched off", async () => {
+  const app = await openSettings();
+  // The second route starts disabled — the row the Owner could not test.
+  expect(app.texts().join("\n")).toContain("已停用");
+
+  await app.press("id:probe-route-1");
+  await app.waitUntil(
+    () => !app.texts().join("\n").includes("正在拨号…"),
+    { timeout: 20_000 },
+  );
+
+  const screen = app.texts().join("\n");
+  // The configuration-level refusal must be gone. These are the words
+  // `normalize` and the probe's own wrapper use when the only route is off.
+  expect(screen).not.toContain("at least one route must be enabled");
+  expect(screen).not.toContain("至少一条线路");
+  expect(screen).not.toContain("探测配置无效");
+  // And the row did dial: it either reached the peer (通了) or reports the
+  // transport's own failure naming the address it tried — never a silent idle
+  // line, and never the configuration error. `118.26.39.57:28443` is the
+  // disabled route's server, so the sentence is about this route's dial.
+  expect(screen).toMatch(
+    /通了 · .*|隧道握手到 118\.26\.39\.57:28443 失败|PING 失败/,
+  );
+  // The route is still switched off, and the kernel's configuration is
+  // untouched: a probe never applies.
+  expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
+  expect(app.shows("id:switch-route-1-enabled")).toBe(true);
+  const menuOff = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as {
+    id: string;
+    enabled: boolean;
+  }[];
+  expect(menuOff.find((route) => route.id === "Go 28443")?.enabled).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// 设置页：每个字段要能凭直觉填对
+// ---------------------------------------------------------------------------
+//
+// The Owner's second report: 「和 Golang 不完全一致，我都看不明白，更别说小白」
+// and the bar that a mid-level programmer can get a working configuration from
+// intuition or from an error message. These tests pin the **words**: a hint
+// per field that says what it is and what to type, an explicit 类型 choice,
+// and an example that names a whole configuration.
+
+/// Every route field explains itself: what the value is, and what to type.
+///
+/// The assertions are on the hint sentences themselves, not on a count of
+/// rows: a rewrite that replaces 「host:port 格式」 with nothing has to fail.
+test("every route field carries a hint saying what to type", async () => {
+  const app = await openSettings();
+  const screen = app.texts().join("\n");
+
+  // 服务器: the shape and the tunnel example.
+  expect(screen).toContain("隧道地址，host:port 格式");
+  expect(screen).toContain("走 SSH 隧道就填隧道本机端");
+  // SNI: what it is, what an empty value does, and what to fill through a
+  // tunnel. 「留空会怎样」 is the part the Owner's report is about.
+  expect(screen).toContain("TLS 证书上的域名");
+  expect(screen).toContain("留空则用服务器地址里的主机名");
+  expect(screen).toContain("填 127.0.0.1 就会用 127.0.0.1");
+  // 名称: uniqueness is the rule, and it is stated.
+  expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
+  // 代理 (the proxy route's own hint): the required scheme and the refusal.
+  expect(screen).toContain("必须带协议头");
+  expect(screen).toContain("不支持用户名密码");
+});
+
+/// 类型 is a real choice, and choosing 代理 reveals the proxy field.
+///
+/// Before this, `kind` was only implied by the presence of a `proxy` value:
+/// a user filling in fields had no way to learn that anything but 直连
+/// exists. The row's tag showed 直连/代理/已停用, which is a label, not a
+/// control.
+///
+/// Driven from the keyboard, which is the documented way a headless run
+/// reaches a `Select`'s list: a pointer press opens the popup natively, and
+/// `nsh test`'s headless engine answers keys — `down` moves the highlight,
+/// `enter` chooses (`nsh test`'s own listbox tests do exactly this).
+test("the 类型 choice switches a route between direct and proxy", async () => {
+  const app = await openSettings();
+  // A direct route has no 代理 field: a direct route with a proxy is refused
+  // by the kernel, so the field would invite an invalid configuration.
+  expect(app.shows("id:field-route-0-proxy")).toBe(false);
+
+  await app.press("id:choice-route-0-kind >> label:线路类型");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  await app.wait(50);
+  // The proxy field appears, and the row's tag says 代理 — the control and
+  // the label agree.
+  expect(app.shows("id:field-route-0-proxy")).toBe(true);
+  expect(app.texts().join("\n")).toContain("代理");
+
+  // Choosing 直连 again drops the field **and** the value: a hidden proxy is
+  // not sent to the kernel.
+  await app.press("id:choice-route-0-kind >> label:线路类型");
+  await app.keyboard.press("up");
+  await app.keyboard.press("enter");
+  await app.wait(50);
+  expect(app.shows("id:field-route-0-proxy")).toBe(false);
+});
+
+/// The worked example exists, is folded away by default, and opens.
+///
+/// 「让中级程序员能照着配出来」 needs the combination of values, not one
+/// field explained at a time; the block is what answers that. It is closed by
+/// default so the route rows are not pushed below the fold.
+test("the example configuration is folded away and opens with a real config", async () => {
+  const app = await openSettings();
+  expect(app.texts().join("\n")).toContain("示例配置：走本机 SSH 隧道到远程 Rust 服务端");
+  expect(app.shows("id:example-config")).toBe(false);
+
+  await app.press("id:toggle-example");
+  expect(app.shows("id:example-config")).toBe(true);
+  const screen = app.texts().join("\n");
+  // The ssh command that makes the loopback address real, and the four
+  // values the example fills — each a value the app can actually dial.
+  expect(screen).toContain("ssh -N -L 127.0.0.1:28445:127.0.0.1:28444");
+  expect(screen).toContain("127.0.0.1:28445");
+  expect(screen).toContain("magpie.aiweb.xin");
+  expect(screen).toContain("证书域名必须是服务端证书上的名字");
+});
+
+// ---------------------------------------------------------------------------
+// 设置页：补齐 Go 版的设置项
+// ---------------------------------------------------------------------------
+//
+// The Owner's third report: 「这个设置页面还是少了很多东西」. Every row here
+// is either a real control or a stated fact with the reason — never a
+// silently absent block.
+
+/// 显示区间 is a real choice that really changes the chart's span.
+///
+/// `ledger.ts`'s bucketing takes the span, so this is a control with an
+/// effect: choosing 6 小时 cuts 30 slots of 12 minutes, and the volume card's
+/// caption says so. The default stays 1 小时, which is what every earlier
+/// reading describes.
+test("显示区间 changes the chart's bucket grid and its caption", async () => {
+  const app = await openSettings();
+  expect(app.texts().join("\n")).toContain("每格 2 分钟");
+
+  // One `down` moves the highlight from the **chosen** row (1 小时) to the
+  // next one (6 小时); `enter` chooses it.
+  await app.press("id:choice-chart-window >> label:显示区间");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  await app.wait(50);
+
+  // The hint follows the choice (6 小时 ÷ 30 = 12 分钟) …
+  const settings = app.texts().join("\n");
+  expect(settings).toContain("6 小时 是每格 12 分钟");
+
+  // … and so does the chart: the panel's caption is computed from the same
+  // span, which is the whole point of making it a field.
+  await app.press("面板");
+  expect(app.texts().join("\n")).toContain("每格 12 分钟");
+});
+
+/// 日志保留 is a **stated fact**, not an editable control: this build has no
+/// time-based retention, and saying 「不支持」 is the difference between a
+/// missing row and an answered question.
+test("日志保留 states what the kernel does instead of offering a dead control", async () => {
+  const app = await openSettings();
+  const screen = app.texts().join("\n");
+  expect(screen).toContain("日志保留");
+  expect(screen).toContain("内核不支持：不落盘请求历史，只有内存里最近 50 条请求");
+  // The reason is stated, with the Go comparison the Owner asked about.
+  expect(screen).toContain("Go 版把带时间戳的统计写进 client-stats.json");
+});
+
+/// The 更新 group is present and honest: the switch and the mirror are
+/// disabled with the reason, and 检查更新 is a real press whose answer is the
+/// updater's.
+test("the 更新 group names what this build cannot do, and checks for real", async () => {
+  const app = await openSettings();
+  const screen = app.texts().join("\n");
+  expect(screen).toContain("更新");
+  expect(screen).toContain("自动更新");
+  expect(screen).toContain("本构建不支持自动更新（无更新源，也不可替换自身）");
+  expect(screen).toContain("更新镜像");
+  expect(screen).toContain("软件更新");
+  // The switch and the mirror are **disabled**, not switches/inputs that
+  // take a press and forget it. `enabled()` is false for a disabled switch,
+  // and `readonly` makes an input copy-only — the difference between a
+  // control that would do nothing and a control that says so.
+  expect(app.enabled("id:switch-auto-update")).toBe(false);
+  expect(app.enabled("id:field-update-mirror")).toBe(false);
+
+  // 检查更新 asks the updater. This build has no manifest, so the honest
+  // answer is the absence — never 「已是最新」 for an app that cannot check.
+  await app.press("id:check-update");
+  await app.waitUntil(
+    () => !app.texts().join("\n").includes("正在检查更新…"),
+    { timeout: 15_000 },
+  );
+  const note = app.texts().find((text) => text.startsWith("本构建没有更新源") || text === "已是最新版本" || text.startsWith("发现新版本") || text.startsWith("检查失败")) ?? "";
+  expect(note.length).toBeGreaterThan(0);
+  expect(note).toMatch(/本构建没有更新源|已是最新版本|发现新版本|检查失败/);
+});
+
