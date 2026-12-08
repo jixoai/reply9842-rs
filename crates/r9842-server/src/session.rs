@@ -1045,12 +1045,15 @@ impl Connection {
         ReplayOutcome::Replayed
     }
 
-    /// Books a refusal into the stats as a normal-request record.
+    /// Books a refusal into the stats as a decision record.
     ///
     /// The request continues to the upstream, so it will produce its own
     /// record. This one exists purely so the plugin's counters see the refusal
     /// (a request that is rejected and then succeeds must not look like a
-    /// plain miss).
+    /// plain miss). `stats.rs::record` recognises it by `replay_reject` and
+    /// keeps it out of `requests`/`ok`/`failed`: a rejection is the plugin's
+    /// judgement, not the request's outcome, and its `status: 0` must not read
+    /// as a transport failure.
     fn record_replay_reject(&self, request: &Request, started: Instant, reason: ReplayReject) {
         self.stats.record(&RequestRecord {
             method: request.method.clone(),

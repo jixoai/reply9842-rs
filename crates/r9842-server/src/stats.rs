@@ -126,8 +126,11 @@ struct Counters {
     //
     // Three numbers answer the three questions an operator asks about a cache:
     // how often did it serve (hits), how often did it refuse something it found
-    // (rejects), and how much did it save (bytes). "Miss" needs no counter: it
-    // is `requests - hits - rejects`.
+    // (rejects), and how much did it save (bytes). "Miss" needs no counter of
+    // its own: a request not served from the cache is the remainder
+    // (`requests - hits`), and a reject is separately visible so a low hit
+    // rate can be attributed. The reject decisions are deliberately absent
+    // from `requests` (see [`Stats::record`]): they are not request outcomes.
     replay_hits: AtomicU64,
     replay_rejects: AtomicU64,
     replay_saved_bytes: AtomicU64,
@@ -159,10 +162,21 @@ pub struct Snapshot {
     /// Seconds since the server started.
     pub uptime_secs: u64,
     /// Total finished requests.
+    ///
+    /// A `replay-reject` decision record is **not** a request and is not
+    /// counted here: it is the plugin's judgement about a stored entry, written
+    /// before the request goes to the upstream, and the request it refused has
+    /// its own record. Replay hits, by contrast, *are* requests — a client
+    /// asked and got a complete response.
     pub requests: u64,
     /// Requests whose upstream status was 2xx.
     pub ok: u64,
-    /// Everything else, including transport failures.
+    /// Requests whose status was anything else, including transport failures
+    /// (`status: 0`).
+    ///
+    /// A `replay-reject` record also carries `status: 0` but is a decision,
+    /// not an outcome, so it never lands here: counting it would present the
+    /// plugin working correctly as upstream instability.
     pub failed: u64,
     /// Requests whose delta base resolved.
     pub delta_hits: u64,
@@ -238,38 +252,54 @@ impl Stats {
         }
     }
 
-    /// Records one finished request.
+    /// Records one finished request, or one replay-reject decision.
+    ///
+    /// A record carrying `replay_reject` is a decision, not a request outcome:
+    /// it only moves the `replay.*` counters, never `requests`/`ok`/`failed`
+    /// and never the byte totals.
     ///
     /// The JSON line is formatted before the lock is taken, so the critical
     /// section is one `write_all` on an open file.
     pub fn record(&self, record: &RequestRecord) {
-        // Counters first: they are what `snapshot()` serves, and they must be
-        // visible even when no log file is configured.
-        self.counters.requests.fetch_add(1, Ordering::Relaxed);
-        if record.status != 0 && (200..300).contains(&record.status) {
-            self.counters.ok.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.counters.failed.fetch_add(1, Ordering::Relaxed);
-        }
-        if record.enc == "dcz2" {
-            if record.base_hit {
-                self.counters.delta_hits.fetch_add(1, Ordering::Relaxed);
+        // A record carrying `replay_reject` is a **decision**, not a request
+        // outcome: the plugin found a stored entry, judged it unreplayable, and
+        // stepped aside. The request itself goes to the upstream and logs its
+        // own record on the very next line. Counting the decision here would
+        // make `requests` include the same request twice and, because a reject
+        // is emitted with `status: 0`, charge it to `failed` — an operator
+        // would read a plugin doing its job as upstream instability. So it is
+        // routed to the `replay.*` counters only. The byte totals are skipped
+        // with it: they are zero for these records today, and the skip states
+        // the intent instead of relying on that staying true.
+        if record.replay_reject.is_none() {
+            // Counters first: they are what `snapshot()` serves, and they must
+            // be visible even when no log file is configured.
+            self.counters.requests.fetch_add(1, Ordering::Relaxed);
+            if record.status != 0 && (200..300).contains(&record.status) {
+                self.counters.ok.fetch_add(1, Ordering::Relaxed);
             } else {
-                self.counters.delta_misses.fetch_add(1, Ordering::Relaxed);
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
             }
+            if record.enc == "dcz2" {
+                if record.base_hit {
+                    self.counters.delta_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters.delta_misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.counters
+                .up_raw
+                .fetch_add(record.up_raw, Ordering::Relaxed);
+            self.counters
+                .up_wire
+                .fetch_add(record.up_wire, Ordering::Relaxed);
+            self.counters
+                .down_raw
+                .fetch_add(record.down_raw, Ordering::Relaxed);
+            self.counters
+                .down_wire
+                .fetch_add(record.down_wire, Ordering::Relaxed);
         }
-        self.counters
-            .up_raw
-            .fetch_add(record.up_raw, Ordering::Relaxed);
-        self.counters
-            .up_wire
-            .fetch_add(record.up_wire, Ordering::Relaxed);
-        self.counters
-            .down_raw
-            .fetch_add(record.down_raw, Ordering::Relaxed);
-        self.counters
-            .down_wire
-            .fetch_add(record.down_wire, Ordering::Relaxed);
 
         // Replay plugin. A hit and a rejection are mutually exclusive: a hit
         // never consults the criteria (it was judged before the response was
@@ -563,7 +593,9 @@ mod tests {
         hit.replay_saved_bytes = 4096;
         stats.record(&hit);
 
-        let mut rejected = record(200, "identity", false);
+        // A reject is emitted as `status: 0` / `enc: "replay-reject"`, which is
+        // exactly the shape that used to land in `failed`.
+        let mut rejected = record(0, "replay-reject", false);
         rejected.replay_reject = Some("non-2xx");
         stats.record(&rejected);
 
@@ -572,13 +604,66 @@ mod tests {
         assert_eq!(snapshot.replay_rejects, 1);
         assert_eq!(snapshot.replay_saved_bytes, 4096);
         assert_eq!(snapshot.replay_reject_non_2xx, 1);
-        // A rejection is not a hit: `requests` counts both records, so the
-        // two counters must partition them, not overlap.
+        // A hit is a request — the client asked and got a complete response —
+        // so `requests` includes it. A rejection is not: it is the plugin's
+        // decision about a stored entry, and the request it refused logs its
+        // own record afterwards. The old assertion here said
+        // `hits + rejects == requests`; that held only while decisions were
+        // counted as requests, which is what charged them to `failed` and
+        // overstated `requests` (issue #13). The real invariant is pinned
+        // directly by the total: `0` would mean the hit was dropped, `2` that
+        // the reject was counted.
         assert_eq!(
-            snapshot.replay_hits + snapshot.replay_rejects,
-            snapshot.requests,
-            "hits and rejects must partition the recorded requests"
+            snapshot.requests, 1,
+            "one hit plus one reject decision must yield one request: a hit \
+             is a request, a reject decision is not"
         );
+    }
+
+    #[test]
+    fn a_reject_decision_moves_nothing_but_the_replay_counters() {
+        // The whole point of the fix: `status: 0` on a decision record must
+        // not read as a transport failure. A genuine transport failure still
+        // must — `counters_split_ok_and_failed_on_status` pins that side.
+        let stats = Stats::null();
+        let mut rejected = record(0, "replay-reject", false);
+        rejected.replay_reject = Some("incomplete");
+        // Deliberately non-zero bytes: the skip must not depend on these
+        // being zero today.
+        rejected.up_raw = 100;
+        rejected.up_wire = 40;
+        rejected.down_raw = 200;
+        rejected.down_wire = 200;
+        stats.record(&rejected);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 0, "a decision is not a request");
+        assert_eq!(snapshot.ok, 0);
+        assert_eq!(snapshot.failed, 0, "a decision is not a failure");
+        assert_eq!(snapshot.replay_hits, 0);
+        assert_eq!(snapshot.replay_rejects, 1);
+        assert_eq!(snapshot.replay_reject_incomplete, 1);
+        assert_eq!(snapshot.up_raw, 0, "a decision carries no traffic");
+        assert_eq!(snapshot.up_wire, 0);
+        assert_eq!(snapshot.down_raw, 0);
+        assert_eq!(snapshot.down_wire, 0);
+    }
+
+    #[test]
+    fn a_transport_failure_with_no_status_still_counts_as_failed() {
+        // The other direction of the same discrimination: `status: 0` on a
+        // real request means the upstream never answered, which is exactly
+        // what `failed` is for.
+        let stats = Stats::null();
+        let mut failed = record(0, "identity", false);
+        failed.err = "upstream reset".to_owned();
+        stats.record(&failed);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.ok, 0);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.up_raw, 100, "a real request still moves the bytes");
     }
 
     #[test]

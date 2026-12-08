@@ -456,11 +456,17 @@ rate explainable:
 A `replay-reject` line has `status: 0` because it is a **decision record**: the
 client never sees it. The response it does see is the `identity`/`zstd`/`dcz2`
 line immediately after. So **one rejected request leaves two log lines but is
-one request** — the snapshot's `requests` counts it once (the reject record),
-and `replay_hits + replay_rejects` partitions those requests by construction
-(`stats.rs::replay_counters_separate_hits_from_rejects` asserts this). If you
-tally `server.jsonl` by hand instead, count the reject line and skip the one
-after it, or `grep -v '"status":0'` — otherwise every reject is counted twice.
+one request** — and that request is the second line. The decision record does
+not move `requests`, `ok` or `failed` at all (`stats.rs::record` routes it to
+the `replay.*` counters only), so a reject never shows up as a failure and the
+snapshot's `requests` is always exactly `ok + failed`. `replay_hits` is part of
+`requests` (a hit is a request that got a complete response), while
+`replay_rejects` is not — reject records are decisions, not outcomes, so the
+two no longer add up to the total
+(`stats.rs::replay_counters_separate_hits_from_rejects` pins both facts). If
+you tally `server.jsonl` by hand, skip the lines that carry `"replay_reject"`
+(`grep -v '"replay_reject"'`) — not `"status":0`, which would also drop real
+transport failures — or you will count one rejected request twice.
 
 ## 6. Shutdown
 
