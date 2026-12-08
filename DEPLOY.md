@@ -23,6 +23,41 @@ cargo build --release -p r9842-server
 There is no packaging, no service unit and no updater in this repository yet.
 The binary is a single file plus its certificate and two directories.
 
+### Cross-compiling for a Linux host
+
+`cargo build --release` produces a binary for **this** machine. Building on
+macOS and copying it to a Linux server yields systemd's
+`main process exited, code=exited, status=203/EXEC` — `203` is exec format
+error, and it means the file is a Mach-O, not an ELF. Confirm before shipping:
+
+```bash
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17 -p r9842-server -p r9842-cli
+file target/x86_64-unknown-linux-gnu/release/r9842-server
+# must say: ELF 64-bit LSB ..., x86-64
+```
+
+The `.2.17` suffix pins the glibc floor (`cargo-zigbuild` needs `zig` on
+`PATH`). Check `ldd --version` on the host first: a binary built against a
+newer glibc will not start on an older one, and the error
+(`GLIBC_2.xx not found`) only appears when systemd tries to run it.
+
+### Replacing a running binary
+
+`cp new /opt/x/r9842-server` fails with **`Text file busy`**: a running
+executable cannot be overwritten in place. Copy beside it and rename —
+`rename(2)` swaps the directory entry, which the running process does not
+object to:
+
+```bash
+cp new /opt/x/r9842-server.new && chmod 755 /opt/x/r9842-server.new
+mv -f /opt/x/r9842-server.new /opt/x/r9842-server
+systemctl restart reply9842-rs-server
+```
+
+Keep the previous binary as `r9842-server.prev`; that is the rollback — the
+`ExecStart` path does not change, so restoring is `mv` + `restart`. State
+survives either direction (§6).
+
 ## 2. Required flags
 
 ```bash
@@ -51,6 +86,7 @@ message when one is missing. Everything else has a default.
 | `-max-conns N` | 32 | concurrent connections (TCP and QUIC share one semaphore) |
 | `-proxy-protocol` | off | consume one PROXY v1 line before TLS (behind a TCP proxy) |
 | `-quic` | off | also listen on UDP on the same port |
+| `-no-replay` | off (**replay is on**) | turn idempotent replay off. Replay is a **separate** offer bit, not part of the AI-SSE group, so disabling it costs no compression layer |
 | `-log PATH` | off | per-request JSONL |
 | `-stats PATH` | off | periodic stats snapshot, rewritten in place |
 
@@ -366,7 +402,19 @@ ms_total, ms_encode, ms_decode, ms_wire, ms_upstream, route/transport
   "up_raw": 981000000,
   "up_wire": 120400000,
   "down_raw": 78000000,
-  "down_wire": 78000000
+  "down_wire": 78000000,
+  "replay": {
+    "hits": 312,
+    "rejects": 7,
+    "saved_bytes": 4194304,
+    "reject_reasons": {
+      "incomplete": 0,
+      "non_2xx": 6,
+      "empty_body": 1,
+      "canceled": 0,
+      "upstream_error": 0
+    }
+  }
 }
 ```
 
@@ -375,11 +423,44 @@ latency percentiles and no `statuses`/`encodings` histograms in this
 snapshot** — the Go server publishes those, the Rust one does not yet. If you
 need p50/p90, aggregate `server.jsonl` yourself.
 
+`replay.reject_reasons` is why the plugin **declined** a stored entry, and the
+distinction matters when a hit rate looks low:
+
+| reason | meaning | what to do |
+|---|---|---|
+| `incomplete` | the sidecar says the upstream never finished this body — a process killed during `commit_part` | a crash artefact, not an upgrade one: every committed entry carries `"final":true` (§6) |
+| `non_2xx` | the stored head was outside `200..300` (3xx included) | the upstream is answering errors; the entry is deleted, not retried |
+| `empty_body` | a 2xx that carried no bytes | the upstream was broken but said nothing |
+| `canceled` | the client walked away mid-exchange | the stored prefix is not a complete answer |
+| `upstream_error` | the upstream ended in error, so the prefix is truncated | — |
+
+A **reject is not a miss**. A miss (no entry at all) is not counted anywhere:
+the request simply goes to the upstream. A reject means an entry existed and
+`replay::judge` refused it.
+
 `enc` in the per-request log is the request encoding: `identity`, `zstd`,
 `dcz2`, or `delta-miss`. A `delta-miss` means the client compressed against a
 base this server does not have — normal on a fresh server, and the client
 re-sends in full. `delta_hits`/`delta_misses` in the snapshot are those same
 two outcomes counted.
+
+`enc` also carries the **non-upstream** outcomes, which are what make a hit
+rate explainable:
+
+| `enc` | status | what it means |
+|---|---|---|
+| `replay` | the stored 2xx | answered from the region; the upstream was not contacted (`ms_upstream: 0`) |
+| `replay-reject` | `0` | an entry was found and refused; the real request follows on the next line |
+| `resume-replay` | `0` | `RESUME` served a stored prefix, not `IDEMPOTENT_REPLAY` |
+
+A `replay-reject` line has `status: 0` because it is a **decision record**: the
+client never sees it. The response it does see is the `identity`/`zstd`/`dcz2`
+line immediately after. So **one rejected request leaves two log lines but is
+one request** — the snapshot's `requests` counts it once (the reject record),
+and `replay_hits + replay_rejects` partitions those requests by construction
+(`stats.rs::replay_counters_separate_hits_from_rejects` asserts this). If you
+tally `server.jsonl` by hand instead, count the reject line and skip the one
+after it, or `grep -v '"status":0'` — otherwise every reject is counted twice.
 
 ## 6. Shutdown
 
@@ -447,6 +528,24 @@ WantedBy=multi-user.target
 
 That last row is why a 256 MB dictionary does not cost 256 MB at boot:
 `rebuild_index` stats each file rather than reading it.
+
+### Replay entries survive an upgrade of this binary
+
+`replay::judge` requires `Meta::final_`, but that field is not new: the disk
+region has written `"final":true` since `63c3481` (the region's first commit,
+2026-12-04). So a region written by any earlier Rust binary is fully
+serviceable after an upgrade — **the cache is warm, not reset**.
+
+Verified on the 2026-12-09 deploy: 113 entries dated 12-05 were hydrated at
+startup and every one carried `"final":true` (`grep -L final *.meta` → 0
+files). `reject_reasons.incomplete` stayed at 0.
+
+The distinction the field buys is therefore **not** "old format vs new format"
+— it is "committed vs crashed mid-write". A process killed during
+`commit_part` leaves a sidecar that `judge` refuses, which is exactly what
+must happen and what Go cannot detect (its `hydrateOne` marks every entry
+`complete` unconditionally). Do not read `incomplete` rejects as an upgrade
+artefact; they are a crash artefact.
 
 ## 7. Not covered by this deployment
 
