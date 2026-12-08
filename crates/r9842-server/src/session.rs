@@ -37,6 +37,7 @@ use crate::framing::{
     BoxedStream, FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream,
 };
 use crate::options::ServerOptions;
+use crate::replay::{LiveState, ReplayReject, judge};
 use crate::stats::{RequestRecord, Stats};
 use crate::upstream::{self, UpstreamRequest, UpstreamSettings};
 use crate::wirecodes;
@@ -166,6 +167,12 @@ pub(crate) struct Connection {
     active: Option<Active>,
     /// Set when the peer must not be written to again.
     peer_gone: bool,
+    /// Features actually agreed in `HELLO_ACK` (the intersection).
+    ///
+    /// Distinct from `options.features`, which is what this deployment *offers*.
+    /// A plugin must gate on the negotiated set, not the offered one: serving a
+    /// client from a cache it never asked for is invisible to it.
+    negotiated: Feature,
 }
 
 impl Connection {
@@ -193,6 +200,7 @@ impl Connection {
             transport,
             active: None,
             peer_gone: false,
+            negotiated: Feature::NONE,
         };
         connection.run().await
     }
@@ -343,9 +351,10 @@ impl Connection {
             return HandshakeResult::Refused;
         }
 
+        let negotiated = self.options.features.intersection(hello.features);
         let ack = HelloAck {
             protocol_version: PROTOCOL_VERSION,
-            features: self.options.features.intersection(hello.features),
+            features: negotiated,
             max_frame: self.options.max_frame,
             max_request_bytes: self.options.max_request_bytes,
             resume_ttl_secs: self.options.resume_ttl_secs(),
@@ -357,6 +366,7 @@ impl Connection {
                 if self.write(&frame).await.is_err() {
                     return HandshakeResult::PeerGone;
                 }
+                self.negotiated = negotiated;
                 HandshakeResult::Ok
             }
             Err(error) => {
@@ -521,6 +531,25 @@ impl Connection {
             }
         };
 
+        // ---- Idempotent replay (the plugin) ----
+        //
+        // Placed **before** the buffer and retention are constructed: a replay
+        // is a read of an existing entry, so allocating a fresh buffer and a
+        // fresh spool file for it would be pure waste — and would leave an
+        // empty `.part` behind for every replayed request.
+        //
+        // Gated on all three of: the feature is negotiated for this
+        // connection, the client set the per-request flag, and a usable entry
+        // exists. Any of the three missing is a normal upstream call.
+        if self.replay_enabled() && request.flags.contains(RequestFlags::IDEMPOTENT_REPLAY) {
+            match self.try_replay(&request, plaintext.len(), started).await {
+                ReplayOutcome::Replayed => return FrameAction::Continue,
+                ReplayOutcome::Proceed => {}
+                ReplayOutcome::Continue => return FrameAction::Continue,
+                ReplayOutcome::Stop => return FrameAction::Stop,
+            }
+        }
+
         // Retention decides the buffer's lifetime policy, so it must be known
         // before the buffer exists.
         //
@@ -534,8 +563,30 @@ impl Connection {
         // A non-retained response is a pure stream: nothing will ever ask for
         // an earlier byte, so the writer releases chunks as it sends them and
         // the resident set stays at one chunk, not the whole body.
-        let retains = self.options.features.contains(Feature::RESUME)
+        //
+        // Retention is also required for replay, and that coupling is
+        // deliberate rather than incidental: a response can only be replayed
+        // if its body was kept, and the only mechanism that keeps one is
+        // retention. The two flags are therefore **implications**, not
+        // independent options —
+        //
+        //   RESUME_ENABLED      → retain (whether or not replay is asked for)
+        //   IDEMPOTENT_REPLAY   → retain (a replayable response must be kept)
+        //
+        // A client asking only for replay still pays the retention cost, which
+        // is the honest accounting: it is asking the server to hold a body on
+        // its behalf. The alternative — replay without retention — could only
+        // "work" for a response the server happened to keep for someone else,
+        // i.e. it would be a silent no-op that looked like a feature.
+        //
+        // Note the `RESUME` bit is **not** required for the replay arm: a
+        // deployment may offer replay without offering resumption (both are
+        // separate bits), and replay still needs a retained body.
+        let wants_replay =
+            self.replay_enabled() && request.flags.contains(RequestFlags::IDEMPOTENT_REPLAY);
+        let resume_retains = self.options.features.contains(Feature::RESUME)
             && request.flags.contains(RequestFlags::RESUME_ENABLED);
+        let retains = resume_retains || wants_replay;
         // A retention handle exists for **every** retained response, with or
         // without a disk region. It is what routes each chunk and keeps the
         // store's byte accounting current as the body grows; constructing it
@@ -712,6 +763,9 @@ impl Connection {
             ms_upstream: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             transport: self.transport,
             err: String::new(),
+            replay: false,
+            replay_reject: None,
+            replay_saved_bytes: 0,
         };
 
         let head = ResponseHead {
@@ -771,6 +825,251 @@ impl Connection {
             stop,
         });
         FrameAction::Continue
+    }
+
+    /// Whether the idempotent-replay plugin is active on this connection.
+    ///
+    /// Two gates, both required: the deployment advertises the feature and the
+    /// client negotiated it. A client that never asked for replay must not have
+    /// its responses silently served from a cache — it asked for a fresh
+    /// upstream call and would have no way to tell the difference.
+    fn replay_enabled(&self) -> bool {
+        self.options.features.contains(Feature::IDEMPOTENT_REPLAY)
+            && self.negotiated.contains(Feature::IDEMPOTENT_REPLAY)
+    }
+
+    /// Serves a repeated request from the idempotency region, or steps aside.
+    ///
+    /// A `Proceed` result is the common case and is not an error: no entry, or
+    /// one that the criteria refuse. The refusal is recorded so the counters
+    /// can explain a low hit rate, then the request continues down the normal
+    /// upstream path.
+    async fn try_replay(
+        &mut self,
+        request: &Request,
+        plaintext_len: usize,
+        started: Instant,
+    ) -> ReplayOutcome {
+        // Memory first (an entry this process is still producing or finished),
+        // then the disk region (the blue-green / restart case). This is the
+        // same lookup order `on_resume` uses, for the same reason.
+        let Some(retained) = self.live_entry_or_disk(&request.idem_key) else {
+            return ReplayOutcome::Proceed;
+        };
+        let (status, headers, total, done, canceled, failed) = {
+            let inner = retained.buffer.lock();
+            (
+                inner.status,
+                inner.headers.clone(),
+                inner.total,
+                inner.done,
+                inner.canceled,
+                inner.error.is_some(),
+            )
+        };
+
+        // An entry still being produced is *attachable*, not replayable: the
+        // caller would get the first half now and the rest as it arrives, which
+        // is exactly what `RESUME` is for. Idempotent replay answers a
+        // **completed** response, so an unfinished one is a miss rather than a
+        // rejection — nothing is wrong with it, it is just early.
+        if !done {
+            return ReplayOutcome::Proceed;
+        }
+
+        let Some(status) = status else {
+            // No head is a rejection, not a miss: the entry exists and is
+            // complete but describes nothing. Treat as non-2xx (status 0).
+            self.record_replay_reject(request, started, ReplayReject::NonSuccess(0));
+            // Drop it so the next identical request does not re-read it.
+            self.store.remove(&request.idem_key);
+            if let Some(idem) = self.idem.as_ref() {
+                idem.remove(&request.idem_key);
+            }
+            return ReplayOutcome::Proceed;
+        };
+
+        // The criteria. `Meta` is what a restart would have to rely on, so the
+        // judge takes it rather than the live buffer's fields: an entry that
+        // passes here also passes after a blue-green handover.
+        let meta = crate::Meta {
+            idem_key: crate::idem::hex(&request.idem_key),
+            status,
+            headers: headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect(),
+            body_len: total,
+            final_: done,
+            created_at: 0,
+        };
+        let live = LiveState {
+            canceled,
+            upstream_error: failed,
+        };
+        if let Err(reason) = judge(&meta, live) {
+            self.record_replay_reject(request, started, reason);
+            // Rejected entries are **removed**, not merely flagged. Go only
+            // sets `uncacheable` (spool.go:871) and leaves the body to occupy
+            // the region until LRU eviction; repeating that here would keep
+            // paying the read cost of a body that can never be served.
+            self.store.remove(&request.idem_key);
+            if let Some(idem) = self.idem.as_ref() {
+                idem.remove(&request.idem_key);
+            }
+            return ReplayOutcome::Proceed;
+        }
+
+        self.serve_replay(request, retained, plaintext_len, status, total, started)
+            .await
+    }
+
+    /// Looks up a retained entry in memory, then on disk.
+    ///
+    /// A disk hit is **not** inserted into the in-flight store: its bytes are
+    /// already committed and charged to the region's budget, and putting it
+    /// back would double-count and invite the bytes back into RAM.
+    fn live_entry_or_disk(&self, idem_key: &[u8; 32]) -> Option<Arc<Retained>> {
+        if let Some(retained) = self.store.get_live(idem_key, Instant::now()) {
+            return Some(retained);
+        }
+        self.rehydrate_from_disk(idem_key)
+    }
+
+    /// Writes a judged-good stored response to the client.
+    ///
+    /// Structurally this is the `RESUME` writer with `from = 0`: the same
+    /// `RESPONSE_HEAD` → `RESPONSE_CHUNK`* → `RESPONSE_END` sequence, so a
+    /// client that can decode one can decode the other. The only difference is
+    /// the record it leaves behind (`enc: "replay"`, `replay: true`), which is
+    /// what makes the plugin's work visible.
+    async fn serve_replay(
+        &mut self,
+        request: &Request,
+        retained: Arc<Retained>,
+        plaintext_len: usize,
+        status: u16,
+        total: u64,
+        started: Instant,
+    ) -> ReplayOutcome {
+        let state = Arc::clone(&retained.buffer);
+        let spilled = state.spill();
+        let headers = state.lock().headers.clone();
+
+        let head = ResponseHead {
+            request_id: request.request_id,
+            status,
+            flags: ResponseFlags::NONE,
+            encoding: ResponseEncoding::Identity,
+            // `-1` (length unknown) like every other response this server
+            // emits, including the normal upstream path and the Go server
+            // (`main.go:537`). The real total is carried by `RESPONSE_END`.
+            // Sending the known length here would be a second convention for
+            // the same field, and the client's reader is written for the
+            // streaming one.
+            body_len: -1,
+            headers,
+        };
+        let frame = match head.to_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.send_error(request.request_id, wirecodes::BAD_FRAME, &error.to_string())
+                    .await;
+                return ReplayOutcome::Continue;
+            }
+        };
+        if self.write(&frame).await.is_err() {
+            return ReplayOutcome::Stop;
+        }
+
+        // A replayed body is already counted: the request that produced it
+        // recorded the upstream bytes. Recording `up_raw`/`down_raw` again
+        // would double-count the traffic, so only the replay facts are kept —
+        // the same rule `on_resume` follows.
+        let record = RequestRecord {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status,
+            enc: "replay",
+            base_hit: false,
+            up_raw: plaintext_len as u64,
+            up_wire: request.body.len() as u64,
+            down_raw: total,
+            down_wire: total,
+            ms_total: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            // No upstream call happened, so this is genuinely zero. It is also
+            // the one honest way to *detect* a replay from a log: Go logs the
+            // producing request's encoding here, so its replays look like
+            // fresh calls with an implausibly small `ms_upstream`.
+            ms_upstream: 0,
+            transport: self.transport,
+            err: String::new(),
+            replay: true,
+            replay_reject: None,
+            replay_saved_bytes: total,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let cursor = match &spilled {
+            // A spilled body has an empty chunk list; the offset is the only
+            // position that works.
+            Some(_) => Cursor {
+                offset: 0,
+                ..Cursor::default()
+            },
+            None => Cursor::from_offset(&state.lock().chunks, 0),
+        };
+        let writer = tokio::spawn(stream_frames(FrameSink {
+            buffer: Arc::clone(&state),
+            writer: Arc::clone(&self.writer),
+            request_id: request.request_id,
+            // The TTL window belongs to this read: a replay must not extend a
+            // deadline indefinitely just because it was served again.
+            ticker: RetainTicker {
+                retained: None,
+                ttl: self.options.resume_ttl,
+            },
+            cursor,
+            stop: Arc::clone(&stop),
+            stats: Arc::clone(&self.stats),
+            record,
+        }));
+        self.active = Some(Active {
+            request_id: request.request_id,
+            idem_key: request.idem_key,
+            buffer: state,
+            pump: None,
+            writer,
+            retained: true,
+            stop,
+        });
+        ReplayOutcome::Replayed
+    }
+
+    /// Books a refusal into the stats as a normal-request record.
+    ///
+    /// The request continues to the upstream, so it will produce its own
+    /// record. This one exists purely so the plugin's counters see the refusal
+    /// (a request that is rejected and then succeeds must not look like a
+    /// plain miss).
+    fn record_replay_reject(&self, request: &Request, started: Instant, reason: ReplayReject) {
+        self.stats.record(&RequestRecord {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status: 0,
+            enc: "replay-reject",
+            base_hit: false,
+            up_raw: 0,
+            up_wire: 0,
+            down_raw: 0,
+            down_wire: 0,
+            ms_total: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            ms_upstream: 0,
+            transport: self.transport,
+            err: String::new(),
+            replay: false,
+            replay_reject: Some(reason.as_str()),
+            replay_saved_bytes: 0,
+        });
     }
 
     async fn on_resume(&mut self, frame: Frame) -> FrameAction {
@@ -940,6 +1239,9 @@ impl Connection {
                 ms_upstream: 0,
                 transport: self.transport,
                 err: String::new(),
+                replay: false,
+                replay_reject: None,
+                replay_saved_bytes: 0,
             },
         }));
 
@@ -1134,6 +1436,23 @@ enum FrameAction {
     Continue,
     /// Close the connection.
     Stop,
+}
+
+/// How far [`Connection::try_replay`] got.
+///
+/// Its own enum rather than [`FrameAction`] because "the upstream path should
+/// proceed" is a distinct outcome from "keep the connection" — conflating them
+/// would make the caller's `match` read as if a miss were a protocol event.
+enum ReplayOutcome {
+    /// The stored response was served; the upstream path must not run.
+    Replayed,
+    /// No usable entry (absent, unfinished, or refused): continue normally.
+    Proceed,
+    /// The write failed or the frame was unrepresentable; stop the connection.
+    Stop,
+    /// The replay itself failed in a recoverable way; keep the connection but
+    /// do not also start an upstream call (the client saw a head).
+    Continue,
 }
 
 /// Retained entry whose deadline advances as frames are written.

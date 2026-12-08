@@ -71,6 +71,26 @@ pub struct RequestRecord {
     pub transport: &'static str,
     /// Failure text; empty on success.
     pub err: String,
+    /// Whether this response was served from the idempotency region.
+    ///
+    /// The Go server has no such field: a replayed request is logged with the
+    /// encoding of the request that produced it, so in `server-*.jsonl` a
+    /// replay is indistinguishable from a fresh upstream call (its only trace
+    /// is an implausibly small `ms_upstream`). Recording it explicitly is what
+    /// makes the replay plugin's work countable at all.
+    pub replay: bool,
+    /// Why a stored entry was refused, when one was found and rejected.
+    ///
+    /// `None` for a normal request and for a replay hit. The request still
+    /// goes to the upstream, so this is a diagnostic about the *cache*, not
+    /// about the request's outcome.
+    pub replay_reject: Option<&'static str>,
+    /// Plaintext response bytes that did not have to be produced upstream.
+    ///
+    /// Equal to `down_raw` on a replay hit, `0` otherwise. Its own column so a
+    /// panel can total "bytes saved by replay" without inferring it from two
+    /// other fields.
+    pub replay_saved_bytes: u64,
 }
 
 /// Append-only JSONL log plus running counters.
@@ -102,6 +122,35 @@ struct Counters {
     up_wire: AtomicU64,
     down_raw: AtomicU64,
     down_wire: AtomicU64,
+    // ---- replay plugin ----
+    //
+    // Three numbers answer the three questions an operator asks about a cache:
+    // how often did it serve (hits), how often did it refuse something it found
+    // (rejects), and how much did it save (bytes). "Miss" needs no counter: it
+    // is `requests - hits - rejects`.
+    replay_hits: AtomicU64,
+    replay_rejects: AtomicU64,
+    replay_saved_bytes: AtomicU64,
+    /// Rejections split by reason, so "why is the hit rate low" has an answer.
+    replay_reject_incomplete: AtomicU64,
+    replay_reject_non_2xx: AtomicU64,
+    replay_reject_empty_body: AtomicU64,
+    replay_reject_canceled: AtomicU64,
+    replay_reject_upstream_error: AtomicU64,
+}
+
+impl Counters {
+    /// The per-reason counter for a [`crate::ReplayReject::as_str`] name.
+    fn reject_counter(&self, reason: &str) -> Option<&AtomicU64> {
+        Some(match reason {
+            "incomplete" => &self.replay_reject_incomplete,
+            "non-2xx" => &self.replay_reject_non_2xx,
+            "empty-body" => &self.replay_reject_empty_body,
+            "canceled" => &self.replay_reject_canceled,
+            "upstream-error" => &self.replay_reject_upstream_error,
+            _ => return None,
+        })
+    }
 }
 
 /// A point-in-time view of [`Counters`], for `server-stats.json`.
@@ -127,6 +176,32 @@ pub struct Snapshot {
     pub down_raw: u64,
     /// Downlink bytes on the wire.
     pub down_wire: u64,
+    /// Responses served from the idempotency region instead of the upstream.
+    ///
+    /// The replay plugin's headline. A hit means the upstream was **not**
+    /// contacted: the stored response was judged correct and written out
+    /// as-is.
+    pub replay_hits: u64,
+    /// Stored entries that were found but judged unreplayable.
+    ///
+    /// Not a failure of the request (it went to the upstream normally), but
+    /// the counter to watch: a high figure means the cache is holding garbage
+    /// — typically upstream errors being stored and then refused.
+    pub replay_rejects: u64,
+    /// Plaintext response bytes produced by an upstream call that a replay
+    /// would have avoided.
+    pub replay_saved_bytes: u64,
+    /// `replay_rejects` split by [`crate::ReplayReject::as_str`], so a low hit
+    /// rate can be attributed rather than guessed at.
+    pub replay_reject_incomplete: u64,
+    /// Rejections whose status was outside `200..300` (includes `0`).
+    pub replay_reject_non_2xx: u64,
+    /// Rejections because the stored body was empty.
+    pub replay_reject_empty_body: u64,
+    /// Rejections because the client cancelled the exchange.
+    pub replay_reject_canceled: u64,
+    /// Rejections because the upstream ended in error.
+    pub replay_reject_upstream_error: u64,
 }
 
 impl Stats {
@@ -183,8 +258,12 @@ impl Stats {
                 self.counters.delta_misses.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.counters.up_raw.fetch_add(record.up_raw, Ordering::Relaxed);
-        self.counters.up_wire.fetch_add(record.up_wire, Ordering::Relaxed);
+        self.counters
+            .up_raw
+            .fetch_add(record.up_raw, Ordering::Relaxed);
+        self.counters
+            .up_wire
+            .fetch_add(record.up_wire, Ordering::Relaxed);
         self.counters
             .down_raw
             .fetch_add(record.down_raw, Ordering::Relaxed);
@@ -192,6 +271,33 @@ impl Stats {
             .down_wire
             .fetch_add(record.down_wire, Ordering::Relaxed);
 
+        // Replay plugin. A hit and a rejection are mutually exclusive: a hit
+        // never consults the criteria (it was judged before the response was
+        // written), a rejection always ends in an upstream call.
+        if record.replay {
+            self.counters.replay_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(reason) = record.replay_reject {
+            self.counters.replay_rejects.fetch_add(1, Ordering::Relaxed);
+            // Unknown reason strings land in the total only: a new variant
+            // added without updating this map would otherwise vanish from the
+            // breakdown instead of showing up as an outlier.
+            if let Some(counter) = self.counters.reject_counter(reason) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.counters
+            .replay_saved_bytes
+            .fetch_add(record.replay_saved_bytes, Ordering::Relaxed);
+
+        self.write_log(record);
+    }
+
+    /// Appends the JSONL line, when a log is configured.
+    ///
+    /// Split out of [`Self::record`] so the counter section stays readable and
+    /// so the `unknown reject reason` arm above can share one code path.
+    fn write_log(&self, record: &RequestRecord) {
         let Some(log) = self.log.as_ref() else {
             return;
         };
@@ -218,6 +324,23 @@ impl Stats {
             up_wire: self.counters.up_wire.load(Ordering::Relaxed),
             down_raw: self.counters.down_raw.load(Ordering::Relaxed),
             down_wire: self.counters.down_wire.load(Ordering::Relaxed),
+            replay_hits: self.counters.replay_hits.load(Ordering::Relaxed),
+            replay_rejects: self.counters.replay_rejects.load(Ordering::Relaxed),
+            replay_saved_bytes: self.counters.replay_saved_bytes.load(Ordering::Relaxed),
+            replay_reject_incomplete: self
+                .counters
+                .replay_reject_incomplete
+                .load(Ordering::Relaxed),
+            replay_reject_non_2xx: self.counters.replay_reject_non_2xx.load(Ordering::Relaxed),
+            replay_reject_empty_body: self
+                .counters
+                .replay_reject_empty_body
+                .load(Ordering::Relaxed),
+            replay_reject_canceled: self.counters.replay_reject_canceled.load(Ordering::Relaxed),
+            replay_reject_upstream_error: self
+                .counters
+                .replay_reject_upstream_error
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -331,6 +454,22 @@ fn format_line(record: &RequestRecord) -> String {
     line.push_str(&format!(",\"ms_upstream\":{}", record.ms_upstream));
     line.push_str(",\"transport\":");
     line.push_str(&json_string(record.transport));
+    // Replay fields are emitted only when they mean something, so an
+    // unmodified deployment's log lines stay byte-identical to the previous
+    // format (`jq` filters and existing dashboards keep working).
+    if record.replay {
+        line.push_str(",\"replay\":true");
+    }
+    if let Some(reason) = record.replay_reject {
+        line.push_str(",\"replay_reject\":");
+        line.push_str(&json_string(reason));
+    }
+    if record.replay_saved_bytes > 0 {
+        line.push_str(&format!(
+            ",\"replay_saved_bytes\":{}",
+            record.replay_saved_bytes
+        ));
+    }
     if !record.err.is_empty() {
         line.push_str(",\"err\":");
         line.push_str(&json_string(&record.err));
@@ -349,14 +488,44 @@ fn format_snapshot(snapshot: &Snapshot, started_unix: u64) -> String {
     body.push_str(&format!("  \"ok\": {},\n", snapshot.ok));
     body.push_str(&format!("  \"failed\": {},\n", snapshot.failed));
     body.push_str(&format!("  \"delta_hits\": {},\n", snapshot.delta_hits));
-    body.push_str(&format!(
-        "  \"delta_misses\": {},\n",
-        snapshot.delta_misses
-    ));
+    body.push_str(&format!("  \"delta_misses\": {},\n", snapshot.delta_misses));
     body.push_str(&format!("  \"up_raw\": {},\n", snapshot.up_raw));
     body.push_str(&format!("  \"up_wire\": {},\n", snapshot.up_wire));
     body.push_str(&format!("  \"down_raw\": {},\n", snapshot.down_raw));
-    body.push_str(&format!("  \"down_wire\": {}\n", snapshot.down_wire));
+    body.push_str(&format!("  \"down_wire\": {},\n", snapshot.down_wire));
+    // The replay plugin's block. Nested rather than flat so a reader can take
+    // the whole plugin's state in one `jq` step, and so a future second plugin
+    // does not have to invent a naming convention.
+    body.push_str("  \"replay\": {\n");
+    body.push_str(&format!("    \"hits\": {},\n", snapshot.replay_hits));
+    body.push_str(&format!("    \"rejects\": {},\n", snapshot.replay_rejects));
+    body.push_str(&format!(
+        "    \"saved_bytes\": {},\n",
+        snapshot.replay_saved_bytes
+    ));
+    body.push_str("    \"reject_reasons\": {\n");
+    body.push_str(&format!(
+        "      \"incomplete\": {},\n",
+        snapshot.replay_reject_incomplete
+    ));
+    body.push_str(&format!(
+        "      \"non_2xx\": {},\n",
+        snapshot.replay_reject_non_2xx
+    ));
+    body.push_str(&format!(
+        "      \"empty_body\": {},\n",
+        snapshot.replay_reject_empty_body
+    ));
+    body.push_str(&format!(
+        "      \"canceled\": {},\n",
+        snapshot.replay_reject_canceled
+    ));
+    body.push_str(&format!(
+        "      \"upstream_error\": {}\n",
+        snapshot.replay_reject_upstream_error
+    ));
+    body.push_str("    }\n");
+    body.push_str("  }\n");
     body.push_str("}\n");
     body
 }
@@ -380,7 +549,86 @@ mod tests {
             ms_upstream: 4,
             transport: "tcp",
             err: String::new(),
+            replay: false,
+            replay_reject: None,
+            replay_saved_bytes: 0,
         }
+    }
+
+    #[test]
+    fn replay_counters_separate_hits_from_rejects() {
+        let stats = Stats::null();
+        let mut hit = record(200, "identity", false);
+        hit.replay = true;
+        hit.replay_saved_bytes = 4096;
+        stats.record(&hit);
+
+        let mut rejected = record(200, "identity", false);
+        rejected.replay_reject = Some("non-2xx");
+        stats.record(&rejected);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.replay_hits, 1);
+        assert_eq!(snapshot.replay_rejects, 1);
+        assert_eq!(snapshot.replay_saved_bytes, 4096);
+        assert_eq!(snapshot.replay_reject_non_2xx, 1);
+        // A rejection is not a hit: `requests` counts both records, so the
+        // two counters must partition them, not overlap.
+        assert_eq!(
+            snapshot.replay_hits + snapshot.replay_rejects,
+            snapshot.requests,
+            "hits and rejects must partition the recorded requests"
+        );
+    }
+
+    #[test]
+    fn an_unknown_reject_reason_still_counts_in_the_total() {
+        // Guards the failure mode where a new `ReplayReject` variant is added
+        // without extending `Counters::reject_counter`: the breakdown would
+        // silently lose it. The total must still move.
+        let stats = Stats::null();
+        let mut rejected = record(200, "identity", false);
+        rejected.replay_reject = Some("some-future-reason");
+        stats.record(&rejected);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.replay_rejects, 1);
+        let breakdown = snapshot.replay_reject_incomplete
+            + snapshot.replay_reject_non_2xx
+            + snapshot.replay_reject_empty_body
+            + snapshot.replay_reject_canceled
+            + snapshot.replay_reject_upstream_error;
+        assert_eq!(breakdown, 0, "an unknown reason must not be attributed");
+    }
+
+    #[test]
+    fn every_known_reject_reason_has_its_own_counter() {
+        // Parity check against `ReplayReject::as_str`: if a variant is renamed
+        // and `reject_counter` is not, this fails instead of the counter
+        // quietly staying at zero.
+        use crate::ReplayReject;
+        let stats = Stats::null();
+        for reason in [
+            ReplayReject::Incomplete,
+            ReplayReject::NonSuccess(500),
+            ReplayReject::EmptyBody,
+            ReplayReject::Canceled,
+            ReplayReject::UpstreamError,
+        ] {
+            let mut rejected = record(200, "identity", false);
+            rejected.replay_reject = Some(reason.as_str());
+            stats.record(&rejected);
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.replay_rejects, 5);
+        assert_eq!(
+            snapshot.replay_reject_incomplete
+                + snapshot.replay_reject_non_2xx
+                + snapshot.replay_reject_empty_body
+                + snapshot.replay_reject_canceled
+                + snapshot.replay_reject_upstream_error,
+            5,
+            "every reason must be attributed to a counter"
+        );
     }
 
     #[test]
@@ -426,9 +674,19 @@ mod tests {
         // notes reads `t`/`enc`/`ms_total`, not `ts`/`encoding`/`duration`.
         let line = format_line(&record(200, "dcz2", true));
         for key in [
-            "\"t\":", "\"method\":", "\"path\":", "\"status\":", "\"enc\":",
-            "\"base_hit\":", "\"up_raw\":", "\"up_wire\":", "\"down_raw\":",
-            "\"down_wire\":", "\"ms_total\":", "\"ms_upstream\":", "\"transport\":",
+            "\"t\":",
+            "\"method\":",
+            "\"path\":",
+            "\"status\":",
+            "\"enc\":",
+            "\"base_hit\":",
+            "\"up_raw\":",
+            "\"up_wire\":",
+            "\"down_raw\":",
+            "\"down_wire\":",
+            "\"ms_total\":",
+            "\"ms_upstream\":",
+            "\"transport\":",
         ] {
             assert!(line.contains(key), "missing {key} in {line}");
         }

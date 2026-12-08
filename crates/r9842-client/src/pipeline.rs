@@ -733,6 +733,16 @@ impl Engine {
         {
             flags.insert(RequestFlags::ACCEPT_DOWN_ZSTD);
         }
+        // The replay plugin's per-request opt-in. Conditional on the negotiated
+        // set, not on the local policy alone: an older server that does not
+        // offer `IDEMPOTENT_REPLAY` answers a flagged request with
+        // `1003 UNSUPPORTED_FEATURE` and the request is **rejected outright**
+        // (not degraded), so the flag must never be optimistic.
+        if self.config.features.replay_active()
+            && features.contains(r9842_session::Feature::IDEMPOTENT_REPLAY)
+        {
+            flags.insert(RequestFlags::IDEMPOTENT_REPLAY);
+        }
         flags
     }
 
@@ -1632,8 +1642,8 @@ mod tests {
     #[tokio::test]
     async fn a_black_holed_route_is_excluded_so_the_next_route_is_dialed() {
         use std::net::SocketAddr;
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
 
         use crate::config::{Config, FeaturePolicy, RouteConfig};
 

@@ -48,6 +48,7 @@ mod framing;
 pub mod idem;
 mod options;
 pub mod proxyproto;
+pub mod replay;
 mod session;
 mod spill;
 pub mod stats;
@@ -80,6 +81,7 @@ pub use options::{
     MEMORY_BUDGET_BYTES, MEMORY_RETENTION_BYTES, PER_CONNECTION_BYTES, ServerOptions,
     parse_feature_list,
 };
+pub use replay::{LiveState, ReplayReject, judge};
 pub use stats::{RequestRecord, Snapshot, Stats};
 pub use upstream::{UpstreamBase, UpstreamSet};
 
@@ -291,11 +293,7 @@ impl RelayServer {
         {
             let store = Arc::clone(&state.store);
             let interval = expiry_sweep_interval(state.options.resume_ttl);
-            tokio::spawn(sweep_expired_entries(
-                store,
-                interval,
-                shutdown.subscribe(),
-            ));
+            tokio::spawn(sweep_expired_entries(store, interval, shutdown.subscribe()));
         }
         let task = tokio::spawn(accept_loop(listener, acceptor, quic, state, receiver));
 
@@ -651,7 +649,9 @@ mod sweep_tests {
         );
         assert_eq!(store.used_bytes(), 0, "its bytes must be released");
 
-        shutdown.send(true).expect("the loop must still be listening");
+        shutdown
+            .send(true)
+            .expect("the loop must still be listening");
         task.await.expect("the sweep task must not panic");
     }
 

@@ -1303,3 +1303,159 @@ async fn downlink_on_without_negotiated_downlink_does_not_ask_for_compression() 
     assert_port_closed(addr).await;
     server.stop().await;
 }
+
+/// The replay plugin's compatibility trap, which is the reason the flag is
+/// conditional rather than optimistic.
+///
+/// A server that does not offer `IDEMPOTENT_REPLAY` answers a request carrying
+/// that flag with `1003 UNSUPPORTED_FEATURE` and **rejects it outright** — the
+/// request does not degrade, it fails. So `replay = Auto` (the default) on a
+/// deployment without the plugin must produce exactly the traffic of a client
+/// that never heard of replay.
+#[tokio::test]
+async fn replay_on_without_negotiated_replay_does_not_set_the_flag() {
+    let server = FakeServer::start_with_features(Feature::RESUME, |_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"plain"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+    let policy = FeaturePolicy {
+        replay: r9842_client::FeatureSwitch::Auto,
+        ..FeaturePolicy::default()
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(config_for(server.addr, policy, PathBuf::new(), 0), sink.clone())
+        .await
+        .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"plain");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.requests.len(), 1, "{snapshot:?}");
+    assert_eq!(
+        snapshot.requests[0].flags.bits() & 0x04,
+        0x00,
+        "IDEMPOTENT_REPLAY must not be set when the server did not negotiate it"
+    );
+    // The HELLO still advertises it: that is how the server learns it may
+    // offer the bit back. Only the per-request flag is conditional.
+    assert_eq!(
+        snapshot.hellos[0].features & Feature::IDEMPOTENT_REPLAY,
+        Feature::IDEMPOTENT_REPLAY,
+        "the client must advertise replay so a server that has it can offer it"
+    );
+
+    let events = sink.snapshot().await;
+    let record = record_of(&events).expect("terminal record");
+    assert!(record.err.is_empty(), "{record:?}");
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// The positive half: when the server does offer the bit, the request carries
+/// the flag. Without this the conditional above could pass by never setting it
+/// at all.
+#[tokio::test]
+async fn replay_on_with_negotiated_replay_sets_the_flag() {
+    let server = FakeServer::start_with_features(
+        Feature::RESUME | Feature::IDEMPOTENT_REPLAY,
+        |_| {
+            vec![Step::ServeRepeatedly(Response::ok(vec![
+                Bytes::from_static(b"plain"),
+            ]))]
+        },
+    )
+    .await
+    .expect("fake server binds");
+    let policy = FeaturePolicy {
+        replay: r9842_client::FeatureSwitch::Auto,
+        ..FeaturePolicy::default()
+    };
+    let handle = Client::start(
+        config_for(server.addr, policy, PathBuf::new(), 0),
+        Arc::new(CollectSink::default()),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+
+    let snapshot = server.snapshot();
+    assert_eq!(
+        snapshot.requests[0].flags.bits() & 0x04,
+        0x04,
+        "a negotiated replay feature must be asked for on the request"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// `replay = Off` must not advertise the feature at all, so a server that has
+/// it never offers it back — the switch has to work before the first byte.
+#[tokio::test]
+async fn replay_off_does_not_advertise_the_feature() {
+    let server = FakeServer::start_with_features(
+        Feature::RESUME | Feature::IDEMPOTENT_REPLAY,
+        |_| {
+            vec![Step::ServeRepeatedly(Response::ok(vec![
+                Bytes::from_static(b"plain"),
+            ]))]
+        },
+    )
+    .await
+    .expect("fake server binds");
+    let policy = FeaturePolicy {
+        replay: r9842_client::FeatureSwitch::Off,
+        ..FeaturePolicy::default()
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(config_for(server.addr, policy, PathBuf::new(), 0), sink.clone())
+        .await
+        .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+
+    let snapshot = server.snapshot();
+    assert_eq!(
+        snapshot.hellos[0].features & Feature::IDEMPOTENT_REPLAY,
+        Feature::NONE,
+        "replay=Off must not put the bit in HELLO"
+    );
+    assert_eq!(
+        snapshot.requests[0].flags.bits() & 0x04,
+        0x00,
+        "replay=Off must not set the request flag"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}

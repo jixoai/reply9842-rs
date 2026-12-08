@@ -104,7 +104,15 @@ pub const MEMORY_RETENTION_BYTES: u64 = 8 << 20;
 /// Settings for [`TestServer::start`](crate::TestServer::start).
 ///
 /// Every default matches `docs/wire-v3.md` §9. The advertised feature set is
-/// the AI-SSE group (`DELTA | DOWNLINK_ZSTD | RESUME`).
+/// the AI-SSE group (`DELTA | DOWNLINK_ZSTD | RESUME | IDEMPOTENT_REPLAY`).
+///
+/// `IDEMPOTENT_REPLAY` is offered by default but is a **separate** bit on
+/// purpose: a client that does not want its repeated requests served from the
+/// idempotency region simply does not negotiate it, and pays nothing. It is
+/// not folded into [`Feature::AI_SSE`](r9842_wire::Feature::AI_SSE) because
+/// that constant describes the compression group (delta + downlink + resume
+/// retention); replay is a *caching* behaviour with its own risk profile, and
+/// an operator must be able to turn it off without giving up compression.
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// Feature bits advertised in `HELLO_ACK`; the effective set is the
@@ -179,7 +187,10 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            features: Feature::DELTA | Feature::DOWNLINK_ZSTD | Feature::RESUME,
+            features: Feature::DELTA
+                | Feature::DOWNLINK_ZSTD
+                | Feature::RESUME
+                | Feature::IDEMPOTENT_REPLAY,
             max_conns: DEFAULT_MAX_CONNS,
             max_frame: DEFAULT_MAX_FRAME,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -519,9 +530,7 @@ mod tests {
     fn the_worst_case_is_far_above_the_target() {
         let opts = ServerOptions::default();
         let fixed = opts.fixed_terms_bytes();
-        let bodies = opts
-            .max_request_bytes
-            .saturating_mul(opts.max_conns as u64);
+        let bodies = opts.max_request_bytes.saturating_mul(opts.max_conns as u64);
         let worst = opts.worst_case_composition();
         assert_eq!(
             worst,
@@ -552,13 +561,36 @@ mod tests {
     #[test]
     fn defaults_match_the_wire_limits() {
         let opts = ServerOptions::default();
-        assert_eq!(opts.features, Feature::AI_SSE);
+        assert_eq!(opts.features, Feature::AI_SSE | Feature::IDEMPOTENT_REPLAY);
         assert_eq!(opts.max_conns, DEFAULT_MAX_CONNS);
         assert_eq!(opts.max_frame, DEFAULT_MAX_FRAME);
         assert_eq!(opts.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
         assert_eq!(opts.decode_limits(), DecodeLimits::default());
         assert_eq!(opts.server_name, DEFAULT_SERVER_NAME);
         assert!(opts.validate().is_ok());
+    }
+
+    #[test]
+    fn replay_is_offered_separately_from_the_compression_group() {
+        // The Owner's requirement: replay is an optional plugin, not a
+        // hard-wired part of the AI-SSE group. `AI_SSE` must therefore **not**
+        // contain it — an operator turning replay off keeps every compression
+        // layer, and a client that does not negotiate the bit is unaffected.
+        let opts = ServerOptions::default();
+        assert!(opts.features.contains(Feature::IDEMPOTENT_REPLAY));
+        assert!(!Feature::AI_SSE.contains(Feature::IDEMPOTENT_REPLAY));
+
+        // And the two are separable in configuration.
+        let compression_only = ServerOptions {
+            features: Feature::AI_SSE,
+            ..ServerOptions::default()
+        };
+        assert!(
+            !compression_only
+                .features
+                .contains(Feature::IDEMPOTENT_REPLAY)
+        );
+        assert!(compression_only.features.contains(Feature::RESUME));
     }
 
     #[test]

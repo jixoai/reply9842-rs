@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::dictionary::Dictionary;
 use crate::options::ServerOptions;
 use crate::{RelayServer, ServerConfig};
+use r9842_wire::Feature;
 
 /// Default dictionary budget: **disk**, matching the Go server's `-cache-mb`.
 ///
@@ -85,6 +86,14 @@ pub struct Options {
     pub proxy_protocol: bool,
     /// Also listen for QUIC (UDP) on the same port number as `-listen`.
     pub quic: bool,
+    /// Disable the idempotent-replay plugin.
+    ///
+    /// Replay is on by default (the Owner's requirement) and this is the one
+    /// way to turn it off without giving up any compression layer. The server
+    /// then stops offering `IDEMPOTENT_REPLAY`, so a client negotiating the
+    /// full AI-SSE set simply does not get it — no traffic changes shape and
+    /// no client needs a compensating flag.
+    pub no_replay: bool,
     /// Health-check listener; `None` disables it.
     ///
     /// Off by default so a deployment never gains an extra open port by
@@ -118,8 +127,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         // Boolean flags take no value. Without this, `-proxy-protocol -cert x`
         // would consume `-cert` as the value of `-proxy-protocol` and then
         // report that `-cert` is missing. `-quic` has the same shape, so
-        // `-quic -cert x` must not swallow `-cert` either.
-        let boolean = matches!(name, "proxy-protocol" | "quic");
+        // `-quic -cert x` must not swallow `-cert` either. `-no-replay` is the
+        // plugin's kill switch and is boolean for the same reason.
+        let boolean = matches!(name, "proxy-protocol" | "quic" | "no-replay");
         let value = match inline {
             Some(value) => value,
             None if boolean => "true".to_owned(),
@@ -183,6 +193,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let quic = flags
         .remove("quic")
         .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
+    // The replay plugin's kill switch. Expressed as `-no-replay` (default
+    // absent = replay on) rather than `-replay=true`: a boolean that defaults
+    // to on reads better as its negation, and an operator scanning a process
+    // list sees the *exception*, not the norm.
+    let no_replay = flags
+        .remove("no-replay")
+        .is_some_and(|value| matches!(value.as_str(), "true" | "1" | "yes" | ""));
     let log_path = flags.remove("log").map(PathBuf::from);
     let stats_path = flags.remove("stats").map(PathBuf::from);
     let max_conns = match flags.remove("max-conns") {
@@ -223,6 +240,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         resume_bytes: resume_mb.saturating_mul(1024 * 1024),
         proxy_protocol,
         quic,
+        no_replay,
         health_addr,
     })
 }
@@ -246,6 +264,10 @@ fn usage() -> String {
     out.push_str("  -resume-mb N     retained-response budget in MB; on disk with\n");
     out.push_str("                   -idem-dir, else clamped to RAM (default 64)\n");
     out.push_str("  -proxy-protocol  consume a PROXY protocol v1 line before TLS (default off)\n");
+    out.push_str(
+        "  -no-replay       disable idempotent replay of repeated requests (default off,\n",
+    );
+    out.push_str("                   i.e. replay is ON)\n");
     out.push_str(
         "  -quic            also listen for QUIC on the same port, over UDP (default off)\n",
     );
@@ -328,6 +350,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
             quic: options.quic,
             uphost: options.uphost.clone(),
             resume_budget_bytes: options.resume_bytes,
+            // `-no-replay` is the plugin's only switch. Clearing the bit is
+            // what the negotiation reads, so nothing downstream needs to
+            // know the plugin exists when it is off.
+            features: if options.no_replay {
+                ServerOptions::default()
+                    .features
+                    .difference(Feature::IDEMPOTENT_REPLAY)
+            } else {
+                ServerOptions::default().features
+            },
             ..ServerOptions::default()
         };
         // Bound **before** the tunnel listener so a broken -health-addr fails
@@ -545,6 +577,30 @@ mod tests {
         // gain an extra listener or a different Host by default.
         assert_eq!(options.uphost, None);
         assert_eq!(options.health_addr, None);
+        // Replay is a plugin that defaults to **on**, so its kill switch must
+        // parse as absent — not as "present and true".
+        assert!(!options.no_replay, "replay must be on by default");
+    }
+
+    /// `-no-replay` withholds the plugin's feature bit and nothing else.
+    #[test]
+    fn no_replay_withholds_only_the_replay_bit() {
+        let options = parse(&required_args(&["-no-replay"])).expect("no-replay");
+        assert!(options.no_replay);
+
+        // The bit is cleared at option-build time; every compression layer
+        // must survive, which is the point of a separate switch.
+        let features = if options.no_replay {
+            crate::ServerOptions::default()
+                .features
+                .difference(Feature::IDEMPOTENT_REPLAY)
+        } else {
+            crate::ServerOptions::default().features
+        };
+        assert!(!features.contains(Feature::IDEMPOTENT_REPLAY));
+        assert!(features.contains(Feature::DELTA));
+        assert!(features.contains(Feature::DOWNLINK_ZSTD));
+        assert!(features.contains(Feature::RESUME));
     }
 
     /// `-uphost` sets the override, and an empty value means "unset".

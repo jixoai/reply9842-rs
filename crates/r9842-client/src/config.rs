@@ -89,6 +89,21 @@ pub struct FeaturePolicy {
     pub downlink_zstd: FeatureSwitch,
     /// Response retention plus `RESUME` orchestration.
     pub resume: FeatureSwitch,
+    /// Idempotent replay: may the server answer a repeated request from the
+    /// idempotency region instead of contacting the upstream?
+    ///
+    /// A plugin, not a layer: it changes no byte of the traffic, it only lets
+    /// the server skip a call. Off is therefore fully equivalent to the
+    /// previous behaviour — the client simply does not set the request flag,
+    /// and the server has nothing to serve.
+    ///
+    /// `Auto` behaves like `On` here, and unlike `delta`/`downlink` it cannot
+    /// depend on the traffic classifier: whether a request is a *repeat* is
+    /// only knowable with a key the classifier already computed, and a
+    /// replay-only-on-some-requests policy would make hit rates depend on a
+    /// heuristic. The Owner's requirement is "on by default, switchable", which
+    /// this is.
+    pub replay: FeatureSwitch,
 }
 
 impl FeaturePolicy {
@@ -99,6 +114,7 @@ impl FeaturePolicy {
             delta: FeatureSwitch::Off,
             downlink_zstd: FeatureSwitch::Off,
             resume: FeatureSwitch::Off,
+            replay: FeatureSwitch::Off,
         }
     }
 
@@ -109,6 +125,7 @@ impl FeaturePolicy {
             delta: FeatureSwitch::Off,
             downlink_zstd: FeatureSwitch::Off,
             resume: FeatureSwitch::On,
+            replay: FeatureSwitch::Off,
         }
     }
 
@@ -119,6 +136,7 @@ impl FeaturePolicy {
             delta: FeatureSwitch::On,
             downlink_zstd: FeatureSwitch::Off,
             resume: FeatureSwitch::Off,
+            replay: FeatureSwitch::Off,
         }
     }
 
@@ -129,6 +147,7 @@ impl FeaturePolicy {
             delta: FeatureSwitch::Off,
             downlink_zstd: FeatureSwitch::On,
             resume: FeatureSwitch::Off,
+            replay: FeatureSwitch::Off,
         }
     }
 
@@ -142,6 +161,18 @@ impl FeaturePolicy {
     #[must_use]
     pub const fn downlink_active(&self) -> bool {
         matches!(self.downlink_zstd, FeatureSwitch::On)
+    }
+
+    /// Whether idempotent replay is active for this request.
+    ///
+    /// `Auto` counts as active: the layer has no traffic classifier, and asking
+    /// for it costs nothing when the server cannot serve a repeat (the request
+    /// simply goes to the upstream). `Off` is the only position that suppresses
+    /// the request flag entirely, which is what makes "off" byte-identical to
+    /// the behaviour before the plugin existed.
+    #[must_use]
+    pub const fn replay_active(&self) -> bool {
+        !matches!(self.replay, FeatureSwitch::Off)
     }
 
     /// Validates the policy against what the binary can honour.

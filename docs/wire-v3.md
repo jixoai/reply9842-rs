@@ -338,6 +338,35 @@ the flag):
   frozen into the cache.
 - No entry → execute.
 
+Implementation notes (`r9842-server`, `src/replay.rs`):
+
+- `IDEMPOTENT_REPLAY` is offered **separately** from the AI-SSE group
+  (`DELTA | DOWNLINK_ZSTD | RESUME`). An operator can disable replay
+  (`-no-replay`) without losing any compression layer.
+- The per-request flag is conditional on negotiation. A server that does not
+  offer the bit answers a flagged request with `1003`, i.e. it **rejects** the
+  request rather than degrading it; clients therefore set the flag only when
+  `HELLO_ACK` contained it.
+- Retention is an **implication** of replay, not an independent option: a
+  request that asks only for replay still has its response retained
+  (`RESUME_ENABLED` is not required). Replay without retention could only ever
+  hit a body that some other request happened to keep.
+- `final` is persisted in the sidecar and required by the judge. The Go server
+  marks every hydrated entry `complete: true` (`spool.go:1487`), so it cannot
+  distinguish a finished response from one truncated by a crash; Rust can.
+- A rejected entry is **removed**, not merely flagged. Go only sets
+  `uncacheable` (`spool.go:871`) and leaves the body occupying the region until
+  LRU eviction.
+- The criteria remain **structural** (status, length, completion, error). No
+  implementation checks the response *body*: a `200` whose payload is
+  `{"error": …}`, or an SSE stream closed without a terminal event, is
+  replayable. The Go repository contains no such check either — see
+  `src/replay.rs` for the grep evidence.
+- `caller_id` is still client-supplied: the server has no credential binding
+  yet (`HELLO_ACK.auth_mode = Anonymous`), so whoever knows an `idem_key` can
+  replay its response. This is a **known limitation**, not a solved
+  invariant.
+
 ## 7. Compression
 
 - Request `encoding=1` (zstd): standard zstd frame, no dictionary, CRC on.

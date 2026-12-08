@@ -46,6 +46,8 @@ Flags:
   -delta MODE          off | auto | on (default auto)
   -resume MODE         off | auto | on (default auto)
   -downlink MODE       off | auto | on (default auto)
+  -replay MODE         off | auto | on (default auto = on): let the server
+                       answer a repeated request from its idempotency region
   -log PATH            write JSONL events here (default stdout)
   -version             print version and exit
   -h, --help           print this help and exit
@@ -82,6 +84,14 @@ pub struct Args {
     pub resume: FeatureSwitch,
     /// Downlink zstd switch (`off | auto | on`).
     pub downlink: FeatureSwitch,
+    /// Idempotent-replay switch (`off | auto | on`, default `auto` = on).
+    ///
+    /// Separate from `resume` on purpose: replay is a **plugin** with its own
+    /// risk profile (it may serve a response the caller would have preferred to
+    /// regenerate), so it must be switchable without losing retention or
+    /// compression. `auto` counts as on — see
+    /// [`r9842_client::FeaturePolicy::replay_active`].
+    pub replay: FeatureSwitch,
     /// JSONL event log path; `None` writes to stdout.
     pub log: Option<PathBuf>,
 }
@@ -99,6 +109,7 @@ impl Default for Args {
             delta: FeatureSwitch::Auto,
             resume: FeatureSwitch::Auto,
             downlink: FeatureSwitch::Auto,
+            replay: FeatureSwitch::Auto,
             log: None,
         }
     }
@@ -130,6 +141,7 @@ impl Args {
             delta: self.delta,
             downlink_zstd: self.downlink,
             resume: self.resume,
+            replay: self.replay,
         };
         config.history_dir = self.history_dir.clone();
         config.history_bytes = self.history_mb.saturating_mul(MIB);
@@ -253,6 +265,10 @@ where
             "downlink" => {
                 let value = take_value(name, inline, &tokens, &mut index)?;
                 args.downlink = parse_switch(name, &value)?;
+            }
+            "replay" => {
+                let value = take_value(name, inline, &tokens, &mut index)?;
+                args.replay = parse_switch(name, &value)?;
             }
             "log" => {
                 args.log = Some(PathBuf::from(take_value(
@@ -519,6 +535,8 @@ mod tests {
             "off",
             "-downlink",
             "on",
+            "-replay",
+            "off",
         ]);
         let config = args.config();
         assert_eq!(config.listen, args.listen);
@@ -530,6 +548,10 @@ mod tests {
         assert_eq!(config.features.delta, FeatureSwitch::On);
         assert_eq!(config.features.resume, FeatureSwitch::Off);
         assert_eq!(config.features.downlink_zstd, FeatureSwitch::On);
+        // The plugin's switch is independent of the other three: turning it
+        // off here must not disturb any compression layer.
+        assert_eq!(config.features.replay, FeatureSwitch::Off);
+        assert_eq!(config.features.delta, FeatureSwitch::On);
         assert_eq!(config.routes.len(), 1);
         let route = config.routes.first().expect("one route");
         assert_eq!(route.id, DEFAULT_ROUTE_ID);

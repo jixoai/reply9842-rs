@@ -19,9 +19,8 @@ use r9842_server::{Dictionary, RelayServer, ServerConfig, ServerOptions};
 use r9842_transport::tls::{ClientTlsStream, TlsConnector};
 use r9842_wire::{
     DecodeLimits, DecodePayload, EncodePayload, ErrorCode, ErrorFrame, Feature, Frame, FrameType,
-    Headers, Hello, PROTOCOL_VERSION, Request, RequestEncoding, RequestFlags, Resume,
-    ResumeFlags, ResponseChunk,
-    ResponseEnd,
+    Headers, Hello, PROTOCOL_VERSION, Request, RequestEncoding, RequestFlags, ResponseChunk,
+    ResponseEnd, Resume, ResumeFlags,
 };
 use rustls::RootCertStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -142,6 +141,23 @@ where
     start_fixture_with_upstreams(handler, options, dictionary, idem, None).await
 }
 
+/// Same as [`start_fixture_full`], but with a caller-supplied stats sink.
+///
+/// Needed by tests that assert on counters: every other fixture installs
+/// `Stats::null()`, which discards everything.
+pub async fn start_fixture_stats<F>(
+    handler: F,
+    options: ServerOptions,
+    dictionary: Option<std::sync::Arc<Dictionary>>,
+    idem: Option<std::sync::Arc<r9842_server::IdemStore>>,
+    stats: std::sync::Arc<r9842_server::Stats>,
+) -> Fixture
+where
+    F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
+{
+    start_fixture_with_upstreams_and_stats(handler, options, dictionary, idem, None, stats).await
+}
+
 /// Same as [`start_fixture_full`], but `upstream_spec` overrides the upstream
 /// list. Used by the failover test, which needs a dead first candidate.
 pub async fn start_fixture_with_upstreams<F>(
@@ -150,6 +166,29 @@ pub async fn start_fixture_with_upstreams<F>(
     dictionary: Option<std::sync::Arc<Dictionary>>,
     idem: Option<std::sync::Arc<r9842_server::IdemStore>>,
     upstream_spec: Option<String>,
+) -> Fixture
+where
+    F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
+{
+    start_fixture_with_upstreams_and_stats(
+        handler,
+        options,
+        dictionary,
+        idem,
+        upstream_spec,
+        std::sync::Arc::new(r9842_server::Stats::null()),
+    )
+    .await
+}
+
+/// The innermost fixture builder: every knob explicit.
+pub async fn start_fixture_with_upstreams_and_stats<F>(
+    handler: F,
+    options: ServerOptions,
+    dictionary: Option<std::sync::Arc<Dictionary>>,
+    idem: Option<std::sync::Arc<r9842_server::IdemStore>>,
+    upstream_spec: Option<String>,
+    stats: std::sync::Arc<r9842_server::Stats>,
 ) -> Fixture
 where
     F: Fn(&str, &str, &Headers) -> (u16, Bytes) + Send + Sync + Clone + 'static,
@@ -166,7 +205,7 @@ where
                 .unwrap_or_else(|| format!("http://{}", upstream.addr)),
             options,
             dictionary,
-            stats: std::sync::Arc::new(r9842_server::Stats::null()),
+            stats,
             idem,
         },
     )
@@ -434,8 +473,7 @@ impl Client {
         let frame = self.read_frame().await.expect("a frame must arrive");
         let frame_type = frame.frame_type;
         let head = if frame_type == FrameType::ResponseHead {
-            let head =
-                r9842_wire::ResponseHead::from_frame(&frame).expect("the head must decode");
+            let head = r9842_wire::ResponseHead::from_frame(&frame).expect("the head must decode");
             Some((head.status, head.headers))
         } else {
             None

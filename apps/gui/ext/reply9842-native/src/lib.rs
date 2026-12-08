@@ -1333,10 +1333,15 @@ impl Listener {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cfg = r9842_client::Config::new(listen, route.server.clone());
         cfg.routes = vec![route];
+        // A probe sends one request and measures the round trip. Replay is
+        // irrelevant to it by construction: there is no second request with the
+        // same key, and a stored response would measure a cache hit instead of
+        // the path the probe exists to time.
         cfg.features = FeaturePolicy {
             delta: FeatureSwitch::On,
             downlink_zstd: FeatureSwitch::Off,
             resume: FeatureSwitch::Off,
+            replay: FeatureSwitch::Off,
         };
         cfg.history_dir = self.history_dir();
         cfg.history_bytes = self.history_bytes();
@@ -1799,10 +1804,17 @@ impl Listener {
             // Downlink zstd stays off: it changes `down_wire`, which this
             // screen does not headline, and leaving it on would make the
             // response half of a row differ for no gain the panel shows.
+            //
+            // Replay is on by default (`Auto`), which is the Owner's
+            // requirement ("可选功能，在设置默认开启"). It is a plugin whose
+            // per-request flag is set only when the *server* offers the bit
+            // back, so a deployment without it costs nothing and never rejects
+            // the request.
             cfg.features = FeaturePolicy {
                 delta: FeatureSwitch::On,
                 downlink_zstd: FeatureSwitch::Off,
                 resume: FeatureSwitch::Off,
+                replay: FeatureSwitch::Auto,
             };
             cfg.history_dir = self.history_dir();
             cfg.history_bytes = history_bytes;
@@ -2962,10 +2974,15 @@ impl Listener {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cfg = r9842_client::Config::new(listen, route.server.clone());
         cfg.routes = vec![route];
+        // A probe sends one request and measures the round trip. Replay is
+        // irrelevant to it by construction: there is no second request with the
+        // same key, and a stored response would measure a cache hit instead of
+        // the path the probe exists to time.
         cfg.features = FeaturePolicy {
             delta: FeatureSwitch::On,
             downlink_zstd: FeatureSwitch::Off,
             resume: FeatureSwitch::Off,
+            replay: FeatureSwitch::Off,
         };
         cfg.history_dir = self.history_dir();
         cfg.history_bytes = self.history_bytes();
