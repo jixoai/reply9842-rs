@@ -2562,8 +2562,9 @@ function RouteRow(props: {
           />
         </SettingRow>
         <Hint>
-          本机代理的完整 URL，必须带协议头：http:// （CONNECT 隧道）或 socks5://
-          。如 http://127.0.0.1:17890（Clash 默认混合端口）。不支持用户名密码。
+          本机代理的完整 URL，必须带协议头，如 http://127.0.0.1:17890（Clash 的混合端口）。
+          本版只实现了 HTTP CONNECT：socks5:// 能保存，但拨号时会被拒绝（传输层未实现 SOCKS5）。
+          不支持用户名密码。
         </Hint>
       </If>
       <SettingRow label="启用">

@@ -2353,8 +2353,12 @@ test("every route field carries a hint saying what to type", async () => {
   expect(screen).toContain("填 127.0.0.1 就会用 127.0.0.1");
   // 名称: uniqueness is the rule, and it is stated.
   expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
-  // 代理 (the proxy route's own hint): the required scheme and the refusal.
+  // 代理 (the proxy route's own hint): the required scheme, and the truth
+  // about SOCKS5 — the transport parses it and then refuses to dial it, so
+  // the hint must not imply it works.
   expect(screen).toContain("必须带协议头");
+  expect(screen).toContain("本版只实现了 HTTP CONNECT");
+  expect(screen).toContain("socks5:// 能保存，但拨号时会被拒绝");
   expect(screen).toContain("不支持用户名密码");
 });
 
