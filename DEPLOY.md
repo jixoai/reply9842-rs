@@ -403,6 +403,7 @@ ms_total, ms_encode, ms_decode, ms_wire, ms_upstream, route/transport
   "up_wire": 120400000,
   "down_raw": 78000000,
   "down_wire": 78000000,
+  "resume_replays": 18,
   "replay": {
     "hits": 312,
     "rejects": 7,
@@ -421,7 +422,9 @@ ms_total, ms_encode, ms_decode, ms_wire, ms_upstream, route/transport
 That is the whole schema (`stats.rs::format_snapshot`). **There are no
 latency percentiles and no `statuses`/`encodings` histograms in this
 snapshot** — the Go server publishes those, the Rust one does not yet. If you
-need p50/p90, aggregate `server.jsonl` yourself.
+need p50/p90, aggregate `server.jsonl` yourself. The one `encodings` key worth
+keeping as a scalar — `resume` in Go — is `resume_replays` here; the rest of
+that histogram is still absent.
 
 `replay.reject_reasons` is why the plugin **declined** a stored entry, and the
 distinction matters when a hit rate looks low:
@@ -444,29 +447,51 @@ base this server does not have — normal on a fresh server, and the client
 re-sends in full. `delta_hits`/`delta_misses` in the snapshot are those same
 two outcomes counted.
 
-`enc` also carries the **non-upstream** outcomes, which are what make a hit
-rate explainable:
+`enc` also carries the **non-upstream** records, which are what make a hit
+rate explainable. Two of the three are not request outcomes at all; the third
+is:
 
-| `enc` | status | what it means |
-|---|---|---|
-| `replay` | the stored 2xx | answered from the region; the upstream was not contacted (`ms_upstream: 0`) |
-| `replay-reject` | `0` | an entry was found and refused; the real request follows on the next line |
-| `resume-replay` | `0` | `RESUME` served a stored prefix, not `IDEMPOTENT_REPLAY` |
+| `enc` | status | counted in `requests`? | what it means |
+|---|---|---|---|
+| `replay` | the stored 2xx | **yes** — a hit is a request | answered from the region; the upstream was not contacted (`ms_upstream: 0`) |
+| `replay-reject` | `0` | no — a decision | an entry was found and refused; the real request follows on the next line |
+| `resume-replay` | `0` | no — a resume | `RESUME` re-sent a stored prefix of a response already counted |
 
-A `replay-reject` line has `status: 0` because it is a **decision record**: the
-client never sees it. The response it does see is the `identity`/`zstd`/`dcz2`
-line immediately after. So **one rejected request leaves two log lines but is
-one request** — and that request is the second line. The decision record does
-not move `requests`, `ok` or `failed` at all (`stats.rs::record` routes it to
-the `replay.*` counters only), so a reject never shows up as a failure and the
-snapshot's `requests` is always exactly `ok + failed`. `replay_hits` is part of
-`requests` (a hit is a request that got a complete response), while
-`replay_rejects` is not — reject records are decisions, not outcomes, so the
-two no longer add up to the total
-(`stats.rs::replay_counters_separate_hits_from_rejects` pins both facts). If
-you tally `server.jsonl` by hand, skip the lines that carry `"replay_reject"`
-(`grep -v '"replay_reject"'`) — not `"status":0`, which would also drop real
-transport failures — or you will count one rejected request twice.
+Both non-outcome records carry `status: 0`, and that is exactly why
+`stats.rs::record` gates the outcome block on
+`RequestRecord::is_request_outcome` instead of on a status code: `status: 0`
+means "no upstream head" for a real request — which is `failed` — and "this
+line is a note, not an outcome" for these two. A new record type opts out by
+extending that predicate, so nothing has to remember to OR itself in (which is
+how issues #13 and #14 both arose).
+
+A `replay-reject` line is a **decision record**: the client never sees it. The
+response it does see is the `identity`/`zstd`/`dcz2` line immediately after. So
+**one rejected request leaves two log lines but is one request** — and that
+request is the second line. The decision record does not move `requests`, `ok`
+or `failed` at all (`stats.rs::record` routes it to the `replay.*` counters
+only), so a reject never shows up as a failure and the snapshot's `requests` is
+always exactly `ok + failed`. `replay_hits` is part of `requests` (a hit is a
+request that got a complete response), while `replay_rejects` is not — reject
+records are decisions, not outcomes, so the two no longer add up to the total
+(`stats.rs::replay_counters_separate_hits_from_rejects` pins both facts).
+
+A `resume-replay` line is the same shape and must not be confused with a
+failure: a client that drops mid-body and reconnects produces one `RESUME`,
+which leaves this line and moves nothing but `resume_replays`. Its bytes were
+already counted by the request that produced the response, so no byte total
+moves either. Before that was fixed, every resume charged `failed` (issue #14).
+
+That figure exists because Go exposed a `resume` key in its `encodings`
+histogram and this snapshot publishes no histograms: without it, the JSONL line
+would be the only server-side trace of a resume. It is flat (beside
+`delta_hits`), outside the `replay` block — retention is not the replay plugin.
+
+If you tally `server.jsonl` by hand, skip the lines that carry
+`"replay_reject"` **and** the ones whose `"enc"` is `"resume-replay"`
+(`grep -v '"replay_reject"' | grep -v '"resume-replay"'`) — not `"status":0`,
+which would also drop real transport failures — or you will count one rejected
+request and every resumed response twice.
 
 ## 6. Shutdown
 

@@ -7,7 +7,7 @@
 mod common;
 
 use bytes::Bytes;
-use r9842_server::{IdemStore, ServerOptions};
+use r9842_server::{IdemStore, ServerOptions, Stats};
 use r9842_wire::{
     DecodePayload, Feature, FrameType, RequestFlags, ResumeFlags, ResumeInfo, ResumeInfoFlags,
 };
@@ -277,4 +277,111 @@ async fn a_rehydrated_response_keeps_its_headers_and_status() {
         "the persisted headers must survive the restart"
     );
     assert_eq!(info.headers.get("content-type"), Some("text/plain"));
+}
+
+/// A `RESUME` must not be counted as a request, and in particular not as a
+/// failure (issue #14).
+///
+/// The record the resume path logs carries `status: 0`, which is also the
+/// shape of "the upstream never answered". Untreated it therefore charged
+/// `failed`, so a client recovering from a dropped connection — normal
+/// operation — read as upstream instability. The record must still reach
+/// `server.jsonl`: that line is the only server-side evidence a resume
+/// happened.
+#[tokio::test]
+async fn a_resume_is_not_counted_as_a_request_nor_as_a_failure() {
+    let payload = body();
+    let idem_dir = tempfile::tempdir().expect("idem dir");
+    let idem = idem_in(idem_dir.path());
+    let log_dir = tempfile::tempdir().expect("log dir");
+    let log_path = log_dir.path().join("server.jsonl");
+    let stats = Arc::new(Stats::open(Some(&log_path), None).expect("stats"));
+
+    let fixture = common::start_fixture_stats(
+        constant(200, payload.clone()),
+        ServerOptions::default(),
+        None,
+        Some(Arc::clone(&idem)),
+        Arc::clone(&stats),
+    )
+    .await;
+
+    // One real request, counted once.
+    let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    client
+        .send_request(
+            1,
+            [0x91; 32],
+            "/v1/chat",
+            Bytes::from_static(b"hello"),
+            RequestFlags::RESUME_ENABLED,
+        )
+        .await;
+    let (status, _) = client.read_head().await;
+    assert_eq!(status, 200);
+    let (chunks, total) = client.read_to_end().await;
+    assert_eq!(chunks.concat(), payload.to_vec());
+    assert_eq!(total, payload.len() as u64);
+    drop(client);
+
+    // Let the pump commit the entry, then resume from the middle on a fresh
+    // connection — the shape of a client reconnecting after a drop.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while idem.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!idem.is_empty(), "the response must be committed first");
+
+    let mut resumed = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
+    let from = 1024u64;
+    resumed
+        .send_resume(2, [0x91; 32], from, ResumeFlags::NONE)
+        .await;
+    assert_eq!(
+        resumed.read_frame().await.expect("frame").frame_type,
+        FrameType::ResumeInfo,
+        "the resume must be served, or this test proves nothing"
+    );
+    let (chunks, _) = resumed.read_to_end().await;
+    assert_eq!(
+        chunks.concat().len() as u64,
+        payload.len() as u64 - from,
+        "the resumed tail must arrive"
+    );
+    drop(resumed);
+
+    // `read_to_end` returns after the terminal frame, but the writer task
+    // records the stats just before writing it; poll for the counter instead
+    // of racing it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while stats.snapshot().resume_replays == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let snapshot = stats.snapshot();
+    assert_eq!(
+        snapshot.requests, 1,
+        "one real request plus one resume must be one request: a resume re-sends \
+         bytes that were already counted"
+    );
+    assert_eq!(snapshot.ok, 1);
+    assert_eq!(
+        snapshot.failed, 0,
+        "a resume carries status: 0 but is not a transport failure — charging it \
+         to `failed` is issue #14"
+    );
+    assert_eq!(snapshot.resume_replays, 1, "the resume must be visible");
+    // The bytes belong to the producing request, not to the resume.
+    assert_eq!(snapshot.down_raw, payload.len() as u64);
+
+    let body = std::fs::read_to_string(&log_path).expect("log");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per exchange: {body}");
+    assert!(
+        lines[1].contains("\"enc\":\"resume-replay\""),
+        "the resume must still log its line: {}",
+        lines[1]
+    );
+
+    fixture.shutdown().await;
 }

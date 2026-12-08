@@ -765,6 +765,7 @@ impl Connection {
             err: String::new(),
             replay: false,
             replay_reject: None,
+            not_a_request: false,
             replay_saved_bytes: 0,
         };
 
@@ -1006,6 +1007,7 @@ impl Connection {
             err: String::new(),
             replay: true,
             replay_reject: None,
+            not_a_request: false,
             replay_saved_bytes: total,
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -1071,6 +1073,7 @@ impl Connection {
             err: String::new(),
             replay: false,
             replay_reject: Some(reason.as_str()),
+            not_a_request: false,
             replay_saved_bytes: 0,
         });
     }
@@ -1225,8 +1228,12 @@ impl Connection {
             cursor,
             stop: Arc::clone(&stop),
             // A resume replays an already-counted response; it must not add
-            // another request to the counters. `RecordOnce` keeps the write
-            // path uniform while discarding the record.
+            // another request to the counters. The discarding is done by
+            // `stats.rs::record`, which treats a record with `not_a_request`
+            // as a note rather than an outcome (`RequestRecord::
+            // is_request_outcome`). The record still reaches the JSONL log —
+            // that line is the only server-side evidence a resume happened —
+            // and increments `resume_replays`.
             stats: Arc::clone(&self.stats),
             record: RequestRecord {
                 method: "RESUME".to_owned(),
@@ -1244,6 +1251,9 @@ impl Connection {
                 err: String::new(),
                 replay: false,
                 replay_reject: None,
+                // Bytes already counted, status already reported: this record
+                // is evidence of the resume, not a second request outcome.
+                not_a_request: true,
                 replay_saved_bytes: 0,
             },
         }));

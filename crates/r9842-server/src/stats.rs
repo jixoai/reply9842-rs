@@ -85,12 +85,42 @@ pub struct RequestRecord {
     /// goes to the upstream, so this is a diagnostic about the *cache*, not
     /// about the request's outcome.
     pub replay_reject: Option<&'static str>,
+    /// Whether this record annotates the request path instead of reporting a
+    /// request **outcome**.
+    ///
+    /// Set only by the resume path: a `RESUME` re-sends a stored prefix of a
+    /// response this server already counted, so [`Stats::record`] must not
+    /// charge it to `requests`/`ok`/`failed`, the `dcz2` counters or the byte
+    /// totals a second time. It is still written to the JSONL log — that line
+    /// is the only server-side evidence a resume happened.
+    ///
+    /// Deliberately a plain switch, unlike [`Self::replay_reject`]: that field
+    /// carries a *reason* and its presence is itself the classification, while
+    /// here there is nothing to say beyond "do not count this". It is named
+    /// after what it denies rather than after the resume path so a future
+    /// non-request record type sets the same bit instead of inventing another
+    /// switch — each record type opting out separately, and one forgetting, is
+    /// exactly how issues #13 and #14 both came to exist.
+    pub not_a_request: bool,
     /// Plaintext response bytes that did not have to be produced upstream.
     ///
     /// Equal to `down_raw` on a replay hit, `0` otherwise. Its own column so a
     /// panel can total "bytes saved by replay" without inferring it from two
     /// other fields.
     pub replay_saved_bytes: u64,
+}
+
+impl RequestRecord {
+    /// Whether this record belongs in the request-outcome counters.
+    ///
+    /// One predicate, one place to extend: a record type opts *out* by making
+    /// this false, and a new record type that forgets to opt out is counted
+    /// rather than silently dropped. Callers must never re-derive the rule
+    /// with their own `||`.
+    #[must_use]
+    pub fn is_request_outcome(&self) -> bool {
+        self.replay_reject.is_none() && !self.not_a_request
+    }
 }
 
 /// Append-only JSONL log plus running counters.
@@ -134,6 +164,13 @@ struct Counters {
     replay_hits: AtomicU64,
     replay_rejects: AtomicU64,
     replay_saved_bytes: AtomicU64,
+    /// `RESUME`s served from a retained prefix.
+    ///
+    /// Not a request (see [`Stats::record`]): the response it re-sends was
+    /// counted by the request that produced it. Go had no dedicated counter
+    /// either, but its `encodings` histogram carried a `resume` key; this is
+    /// the equivalent figure for a snapshot that publishes no histograms.
+    resume_replays: AtomicU64,
     /// Rejections split by reason, so "why is the hit rate low" has an answer.
     replay_reject_incomplete: AtomicU64,
     replay_reject_non_2xx: AtomicU64,
@@ -163,20 +200,23 @@ pub struct Snapshot {
     pub uptime_secs: u64,
     /// Total finished requests.
     ///
-    /// A `replay-reject` decision record is **not** a request and is not
-    /// counted here: it is the plugin's judgement about a stored entry, written
-    /// before the request goes to the upstream, and the request it refused has
-    /// its own record. Replay hits, by contrast, *are* requests — a client
-    /// asked and got a complete response.
+    /// A record is counted here only when
+    /// [`RequestRecord::is_request_outcome`] says it reports one. Two records
+    /// that do not: a `replay-reject` decision (the plugin's judgement about a
+    /// stored entry, written before the request goes upstream — the request it
+    /// refused has its own record) and a `resume-replay` (a `RESUME` re-sending
+    /// bytes this server already counted). Replay hits, by contrast, *are*
+    /// requests — a client asked and got a complete response.
     pub requests: u64,
     /// Requests whose upstream status was 2xx.
     pub ok: u64,
     /// Requests whose status was anything else, including transport failures
     /// (`status: 0`).
     ///
-    /// A `replay-reject` record also carries `status: 0` but is a decision,
-    /// not an outcome, so it never lands here: counting it would present the
-    /// plugin working correctly as upstream instability.
+    /// Both non-outcome record types also carry `status: 0` but are notes, not
+    /// outcomes, so they never land here: counting them would present normal
+    /// operation (a plugin rejecting an entry, a client resuming) as upstream
+    /// instability.
     pub failed: u64,
     /// Requests whose delta base resolved.
     pub delta_hits: u64,
@@ -216,6 +256,18 @@ pub struct Snapshot {
     pub replay_reject_canceled: u64,
     /// Rejections because the upstream ended in error.
     pub replay_reject_upstream_error: u64,
+    /// `RESUME`s answered from a retained response's stored prefix.
+    ///
+    /// Not a request and therefore not part of `requests`: the bytes it
+    /// re-sent were counted once by the request that produced the response.
+    /// It is the Rust equivalent of Go's `encodings["resume"]`, which this
+    /// snapshot has no histogram to carry.
+    ///
+    /// Its own counter rather than only a log line: a resume leaves a
+    /// `server.jsonl` line, and that is the evidence one happened, but without
+    /// a scalar an operator polling `server-stats.json` sees a client
+    /// recovering from a disconnect as nothing at all.
+    pub resume_replays: u64,
 }
 
 impl Stats {
@@ -252,26 +304,37 @@ impl Stats {
         }
     }
 
-    /// Records one finished request, or one replay-reject decision.
+    /// Records one finished request, one replay-reject decision, or one
+    /// resume-replay.
     ///
-    /// A record carrying `replay_reject` is a decision, not a request outcome:
-    /// it only moves the `replay.*` counters, never `requests`/`ok`/`failed`
-    /// and never the byte totals.
+    /// A record for which [`RequestRecord::is_request_outcome`] is false
+    /// (`replay_reject` set, or `not_a_request` set) only moves the counters
+    /// that describe *its own* kind of event: the `replay.*` counters for a
+    /// reject, `resume_replays` for a resume. It never moves
+    /// `requests`/`ok`/`failed` and never the byte totals. Every record is
+    /// still written to the JSONL log.
     ///
     /// The JSON line is formatted before the lock is taken, so the critical
     /// section is one `write_all` on an open file.
     pub fn record(&self, record: &RequestRecord) {
-        // A record carrying `replay_reject` is a **decision**, not a request
-        // outcome: the plugin found a stored entry, judged it unreplayable, and
-        // stepped aside. The request itself goes to the upstream and logs its
-        // own record on the very next line. Counting the decision here would
-        // make `requests` include the same request twice and, because a reject
-        // is emitted with `status: 0`, charge it to `failed` — an operator
-        // would read a plugin doing its job as upstream instability. So it is
-        // routed to the `replay.*` counters only. The byte totals are skipped
-        // with it: they are zero for these records today, and the skip states
-        // the intent instead of relying on that staying true.
-        if record.replay_reject.is_none() {
+        // A record is either a request **outcome** or a note about the request
+        // path. Two kinds of note exist today and both are emitted with
+        // `status: 0`:
+        //
+        // * a `replay-reject` decision — the plugin found a stored entry,
+        //   judged it unreplayable, stepped aside, and the request went to the
+        //   upstream (its own record is on the very next log line);
+        // * a `resume-replay` — a `RESUME` re-sent a stored prefix of a
+        //   response this server already counted.
+        //
+        // Charging either one to `requests` would count the same request
+        // twice; charging it to `failed` would present normal operation as
+        // upstream instability. So the whole outcome block is gated on the one
+        // predicate, and a future note type opts out by extending that
+        // predicate — not by adding another `||` here. The byte totals are
+        // skipped with it: they are zero for these records today, and the skip
+        // states the intent instead of relying on that staying true.
+        if record.is_request_outcome() {
             // Counters first: they are what `snapshot()` serves, and they must
             // be visible even when no log file is configured.
             self.counters.requests.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +362,19 @@ impl Stats {
             self.counters
                 .down_wire
                 .fetch_add(record.down_wire, Ordering::Relaxed);
+        }
+
+        // A resume is a replay of bytes already counted, so it is not a
+        // request. It gets its own scalar because Go exposed the number in
+        // `encodings["resume"]` and this snapshot has no encoding histogram:
+        // without it the only server-side trace would be the JSONL line.
+        //
+        // Keyed on `enc`, like `delta_hits` below — this counter asks *which
+        // kind of note* this is, while `is_request_outcome` asks whether it is
+        // a note at all. Do not fold the two: a second non-request record type
+        // would then inflate `resume_replays`.
+        if record.enc == "resume-replay" {
+            self.counters.resume_replays.fetch_add(1, Ordering::Relaxed);
         }
 
         // Replay plugin. A hit and a rejection are mutually exclusive: a hit
@@ -371,6 +447,7 @@ impl Stats {
                 .counters
                 .replay_reject_upstream_error
                 .load(Ordering::Relaxed),
+            resume_replays: self.counters.resume_replays.load(Ordering::Relaxed),
         }
     }
 
@@ -523,6 +600,13 @@ fn format_snapshot(snapshot: &Snapshot, started_unix: u64) -> String {
     body.push_str(&format!("  \"up_wire\": {},\n", snapshot.up_wire));
     body.push_str(&format!("  \"down_raw\": {},\n", snapshot.down_raw));
     body.push_str(&format!("  \"down_wire\": {},\n", snapshot.down_wire));
+    // Not inside the `replay` block: a resume is retention, not the replay
+    // plugin. Flat like `delta_hits`, which is the other transport-side
+    // mechanism's counter.
+    body.push_str(&format!(
+        "  \"resume_replays\": {},\n",
+        snapshot.resume_replays
+    ));
     // The replay plugin's block. Nested rather than flat so a reader can take
     // the whole plugin's state in one `jq` step, and so a future second plugin
     // does not have to invent a naming convention.
@@ -581,6 +665,7 @@ mod tests {
             err: String::new(),
             replay: false,
             replay_reject: None,
+            not_a_request: false,
             replay_saved_bytes: 0,
         }
     }
@@ -664,6 +749,135 @@ mod tests {
         assert_eq!(snapshot.ok, 0);
         assert_eq!(snapshot.failed, 1);
         assert_eq!(snapshot.up_raw, 100, "a real request still moves the bytes");
+    }
+
+    /// The resume record exactly as `session.rs` builds it.
+    fn resume_record() -> RequestRecord {
+        RequestRecord {
+            method: "RESUME".to_owned(),
+            path: String::new(),
+            status: 0,
+            enc: "resume-replay",
+            base_hit: false,
+            up_raw: 0,
+            up_wire: 0,
+            down_raw: 0,
+            down_wire: 0,
+            ms_total: 0,
+            ms_upstream: 0,
+            transport: "tcp",
+            err: String::new(),
+            replay: false,
+            replay_reject: None,
+            not_a_request: true,
+            replay_saved_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_resume_replay_moves_only_the_resume_counter() {
+        // Issue #14: the resume record is emitted with `status: 0`, so it used
+        // to land in the `else` branch and charge `failed`. It re-sends bytes
+        // this server already counted, so it is not a request outcome at all.
+        let stats = Stats::null();
+        let mut resumed = resume_record();
+        // Non-zero bytes on purpose: the skip must not depend on the resume
+        // path happening to pass zeroes today.
+        resumed.up_raw = 300;
+        resumed.up_wire = 150;
+        resumed.down_raw = 4096;
+        resumed.down_wire = 4096;
+        stats.record(&resumed);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 0, "a resume is not a request");
+        assert_eq!(snapshot.ok, 0);
+        assert_eq!(snapshot.failed, 0, "a resume is not a failure");
+        assert_eq!(snapshot.resume_replays, 1);
+        assert_eq!(snapshot.up_raw, 0, "the bytes were counted already");
+        assert_eq!(snapshot.up_wire, 0);
+        assert_eq!(snapshot.down_raw, 0);
+        assert_eq!(snapshot.down_wire, 0);
+        // Not a reject either: `replay` is about the idempotency plugin, and a
+        // resume is RETENTION. If this ever becomes 1, the two mechanisms have
+        // been conflated.
+        assert_eq!(snapshot.replay_hits, 0);
+        assert_eq!(snapshot.replay_rejects, 0);
+        assert_eq!(snapshot.replay_saved_bytes, 0);
+        // `enc: "resume-replay"` must not move the delta counters either.
+        assert_eq!(snapshot.delta_hits, 0);
+        assert_eq!(snapshot.delta_misses, 0);
+    }
+
+    #[test]
+    fn a_resume_replay_still_writes_its_log_line() {
+        // The counters must not move, but the JSONL line must: it is the only
+        // server-side evidence that a resume happened. `record()` formats
+        // before taking the lock and writes outside the outcome block, so this
+        // pins that the skip did not become a drop.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("server.jsonl");
+        let stats = Stats::open(Some(&path), None).expect("open");
+        stats.record(&resume_record());
+        let body = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 1, "the resume must leave one line: {body}");
+        assert!(
+            lines[0].contains("\"enc\":\"resume-replay\""),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("\"method\":\"RESUME\""), "{}", lines[0]);
+        assert_eq!(stats.snapshot().requests, 0);
+        assert_eq!(stats.snapshot().resume_replays, 1);
+    }
+
+    #[test]
+    fn a_genuine_request_still_counts_exactly_as_before() {
+        // The reverse direction: the new flag defaults to false at every real
+        // construction site, so a 2xx request must behave identically to the
+        // build before the field existed. A resume alongside it must not
+        // perturb any of it.
+        let stats = Stats::null();
+        stats.record(&record(200, "dcz2", true));
+        stats.record(&resume_record());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.ok, 1);
+        assert_eq!(snapshot.failed, 0);
+        assert_eq!(snapshot.delta_hits, 1);
+        assert_eq!(snapshot.delta_misses, 0);
+        assert_eq!(snapshot.up_raw, 100);
+        assert_eq!(snapshot.up_wire, 40);
+        assert_eq!(snapshot.down_raw, 200);
+        assert_eq!(snapshot.down_wire, 200);
+        assert_eq!(snapshot.resume_replays, 1);
+    }
+
+    #[test]
+    fn the_outcome_predicate_names_both_non_request_records() {
+        // The audit in one assertion: a plain request is an outcome; a reject
+        // decision and a resume are not. A third record type added later has
+        // to extend the predicate, and this test is where that shows up.
+        assert!(record(200, "identity", false).is_request_outcome());
+        assert!(
+            !{
+                let mut rejected = record(0, "replay-reject", false);
+                rejected.replay_reject = Some("non-2xx");
+                rejected
+            }
+            .is_request_outcome()
+        );
+        assert!(!resume_record().is_request_outcome());
+        // Both flags set is still `false`: the predicate is the union, so no
+        // record can opt back in by carrying the other kind of note.
+        assert!(
+            !RequestRecord {
+                replay_reject: Some("incomplete"),
+                ..resume_record()
+            }
+            .is_request_outcome()
+        );
     }
 
     #[test]
@@ -809,6 +1023,9 @@ mod tests {
         stats.flush_stats().expect("flush");
         let body = std::fs::read_to_string(&path).expect("read");
         assert!(body.contains("\"requests\": 1"), "{body}");
+        // The resume counter is published flat, beside `delta_hits`, not
+        // inside the plugin's `replay` block: it is retention, not replay.
+        assert!(body.contains("\"resume_replays\": 0"), "{body}");
         // The temp file must not survive the rename.
         assert!(!path.with_extension("json.tmp").exists());
     }
