@@ -82,7 +82,7 @@ pub use options::{
     parse_feature_list,
 };
 pub use replay::{LiveState, ReplayReject, judge};
-pub use stats::{RequestRecord, Snapshot, Stats};
+pub use stats::{FailureCause, RequestRecord, Snapshot, Stats};
 pub use upstream::{UpstreamBase, UpstreamSet};
 
 use buffer::Store;

@@ -397,6 +397,10 @@ ms_total, ms_encode, ms_decode, ms_wire, ms_upstream, route/transport
   "requests": 1200,
   "ok": 1198,
   "failed": 2,
+  "failed_4xx": 1,
+  "failed_5xx": 1,
+  "failed_transport": 0,
+  "failed_other": 0,
   "delta_hits": 940,
   "delta_misses": 12,
   "up_raw": 981000000,
@@ -425,6 +429,33 @@ snapshot** — the Go server publishes those, the Rust one does not yet. If you
 need p50/p90, aggregate `server.jsonl` yourself. The one `encodings` key worth
 keeping as a scalar — `resume` in Go — is `resume_replays` here; the rest of
 that histogram is still absent.
+
+`failed` is the total and `failed_4xx`/`failed_5xx`/`failed_transport`/
+`failed_other` **partition** it: the four always sum to `failed`, never overlap.
+The split answers the question a health card asks — *is the upstream failing,
+or is this something else?*
+
+| bucket | meaning | what to do |
+|---|---|---|
+| `failed_4xx` | the upstream answered 4xx (a rejected request, not a broken one) | the client is wrong or unauthorized; not a server-health problem |
+| `failed_5xx` | the upstream answered 5xx | the upstream is failing — this is the health figure |
+| `failed_transport` | no response at all (`status: 0` on a real request): connect/read failure | the tunnel or upstream reachability is failing |
+| `failed_other` | 1xx, 3xx, or a status outside the HTTP ranges (a garbage head) | rare; a proxy/intermediary answering something unexpected |
+
+These are **buckets, not a per-code histogram**: the exact status is still in
+`server.jsonl` (`"status":504`, …) if a panel ever needs it, and counting every
+code on the request path would mean either a `Mutex<HashMap>` (contention —
+`record()` runs per request from async tasks) or a fixed array whose size bets
+on which codes occur. The four causes are what the health card reads, so they
+get four relaxed atomics and nothing else.
+
+The buckets are fed **only** by records where `is_request_outcome()` is true,
+same as `failed` itself (see the `enc` table below): a `replay-reject` or
+`resume-replay` record carries `status: 0` — the exact shape of a transport
+failure — and must not inflate `failed_transport`. Local replay decisions are
+therefore never in this breakdown; they are counted under
+`replay.reject_reasons` instead. Upstream errors are the health signal; a
+reject is the plugin working as designed.
 
 `replay.reject_reasons` is why the plugin **declined** a stored entry, and the
 distinction matters when a hit rate looks low:
@@ -460,27 +491,31 @@ is:
 Both non-outcome records carry `status: 0`, and that is exactly why
 `stats.rs::record` gates the outcome block on
 `RequestRecord::is_request_outcome` instead of on a status code: `status: 0`
-means "no upstream head" for a real request — which is `failed` — and "this
-line is a note, not an outcome" for these two. A new record type opts out by
-extending that predicate, so nothing has to remember to OR itself in (which is
-how issues #13 and #14 both arose).
+means "no upstream head" for a real request — which is `failed` and
+`failed_transport` — and "this line is a note, not an outcome" for these two.
+A new record type opts out by extending that predicate, so nothing has to
+remember to OR itself in (which is how issues #13 and #14 both arose).
 
 A `replay-reject` line is a **decision record**: the client never sees it. The
 response it does see is the `identity`/`zstd`/`dcz2` line immediately after. So
 **one rejected request leaves two log lines but is one request** — and that
 request is the second line. The decision record does not move `requests`, `ok`
 or `failed` at all (`stats.rs::record` routes it to the `replay.*` counters
-only), so a reject never shows up as a failure and the snapshot's `requests` is
-always exactly `ok + failed`. `replay_hits` is part of `requests` (a hit is a
-request that got a complete response), while `replay_rejects` is not — reject
-records are decisions, not outcomes, so the two no longer add up to the total
+only), so a reject never shows up as a failure, and the snapshot's `requests` is
+always exactly `ok + failed`. It follows that a reject does not move any
+`failed_*` bucket either: the breakdown is a partition of `failed`, so a record
+absent from the total is absent from every cause. `replay_hits` is part of
+`requests` (a hit is a request that got a complete response), while
+`replay_rejects` is not — reject records are decisions, not outcomes, so the
+two no longer add up to the total
 (`stats.rs::replay_counters_separate_hits_from_rejects` pins both facts).
 
 A `resume-replay` line is the same shape and must not be confused with a
 failure: a client that drops mid-body and reconnects produces one `RESUME`,
 which leaves this line and moves nothing but `resume_replays`. Its bytes were
 already counted by the request that produced the response, so no byte total
-moves either. Before that was fixed, every resume charged `failed` (issue #14).
+moves either — and no `failed_*` bucket moves, even though the line carries
+`status: 0`. Before that was fixed, every resume charged `failed` (issue #14).
 
 That figure exists because Go exposed a `resume` key in its `encodings`
 histogram and this snapshot publishes no histograms: without it, the JSONL line

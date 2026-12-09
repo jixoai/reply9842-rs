@@ -370,6 +370,17 @@ async fn a_resume_is_not_counted_as_a_request_nor_as_a_failure() {
         "a resume carries status: 0 but is not a transport failure — charging it \
          to `failed` is issue #14"
     );
+    // The same fact seen through the failure breakdown: a resume is the one
+    // record type whose `status: 0` would otherwise land in
+    // `failed_transport`, so the bucket must stay at zero when a genuine
+    // request was already counted as ok.
+    assert_eq!(
+        snapshot.failed_transport, 0,
+        "a resume must not inflate `failed_transport`"
+    );
+    assert_eq!(snapshot.failed_4xx, 0);
+    assert_eq!(snapshot.failed_5xx, 0);
+    assert_eq!(snapshot.failed_other, 0);
     assert_eq!(snapshot.resume_replays, 1, "the resume must be visible");
     // The bytes belong to the producing request, not to the resume.
     assert_eq!(snapshot.down_raw, payload.len() as u64);

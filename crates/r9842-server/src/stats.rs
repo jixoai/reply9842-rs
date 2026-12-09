@@ -121,6 +121,61 @@ impl RequestRecord {
     pub fn is_request_outcome(&self) -> bool {
         self.replay_reject.is_none() && !self.not_a_request
     }
+
+    /// The failure bucket this record's status belongs to, or `None` on 2xx.
+    ///
+    /// Derived from [`Self::status`] rather than stored as a field: the status
+    /// is already the single fact that decides ok-vs-failed, so it is also the
+    /// single fact a bucket can be computed from. A stored cause could disagree
+    /// with the status it claims to explain, and every construction site would
+    /// have to fill it in.
+    ///
+    /// This answers *which* failure a non-2xx status is, not *whether* the
+    /// record is an outcome: a `replay-reject` or `resume-replay` note carries
+    /// `status: 0` and would be classified `Transport` here. [`Stats::record`]
+    /// only calls this inside the [`Self::is_request_outcome`] guard, which is
+    /// what keeps those notes out of the buckets (issues #13, #14).
+    #[must_use]
+    pub fn failure_cause(&self) -> Option<FailureCause> {
+        match self.status {
+            // No response at all — the upstream never sent a head.
+            0 => Some(FailureCause::Transport),
+            200..=299 => None,
+            400..=499 => Some(FailureCause::Upstream4xx),
+            500..=599 => Some(FailureCause::Upstream5xx),
+            // 1xx, 3xx, or a code outside the HTTP ranges (an intermediary
+            // that answers 6xx, a garbage head): failed, but attributable to
+            // neither the upstream's rejection nor the transport.
+            _ => Some(FailureCause::Other),
+        }
+    }
+}
+
+/// Why a request landed in [`Snapshot::failed`], in buckets an operator can act
+/// on.
+///
+/// Four causes partition every failed request, so the buckets sum to
+/// [`Snapshot::failed`] by construction: [`Stats::record`] increments the total
+/// and the bucket in the same match arm.
+///
+/// The split the health card needs is **upstream errors vs local replay
+/// decisions**. Local replay decisions do not appear here at all: a
+/// `replay-reject` (issues #13) or `resume-replay` (issue #14) record is not a
+/// request outcome, so it never reaches any bucket — the decisions are visible
+/// under `replay.reject_reasons` instead. The four causes are therefore all
+/// upstream-facing and any bucket moving is a signal about the upstream or the
+/// transport, never about a plugin doing its job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// The upstream answered 4xx.
+    Upstream4xx,
+    /// The upstream answered 5xx.
+    Upstream5xx,
+    /// No response at all: `status == 0` on a real request.
+    Transport,
+    /// Non-2xx that fits neither block above: 1xx, 3xx, or an out-of-range
+    /// status.
+    Other,
 }
 
 /// Append-only JSONL log plus running counters.
@@ -177,6 +232,24 @@ struct Counters {
     replay_reject_empty_body: AtomicU64,
     replay_reject_canceled: AtomicU64,
     replay_reject_upstream_error: AtomicU64,
+    // ---- failure causes ----
+    //
+    // One atomic per bucket, summed to `failed` rather than derived from it:
+    // the read side (`snapshot()`) must not guess, and a bucket that is only
+    // computed at read time would be invisible to anything reading the
+    // counters directly. Four extra atomics per request (one `fetch_add`), on
+    // the same relaxed path the other counters already take — no lock, no map.
+    //
+    // Buckets rather than Go's per-status histogram: the health card asks
+    // "upstream or local decision", which four classes answer; per-code counts
+    // would need either a `Mutex<HashMap>` on the request path (a regression,
+    // see the module-level locking note) or a fixed array whose size is a bet
+    // on which codes ever occur. `server.jsonl` still carries every exact
+    // status for anyone who needs the histogram, and DEPLOY.md §5 says so.
+    failed_4xx: AtomicU64,
+    failed_5xx: AtomicU64,
+    failed_transport: AtomicU64,
+    failed_other: AtomicU64,
 }
 
 impl Counters {
@@ -190,6 +263,19 @@ impl Counters {
             "upstream-error" => &self.replay_reject_upstream_error,
             _ => return None,
         })
+    }
+
+    /// The counter that owns a failure bucket.
+    ///
+    /// Exhaustive by enum, not by string: a new [`FailureCause`] variant fails
+    /// to compile here instead of silently missing from the breakdown.
+    fn failure_counter(&self, cause: FailureCause) -> &AtomicU64 {
+        match cause {
+            FailureCause::Upstream4xx => &self.failed_4xx,
+            FailureCause::Upstream5xx => &self.failed_5xx,
+            FailureCause::Transport => &self.failed_transport,
+            FailureCause::Other => &self.failed_other,
+        }
     }
 }
 
@@ -217,7 +303,25 @@ pub struct Snapshot {
     /// outcomes, so they never land here: counting them would present normal
     /// operation (a plugin rejecting an entry, a client resuming) as upstream
     /// instability.
+    ///
+    /// Equal to `failed_4xx + failed_5xx + failed_transport + failed_other` by
+    /// construction: both are moved in the same match arm of [`Stats::record`].
     pub failed: u64,
+    /// Failures where the upstream answered 4xx.
+    pub failed_4xx: u64,
+    /// Failures where the upstream answered 5xx.
+    pub failed_5xx: u64,
+    /// Failures where the upstream never sent a head (`status: 0` on a real
+    /// request).
+    ///
+    /// The one bucket a `replay-reject` or `resume-replay` record would hit if
+    /// it were not filtered: both carry `status: 0`. They are filtered by
+    /// [`RequestRecord::is_request_outcome`], so a plugin decision can never
+    /// masquerade as upstream instability here (issues #13, #14).
+    pub failed_transport: u64,
+    /// Failures that are neither 4xx/5xx nor a transport failure: 1xx, 3xx, or
+    /// a status outside the HTTP ranges.
+    pub failed_other: u64,
     /// Requests whose delta base resolved.
     pub delta_hits: u64,
     /// Requests that had to be answered with `DELTA_MISS`.
@@ -311,8 +415,8 @@ impl Stats {
     /// (`replay_reject` set, or `not_a_request` set) only moves the counters
     /// that describe *its own* kind of event: the `replay.*` counters for a
     /// reject, `resume_replays` for a resume. It never moves
-    /// `requests`/`ok`/`failed` and never the byte totals. Every record is
-    /// still written to the JSONL log.
+    /// `requests`/`ok`/`failed`, never one of the `failed_*` buckets, and never
+    /// the byte totals. Every record is still written to the JSONL log.
     ///
     /// The JSON line is formatted before the lock is taken, so the critical
     /// section is one `write_all` on an open file.
@@ -338,10 +442,23 @@ impl Stats {
             // Counters first: they are what `snapshot()` serves, and they must
             // be visible even when no log file is configured.
             self.counters.requests.fetch_add(1, Ordering::Relaxed);
-            if record.status != 0 && (200..300).contains(&record.status) {
-                self.counters.ok.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+            match record.failure_cause() {
+                None => {
+                    self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(cause) => {
+                    // Total and bucket in the same arm, so
+                    // `failed == sum(buckets)` cannot drift: there is no
+                    // branch that increments one without the other. The
+                    // bucket is derived from `status` (see
+                    // `failure_cause`) and this whole block runs only for a
+                    // real outcome, which is what keeps a `status: 0`
+                    // replay decision out of `failed_transport`.
+                    self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .failure_counter(cause)
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
             if record.enc == "dcz2" {
                 if record.base_hit {
@@ -424,6 +541,10 @@ impl Stats {
             requests: self.counters.requests.load(Ordering::Relaxed),
             ok: self.counters.ok.load(Ordering::Relaxed),
             failed: self.counters.failed.load(Ordering::Relaxed),
+            failed_4xx: self.counters.failed_4xx.load(Ordering::Relaxed),
+            failed_5xx: self.counters.failed_5xx.load(Ordering::Relaxed),
+            failed_transport: self.counters.failed_transport.load(Ordering::Relaxed),
+            failed_other: self.counters.failed_other.load(Ordering::Relaxed),
             delta_hits: self.counters.delta_hits.load(Ordering::Relaxed),
             delta_misses: self.counters.delta_misses.load(Ordering::Relaxed),
             up_raw: self.counters.up_raw.load(Ordering::Relaxed),
@@ -586,14 +707,31 @@ fn format_line(record: &RequestRecord) -> String {
 }
 
 /// The `server-stats.json` body, mirroring the Go server's shape.
+///
+/// Field order is fixed and append-only in spirit: a new field goes next to
+/// the figure it explains (the failure buckets sit right after `failed`), never
+/// reordered, so two probes of the same running server diff cleanly and an
+/// existing `jq` path keeps resolving.
 fn format_snapshot(snapshot: &Snapshot, started_unix: u64) -> String {
-    let mut body = String::with_capacity(400);
+    let mut body = String::with_capacity(560);
     body.push_str("{\n");
     body.push_str(&format!("  \"started_unix\": {started_unix},\n"));
     body.push_str(&format!("  \"uptime_secs\": {},\n", snapshot.uptime_secs));
     body.push_str(&format!("  \"requests\": {},\n", snapshot.requests));
     body.push_str(&format!("  \"ok\": {},\n", snapshot.ok));
     body.push_str(&format!("  \"failed\": {},\n", snapshot.failed));
+    // The failure breakdown, adjacent to the total it partitions. Four causes
+    // that always sum to `failed` (see `FailureCause`), so the health card can
+    // separate "the upstream is failing" from "the transport is failing"
+    // without a second query. A reject decision never lands in any of them —
+    // it is not a request outcome (issues #13, #14).
+    body.push_str(&format!("  \"failed_4xx\": {},\n", snapshot.failed_4xx));
+    body.push_str(&format!("  \"failed_5xx\": {},\n", snapshot.failed_5xx));
+    body.push_str(&format!(
+        "  \"failed_transport\": {},\n",
+        snapshot.failed_transport
+    ));
+    body.push_str(&format!("  \"failed_other\": {},\n", snapshot.failed_other));
     body.push_str(&format!("  \"delta_hits\": {},\n", snapshot.delta_hits));
     body.push_str(&format!("  \"delta_misses\": {},\n", snapshot.delta_misses));
     body.push_str(&format!("  \"up_raw\": {},\n", snapshot.up_raw));
@@ -725,6 +863,12 @@ mod tests {
         assert_eq!(snapshot.requests, 0, "a decision is not a request");
         assert_eq!(snapshot.ok, 0);
         assert_eq!(snapshot.failed, 0, "a decision is not a failure");
+        // Not a failure means not in any bucket either: the decision carries
+        // `status: 0`, the shape of a transport failure.
+        assert_eq!(snapshot.failed_4xx, 0);
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(snapshot.failed_transport, 0);
+        assert_eq!(snapshot.failed_other, 0);
         assert_eq!(snapshot.replay_hits, 0);
         assert_eq!(snapshot.replay_rejects, 1);
         assert_eq!(snapshot.replay_reject_incomplete, 1);
@@ -748,7 +892,155 @@ mod tests {
         assert_eq!(snapshot.requests, 1);
         assert_eq!(snapshot.ok, 0);
         assert_eq!(snapshot.failed, 1);
+        assert_eq!(
+            snapshot.failed_transport, 1,
+            "a real request with no head is a transport failure, and the \
+             breakdown must say so rather than only moving the total"
+        );
         assert_eq!(snapshot.up_raw, 100, "a real request still moves the bytes");
+    }
+
+    #[test]
+    fn a_4xx_failure_lands_in_failed_4xx() {
+        let stats = Stats::null();
+        stats.record(&record(404, "identity", false));
+        stats.record(&record(401, "identity", false));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.failed, 2);
+        assert_eq!(snapshot.failed_4xx, 2, "the upstream answered 4xx");
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(snapshot.failed_transport, 0);
+        assert_eq!(snapshot.failed_other, 0);
+    }
+
+    #[test]
+    fn a_5xx_failure_lands_in_failed_5xx() {
+        let stats = Stats::null();
+        stats.record(&record(500, "identity", false));
+        stats.record(&record(504, "identity", false));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.failed, 2);
+        assert_eq!(snapshot.failed_5xx, 2, "the upstream answered 5xx");
+        assert_eq!(snapshot.failed_4xx, 0);
+        assert_eq!(snapshot.failed_transport, 0);
+        assert_eq!(snapshot.failed_other, 0);
+    }
+
+    #[test]
+    fn a_odd_status_lands_in_failed_other() {
+        // 1xx, 3xx and out-of-range codes are failures but attributable to
+        // neither upstream block nor the transport — 302 is a redirect nobody
+        // followed, 600 is a head no HTTP client would produce. Without the
+        // bucket the invariant would break on them. 204 rides along as the
+        // proof that the ok range is the whole 200..300 block, not just 200.
+        let stats = Stats::null();
+        for status in [100, 204, 302, 600] {
+            stats.record(&record(status, "identity", false));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.failed, 3, "204 is ok, the other three fail");
+        assert_eq!(snapshot.ok, 1);
+        assert_eq!(snapshot.failed_other, 3);
+        assert_eq!(snapshot.failed_4xx, 0);
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(snapshot.failed_transport, 0);
+    }
+
+    #[test]
+    fn the_failure_buckets_partition_failed_exactly() {
+        // The invariant the health card depends on, exercised across every
+        // boundary of the classification (not just one status per bucket).
+        let stats = Stats::null();
+        for status in [200, 204, 301, 400, 401, 404, 429, 500, 502, 504, 0, 600] {
+            stats.record(&record(status, "identity", false));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 12);
+        assert_eq!(snapshot.ok, 2, "200 and 204 are the only 2xx");
+        assert_eq!(snapshot.failed, 10);
+        assert_eq!(
+            snapshot.failed_4xx
+                + snapshot.failed_5xx
+                + snapshot.failed_transport
+                + snapshot.failed_other,
+            snapshot.failed,
+            "the four buckets must be a partition of `failed`, not an overlay: \
+             {snapshot:?}"
+        );
+        // And the individual counts, so a bucket quietly swallowing another's
+        // records shows up here rather than only in the sum.
+        assert_eq!(snapshot.failed_4xx, 4, "400, 401, 404, 429");
+        assert_eq!(snapshot.failed_5xx, 3, "500, 502, 504");
+        assert_eq!(snapshot.failed_transport, 1, "the status-0 record");
+        assert_eq!(snapshot.failed_other, 2, "301 and 600");
+    }
+
+    #[test]
+    fn a_failure_bucket_is_not_moved_by_a_reject_or_a_resume() {
+        // Issues #13 and #14 in one place: both non-outcome record types carry
+        // `status: 0`, which `RequestRecord::failure_cause` would happily
+        // classify as `Transport`. Only `is_request_outcome` keeps them out, so
+        // this asserts the buckets stay at zero while the right counters move.
+        let stats = Stats::null();
+        let mut rejected = record(0, "replay-reject", false);
+        rejected.replay_reject = Some("non-2xx");
+        stats.record(&rejected);
+
+        let mut resumed = resume_record();
+        // Non-zero bytes on purpose, as in the #14 test: nothing here may
+        // depend on the resume path's zeroes.
+        resumed.up_raw = 300;
+        stats.record(&resumed);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.failed, 0, "neither record is a request outcome");
+        assert_eq!(snapshot.failed_4xx, 0);
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(
+            snapshot.failed_transport, 0,
+            "a status-0 decision record is not a transport failure — that is \
+             exactly what issues #13 and #14 fixed"
+        );
+        assert_eq!(snapshot.failed_other, 0);
+        // The events are still visible, just not as failures.
+        assert_eq!(snapshot.replay_rejects, 1);
+        assert_eq!(snapshot.resume_replays, 1);
+    }
+
+    #[test]
+    fn the_failure_cause_is_derived_from_status_alone() {
+        // `failure_cause` is a pure function of `status`; it does not look at
+        // `replay_reject`/`not_a_request`. The guard lives in `record()`. This
+        // pins the separation so a future refactor cannot move the guard into
+        // the classification and lose the "is this an outcome?" question.
+        assert_eq!(
+            record(0, "identity", false).failure_cause(),
+            Some(FailureCause::Transport)
+        );
+        assert_eq!(
+            record(400, "identity", false).failure_cause(),
+            Some(FailureCause::Upstream4xx)
+        );
+        assert_eq!(
+            record(500, "identity", false).failure_cause(),
+            Some(FailureCause::Upstream5xx)
+        );
+        assert_eq!(
+            record(302, "identity", false).failure_cause(),
+            Some(FailureCause::Other)
+        );
+        assert_eq!(
+            record(600, "identity", false).failure_cause(),
+            Some(FailureCause::Other)
+        );
+        assert_eq!(record(200, "identity", false).failure_cause(), None);
+        assert_eq!(record(299, "identity", false).failure_cause(), None);
+        // A reject record still *classifies* as transport — the predicate, not
+        // the classification, is what excludes it.
+        let mut rejected = record(0, "replay-reject", false);
+        rejected.replay_reject = Some("incomplete");
+        assert_eq!(rejected.failure_cause(), Some(FailureCause::Transport));
+        assert!(!rejected.is_request_outcome());
     }
 
     /// The resume record exactly as `session.rs` builds it.
@@ -793,6 +1085,12 @@ mod tests {
         assert_eq!(snapshot.requests, 0, "a resume is not a request");
         assert_eq!(snapshot.ok, 0);
         assert_eq!(snapshot.failed, 0, "a resume is not a failure");
+        // Nor any cause of failure: it carries `status: 0`, which is the
+        // transport bucket's shape.
+        assert_eq!(snapshot.failed_4xx, 0);
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(snapshot.failed_transport, 0);
+        assert_eq!(snapshot.failed_other, 0);
         assert_eq!(snapshot.resume_replays, 1);
         assert_eq!(snapshot.up_raw, 0, "the bytes were counted already");
         assert_eq!(snapshot.up_wire, 0);
@@ -940,6 +1238,13 @@ mod tests {
         assert_eq!(snapshot.requests, 3);
         assert_eq!(snapshot.ok, 1, "only 2xx counts as ok");
         assert_eq!(snapshot.failed, 2, "4xx and a transport failure are failed");
+        // The same three records seen through the breakdown: the 404 is an
+        // upstream refusal, the 0 is no head at all. Same numbers, now
+        // attributable.
+        assert_eq!(snapshot.failed_4xx, 1);
+        assert_eq!(snapshot.failed_transport, 1);
+        assert_eq!(snapshot.failed_5xx, 0);
+        assert_eq!(snapshot.failed_other, 0);
     }
 
     #[test]
@@ -1028,6 +1333,71 @@ mod tests {
         assert!(body.contains("\"resume_replays\": 0"), "{body}");
         // The temp file must not survive the rename.
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn the_snapshot_publishes_the_failure_breakdown_in_fixed_order() {
+        // The file's contract is a stable key order so two probes diff cleanly
+        // and a `jq` path keeps resolving. The buckets must sit right after the
+        // total they partition, before `delta_hits` — moving them would be a
+        // schema change for every consumer, so it is asserted, not assumed.
+        let snapshot = Snapshot {
+            requests: 10,
+            ok: 4,
+            failed: 6,
+            failed_4xx: 2,
+            failed_5xx: 1,
+            failed_transport: 2,
+            failed_other: 1,
+            ..Snapshot::default()
+        };
+        let body = format_snapshot(&snapshot, 1_764_000_000);
+        let order: Vec<&str> = [
+            "\"requests\": 10",
+            "\"ok\": 4",
+            "\"failed\": 6",
+            "\"failed_4xx\": 2",
+            "\"failed_5xx\": 1",
+            "\"failed_transport\": 2",
+            "\"failed_other\": 1",
+            "\"delta_hits\": 0",
+        ]
+        .into_iter()
+        .collect();
+        let mut cursor = 0;
+        for key in &order {
+            let at = body[cursor..]
+                .find(key)
+                .unwrap_or_else(|| panic!("{key} missing or out of order in {body}"));
+            cursor += at + key.len();
+        }
+        // The published numbers themselves must be a partition: the health
+        // card reads them straight off this file.
+        assert_eq!(2 + 1 + 2 + 1, snapshot.failed, "the body must stay exact");
+    }
+
+    #[test]
+    fn a_failure_breakdown_reaches_the_stats_file() {
+        // End to end through the real writer: a failed request of each kind is
+        // present in `server-stats.json`, not only in the in-memory snapshot.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("server-stats.json");
+        let stats = Stats::open(None, Some(path.clone())).expect("open");
+        stats.record(&record(404, "identity", false));
+        stats.record(&record(502, "identity", false));
+        stats.record(&record(0, "identity", false));
+        stats.record(&record(302, "identity", false));
+        stats.flush_stats().expect("flush");
+        let body = std::fs::read_to_string(&path).expect("read");
+        for expected in [
+            "\"failed\": 4",
+            "\"failed_4xx\": 1",
+            "\"failed_5xx\": 1",
+            "\"failed_transport\": 1",
+            "\"failed_other\": 1",
+        ] {
+            assert!(body.contains(expected), "missing {expected} in {body}");
+        }
     }
 
     #[test]
