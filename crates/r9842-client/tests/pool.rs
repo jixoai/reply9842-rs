@@ -64,6 +64,7 @@ fn config_for(server: SocketAddr, features: FeaturePolicy) -> Config {
         features,
         history_dir: PathBuf::new(),
         history_bytes: 0,
+        local_addr: None,
         routes: vec![RouteConfig {
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))
@@ -89,6 +90,7 @@ fn config_without_routes() -> Config {
         features: FeaturePolicy::resume_only(),
         history_dir: PathBuf::new(),
         history_bytes: 0,
+        local_addr: None,
         routes: Vec::new(),
         secrets: Arc::new(|| None),
     }
@@ -370,6 +372,7 @@ async fn a_refused_dial_is_not_retried_as_transient() {
         features: FeaturePolicy::resume_only(),
         history_dir: PathBuf::new(),
         history_bytes: 0,
+        local_addr: None,
         routes: vec![RouteConfig {
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{port}"))
@@ -449,6 +452,7 @@ async fn an_exhausted_local_address_is_retried_with_backoff() {
             features: FeaturePolicy::resume_only(),
             history_dir: PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: vec![RouteConfig::direct_bound(
                 "route-a",
                 format!("127.0.0.1:{}", server.addr.port()),

@@ -135,6 +135,19 @@ impl QuicConnection {
         self.inner.connection.remote_address()
     }
 
+    /// The local UDP address this connection's socket is bound to.
+    ///
+    /// This is the endpoint's own socket address, not quinn's
+    /// `Connection::local_ip` — that one returns `None` for client
+    /// connections by design, so it cannot report a source binding. A
+    /// connection made through [`QuicDialer::connect`] reports the wildcard
+    /// address (`0.0.0.0:<port>` / `[::]:<port>`); one made through
+    /// [`QuicDialer::connect_bound`] reports the bound IP, which is what lets a
+    /// caller prove that source binding took effect.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner._endpoint.local_addr()
+    }
+
     /// ALPN protocol selected during the handshake, if any.
     pub fn negotiated_alpn(&self) -> Option<Vec<u8>> {
         negotiated_alpn(&self.inner.connection)
@@ -287,16 +300,77 @@ impl QuicDialer {
     }
 
     /// Connects to `addr` and completes the QUIC handshake.
+    ///
+    /// The local UDP socket is bound to the wildcard address of `addr`'s
+    /// family, so the kernel picks the source address and quinn reports
+    /// [`QuicConnection::local_ip`] as `None`. Use
+    /// [`Self::connect_bound`] when the source address must be fixed.
     pub async fn connect(
         &self,
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<QuicConnection, TransportError> {
-        let bind_addr = match addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        self.connect_from(addr, server_name, None).await
+    }
+
+    /// Connects to `addr` with the local UDP socket bound to `local`.
+    ///
+    /// # Why this exists (same reason as `Dialer.LocalAddr` in the Go
+    /// reference, `internal/transport/tunnel.go`)
+    ///
+    /// A proxy in TUN global mode takes over the IPv4 routes
+    /// (`0.0.0.0/1` + `128.0.0.0/1` → utun), so even traffic to the tunnel
+    /// server is routed into the proxy. The proxy has no correct direct rule
+    /// for a non-standard port such as 28443, cuts the handshake mid-way, and
+    /// the client only sees a connection failure — it looks like the server
+    /// died, while the local network was hijacked. Binding the socket to the
+    /// physical NIC's real IP makes the kernel use that NIC's own ARP/route
+    /// instead of the TUN route.
+    ///
+    /// QUIC is UDP, so unlike TCP there is no `TcpSocket::bind`: the equivalent
+    /// is a UDP socket bound to `local:0`, which is exactly what
+    /// [`Endpoint::client`] does with the address it is given. The Go
+    /// reference does the same (`net.ListenUDP` + `quic.Dial`).
+    ///
+    /// The address family of `local` must match `addr`; a mismatch is rejected
+    /// before any socket is created
+    /// ([`TransportError::SourceFamilyMismatch`]). A bind failure keeps the
+    /// requested local address ([`TransportError::Bind`]) so it is visible in
+    /// the error instead of surfacing as an opaque handshake failure.
+    pub async fn connect_bound(
+        &self,
+        local: IpAddr,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<QuicConnection, TransportError> {
+        self.connect_from(addr, server_name, Some(local)).await
+    }
+
+    async fn connect_from(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        local: Option<IpAddr>,
+    ) -> Result<QuicConnection, TransportError> {
+        let bind_addr = match local {
+            Some(ip) => {
+                if ip.is_ipv4() != addr.is_ipv4() {
+                    return Err(TransportError::SourceFamilyMismatch {
+                        local: ip,
+                        remote: addr,
+                    });
+                }
+                SocketAddr::new(ip, 0)
+            }
+            None => match addr {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            },
         };
-        let mut endpoint = Endpoint::client(bind_addr)?;
+        let mut endpoint = Endpoint::client(bind_addr).map_err(|source| TransportError::Bind {
+            addr: bind_addr,
+            source,
+        })?;
         endpoint.set_default_client_config(self.config.clone());
         let connecting = endpoint.connect(addr, server_name).map_err(quic_error)?;
         let connection = match timeout(self.handshake_timeout, connecting).await {

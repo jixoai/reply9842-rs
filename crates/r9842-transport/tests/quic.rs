@@ -247,3 +247,120 @@ async fn accept_session_times_out_when_peer_opens_nothing() {
     common::join(server).await.unwrap();
     drop(connection);
 }
+
+/// A source-bound QUIC client binds its UDP socket before connecting.
+///
+/// `QuicDialer::connect_bound` is the UDP counterpart of
+/// `TlsConnector::connect_bound`/`TcpSocket::bind`: it must create the
+/// endpoint on the requested local address, not on a wildcard. The assertion
+/// reads the endpoint's bound address back through
+/// [`QuicConnection::local_addr`], which is the socket quinn actually uses.
+#[tokio::test]
+async fn connect_bound_binds_the_requested_local_ip() {
+    let cert = common::self_signed("localhost");
+    let listener = QuicListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cert.cert_pem.as_bytes(),
+        cert.key_pem.as_bytes(),
+    )
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut session = listener.accept().await?;
+        common::echo(&mut session).await?;
+        Ok::<(), TransportError>(())
+    });
+
+    let local = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let dialer = QuicDialer::insecure().unwrap();
+    let mut client = dialer
+        .connect_bound(local, addr, "localhost")
+        .await
+        .unwrap()
+        .open_session()
+        .await
+        .unwrap();
+
+    let bound = client.connection().local_addr().unwrap();
+    assert_eq!(
+        bound.ip(),
+        local,
+        "the UDP socket must be bound to the requested source IP, got {bound}"
+    );
+
+    client.write_all(b"bound-quic").await.unwrap();
+    let mut echoed = [0_u8; 10];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"bound-quic");
+    client.shutdown().await.unwrap();
+    common::join(server).await.unwrap();
+}
+
+/// A wildcard connect reports a wildcard bound address.
+///
+/// This pins the other half of the contract: `connect` must not quietly bind a
+/// concrete address, so a caller can tell the two paths apart.
+#[tokio::test]
+async fn connect_binds_the_wildcard_address() {
+    let cert = common::self_signed("localhost");
+    let listener = QuicListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cert.cert_pem.as_bytes(),
+        cert.key_pem.as_bytes(),
+    )
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move { listener.accept_connection().await.map(|_| ()) });
+    let dialer = QuicDialer::insecure().unwrap();
+    let connection = dialer.connect(addr, "localhost").await.unwrap();
+    // `QuicConnection` has no `Debug`; unwrap on the Result only.
+    let bound = connection.local_addr().expect("bound address");
+    assert!(
+        bound.ip().is_unspecified(),
+        "connect must bind the wildcard, got {bound}"
+    );
+    connection.close(b"bye");
+    common::join(server).await.unwrap();
+}
+
+/// A source IP of the wrong family is rejected before any socket exists.
+#[tokio::test]
+async fn connect_bound_rejects_a_family_mismatch() {
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let local = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    let dialer = QuicDialer::insecure().unwrap();
+    // `QuicConnection` has no `Debug`, so `unwrap_err` (which needs `Debug`
+    // on the Ok side) cannot be used here.
+    let error = match dialer.connect_bound(local, addr, "localhost").await {
+        Ok(_) => panic!("a family mismatch must not start a connection"),
+        Err(error) => error,
+    };
+    match error {
+        TransportError::SourceFamilyMismatch { local: got, remote } => {
+            assert_eq!(got, local);
+            assert_eq!(remote, addr);
+        }
+        other => panic!("expected a family mismatch, got {other:?}"),
+    }
+}
+
+/// A source IP no interface owns fails loudly, naming the address.
+#[tokio::test]
+async fn connect_bound_reports_a_bind_failure() {
+    // TEST-NET-1 is reserved for documentation and never assigned.
+    let local: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let dialer = QuicDialer::insecure().unwrap();
+    let error = match dialer.connect_bound(local, addr, "localhost").await {
+        Ok(_) => panic!("an unassigned source IP must not connect"),
+        Err(error) => error,
+    };
+    match error {
+        TransportError::Bind { addr: reported, .. } => {
+            assert_eq!(reported.ip(), local, "bind error must name the local IP");
+        }
+        other => panic!("expected a bind error, got {other:?}"),
+    }
+}

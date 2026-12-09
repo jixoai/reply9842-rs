@@ -73,6 +73,7 @@ fn config_for(
         features,
         history_dir: history,
         history_bytes,
+        local_addr: None,
         routes: vec![RouteConfig {
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))

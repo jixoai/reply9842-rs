@@ -58,6 +58,7 @@ fn config_for(server: SocketAddr, features: FeaturePolicy, routes: Vec<RouteConf
         features,
         history_dir: Default::default(),
         history_bytes: 0,
+        local_addr: None,
         routes,
         secrets: Arc::new(|| None),
     }

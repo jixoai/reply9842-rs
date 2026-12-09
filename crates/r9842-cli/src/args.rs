@@ -41,6 +41,10 @@ Flags:
   -server-name NAME    TLS SNI override (default: host part of -server)
   -insecure[=BOOL]     disable TLS certificate verification (default false)
   -transport KIND      auto | tcp | quic (default tcp)
+  -local-addr IP       bind outbound source address for direct routes
+                       (e.g. 192.168.1.106; leave empty to let the kernel pick).
+                       For proxy TUN global mode, which hijacks the route to the
+                       tunnel server and cuts the TLS handshake mid-way.
   -history-dir DIR     delta base history directory (default ~/.r9842-rs/history)
   -history-mb N        history budget in MiB (default 64)
   -delta MODE          off | auto | on (default auto)
@@ -74,6 +78,20 @@ pub struct Args {
     pub insecure: bool,
     /// Transport for the single route.
     pub transport: TransportKind,
+    /// Outbound source address for direct routes (`192.168.1.106`).
+    ///
+    /// The client-level default, matching Go's `-local-addr`. The CLI builds
+    /// exactly one route, and it leaves the route's own
+    /// [`RouteTarget::Direct::local_addr`] unset, so this value is what
+    /// [`r9842_client::Config::normalize`] copies into that route. A route
+    /// constructed by a host can override it; the CLI has no per-route flag.
+    ///
+    /// The empty string (the default) means "unset": the kernel picks the
+    /// source address, which is the behaviour before this flag existed. It is
+    /// kept as a `String` rather than `Option<String>` so `-local-addr ""` and
+    /// an absent flag are indistinguishable at this layer — both are unset —
+    /// and the parse/validation lives in one place (`normalize`).
+    pub local_addr: String,
     /// Directory for the content-addressed delta history.
     pub history_dir: PathBuf,
     /// History budget in MiB.
@@ -104,6 +122,7 @@ impl Default for Args {
             server_name: None,
             insecure: false,
             transport: TransportKind::Tcp,
+            local_addr: String::new(),
             history_dir: default_history_dir(),
             history_mb: DEFAULT_HISTORY_MB,
             delta: FeatureSwitch::Auto,
@@ -137,6 +156,10 @@ impl Args {
         let mut config = Config::new(self.listen, self.server.clone());
         config.server_name = server_name;
         config.transport = self.transport;
+        // The CLI has one route and no per-route flag, so the client-level
+        // default is the whole story: `normalize` copies it into the route.
+        // `empty_or_none` keeps an absent flag indistinguishable from today.
+        config.local_addr = empty_or_none(&self.local_addr);
         config.features = FeaturePolicy {
             delta: self.delta,
             downlink_zstd: self.downlink,
@@ -246,6 +269,12 @@ where
             "transport" => {
                 let value = take_value(name, inline, &tokens, &mut index)?;
                 args.transport = parse_transport(&value)?;
+            }
+            // The operator-facing name matches Go's `-local-addr`; the value is
+            // validated in `Config::normalize`, so a bad address fails before
+            // the client starts (and the message names the value).
+            "local-addr" => {
+                args.local_addr = take_value(name, inline, &tokens, &mut index)?;
             }
             "history-dir" => {
                 args.history_dir = PathBuf::from(take_value(name, inline, &tokens, &mut index)?);
@@ -386,6 +415,22 @@ fn parse_history_mb(value: &str) -> Result<u64, ArgError> {
         ))
     })?;
     Ok(mib)
+}
+
+/// Maps an empty flag value to `None`.
+///
+/// An absent flag and `-local-addr ""` must reach the kernel identically: both
+/// mean "unset", and `Config::normalize` treats `Some("")` as unset too. Doing
+/// the conversion here keeps `Args::config` from spelling out an
+/// implementation detail of the client, and keeps an empty value out of
+/// `Config::local_addr`, where `None` is the documented unset form.
+fn empty_or_none(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// `$HOME/.r9842-rs/history`, else `<tmp>/r9842-history`.
@@ -567,5 +612,69 @@ mod tests {
         let config = args.config();
         assert!(config.server_name.is_none());
         assert!(config.routes[0].server_name.is_none());
+    }
+
+    /// `-local-addr` reaches `Config::local_addr`, and `normalize` copies it
+    /// into the single route the CLI builds.
+    #[test]
+    fn local_addr_reaches_the_single_route() {
+        let args = run_args(&[
+            "-server",
+            "tunnel.example.com:28443",
+            "-local-addr",
+            "192.168.1.106",
+        ]);
+        let config = args
+            .config()
+            .normalize()
+            .expect("a valid local addr normalizes");
+        assert_eq!(config.local_addr.as_deref(), Some("192.168.1.106"));
+        let route = config.routes.first().expect("one route");
+        match &route.target {
+            RouteTarget::Direct { local_addr } => {
+                assert_eq!(
+                    *local_addr,
+                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        192, 168, 1, 106
+                    )))
+                );
+            }
+            RouteTarget::Proxy { .. } => panic!("the CLI builds a direct route"),
+        }
+    }
+
+    /// No flag and `-local-addr ""` are the same unset value: no route gets a
+    /// binding, and nothing changes versus the behaviour before the flag.
+    #[test]
+    fn absent_and_empty_local_addr_are_unset() {
+        for (args, expected_raw) in [
+            (run_args(&["-server", "a:1"]), ""),
+            (run_args(&["-server", "a:1", "-local-addr", ""]), ""),
+            (run_args(&["-server", "a:1", "-local-addr", "   "]), "   "),
+        ] {
+            // The raw flag text is preserved (`""` and `"   "` both arrive
+            // untouched); `Args::config` is what turns it into `None`.
+            assert_eq!(args.local_addr, expected_raw, "flag raw value");
+            let config = args.config();
+            assert!(
+                config.local_addr.is_none(),
+                "flag was {:?}",
+                args.local_addr
+            );
+            let route = config.routes.first().expect("one route");
+            assert!(matches!(
+                route.target,
+                RouteTarget::Direct { local_addr: None }
+            ));
+        }
+    }
+
+    /// `=` and space forms are equivalent for `-local-addr`, like every flag.
+    #[test]
+    fn local_addr_accepts_equals_form() {
+        let spaced = run_args(&["-server", "a:1", "-local-addr", "10.0.0.5"]);
+        let inline = run_args(&["-server", "a:1", "-local-addr=10.0.0.5"]);
+        assert_eq!(spaced.local_addr, inline.local_addr);
+        assert_eq!(spaced.local_addr, "10.0.0.5");
     }
 }

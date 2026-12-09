@@ -48,6 +48,7 @@ fn config_for(_server: SocketAddr, features: FeaturePolicy, route_id: &str, port
         features,
         history_dir: Default::default(),
         history_bytes: 0,
+        local_addr: None,
         routes: vec![RouteConfig {
             insecure: true,
             ..RouteConfig::direct(route_id, format!("127.0.0.1:{port}"))

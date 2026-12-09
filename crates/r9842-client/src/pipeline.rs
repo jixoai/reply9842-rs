@@ -1339,6 +1339,7 @@ mod tests {
             features: crate::config::FeaturePolicy::delta_only(),
             history_dir: std::path::PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: vec![route.clone()],
             secrets: Arc::new(|| None),
         };
@@ -1552,6 +1553,7 @@ mod tests {
             features: FeaturePolicy::plain(),
             history_dir: std::path::PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: vec![route.clone()],
             secrets: Arc::new(|| None),
         };
@@ -1688,6 +1690,7 @@ mod tests {
             features: FeaturePolicy::plain(),
             history_dir: std::path::PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: routes.clone(),
             secrets: Arc::new(|| None),
         };

@@ -196,6 +196,7 @@ mod tests {
             features: FeaturePolicy::default(),
             history_dir: std::path::PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: insecure_flags
                 .iter()
                 .map(|(id, insecure)| RouteConfig {

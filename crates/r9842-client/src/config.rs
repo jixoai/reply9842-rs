@@ -202,6 +202,10 @@ pub enum RouteTarget {
     /// Dial the server directly, optionally binding a local source address.
     Direct {
         /// Optional source IP to bind before connecting.
+        ///
+        /// A route's own value wins over [`Config::local_addr`]; it is set by
+        /// [`RouteConfig::direct_bound`] or a host constructing routes
+        /// programmatically.
         local_addr: Option<std::net::IpAddr>,
     },
     /// Dial through an HTTP `CONNECT` proxy.
@@ -340,6 +344,59 @@ impl RouteConfig {
 /// Tunnel port used when a route omits one.
 pub const DEFAULT_TUNNEL_PORT: u16 = 28443;
 
+/// Parses a configured source address.
+///
+/// Accepts a bare IP (`192.168.1.106`) or `IP:PORT` with any port
+/// (`192.168.1.106:0`, `[::1]:0`), which is the Go reference's spelling
+/// (`Dialer.localAddr` in `internal/transport/tunnel.go` joins a bare IP with
+/// `:0` before resolving). Ports are meaningless for binding an outbound
+/// source address — the kernel picks an ephemeral one — but accepting `:0`
+/// keeps a value copied from a `net.Dialer.LocalAddr` example working, and a
+/// non-zero port is accepted rather than silently ignored, because it is a
+/// legitimate request to fix that port.
+///
+/// Empty or whitespace-only is `Ok(None)`: unset.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Config`] naming the offending value and what to type.
+/// It is deliberately a config-time error, not a dial-time one: a bad source
+/// address that only fails at dial time makes the client "saves fine but always
+/// misbehaves", and the operator then reads a `tcp tls: EOF`-shaped failure
+/// with no hint that the binding is the cause.
+fn parse_local_addr(value: Option<&str>) -> Result<Option<std::net::IpAddr>, crate::ClientError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || crate::ClientError::Config {
+        message: format!(
+            "local_addr {raw:?} is not an IP address: expected a bare IP such as \
+             `192.168.1.106` or `IP:PORT` such as `192.168.1.106:0`"
+        ),
+    };
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(Some(ip));
+    }
+    // `IP:PORT` spellings: `1.2.3.4:0` or `[::1]:0`.
+    if let Ok(socket) = trimmed.parse::<SocketAddr>() {
+        return Ok(Some(socket.ip()));
+    }
+    // Bracketed IPv6 without a port, `[::1]`.
+    if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        if let Ok(ip) = inner.parse::<std::net::IpAddr>() {
+            return Ok(Some(ip));
+        }
+    }
+    Err(invalid())
+}
+
 /// Splits `host:port` while keeping bracketed IPv6 literals intact.
 fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     let authority = authority.trim();
@@ -388,6 +445,28 @@ pub struct Config {
     pub history_dir: PathBuf,
     /// Byte budget for the base history.
     pub history_bytes: u64,
+    /// Client-level default source address for **direct** routes.
+    ///
+    /// Accepted spellings are a bare IP (`192.168.1.106`) or `IP:PORT`
+    /// (`192.168.1.106:0`, `[::1]:0`). `normalize` parses it once, then copies
+    /// the IP into every direct route that has no source address of its own,
+    /// and rewrites the field to the canonical `IpAddr::to_string()` form — so
+    /// the value read back after `normalize` is the address that will be
+    /// bound, not the operator's spelling of it.
+    ///
+    /// A route's own [`RouteTarget::Direct::local_addr`] wins over this
+    /// default; a proxy route never inherits it. That is the Go reference's
+    /// precedence (`normalizeRoutes` in `internal/relayclient/runner.go`):
+    /// `-local-addr` is a global escape from proxy hijacking, so it applies to
+    /// every direct route that did not name an address itself, and it never
+    /// applies to a proxy route — there the proxy process opens the connection,
+    /// and binding the client's NIC would fight the proxy's own routing.
+    ///
+    /// Empty or whitespace-only means "unset": the kernel picks the source
+    /// address, which is the behaviour every deployment had before this field
+    /// existed. `None` (not `Some("")`) is the canonical unset value after
+    /// `normalize`.
+    pub local_addr: Option<String>,
     /// Ordered routes; empty means one direct route to `server`.
     pub routes: Vec<RouteConfig>,
     /// Lazily loaded secret provider (token, proxy credentials).
@@ -411,6 +490,7 @@ impl fmt::Debug for Config {
             .field("features", &self.features)
             .field("history_dir", &self.history_dir)
             .field("history_bytes", &self.history_bytes)
+            .field("local_addr", &self.local_addr)
             .field("routes", &self.routes)
             .finish_non_exhaustive()
     }
@@ -429,6 +509,7 @@ impl Config {
             features: FeaturePolicy::default(),
             history_dir: PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: Vec::new(),
             secrets: Arc::new(|| None),
         }
@@ -436,23 +517,42 @@ impl Config {
 
     /// Validates the listener and every route and fills the default route.
     ///
+    /// Source-address precedence, applied to **direct** routes only:
+    ///
+    /// 1. a route's own [`RouteTarget::Direct::local_addr`] — never overwritten;
+    /// 2. else [`Config::local_addr`], parsed once here;
+    /// 3. else nothing: the kernel selects the source address.
+    ///
+    /// Proxy routes are never given a source address. The Go reference reaches
+    /// the same rule from the opposite direction: `normalizeRoutes` skips
+    /// `KindProxy` when inheriting the global `LocalAddr`, because the proxy
+    /// process opens the connection and binding the client's NIC would fight
+    /// the proxy's own routing.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Config`] for duplicate route ids, no enabled
-    /// route, unparsable server authorities, non-positive route weights, or a
-    /// `delta = On` policy without a history directory.
-    pub fn normalize(self) -> Result<Self, crate::ClientError> {
+    /// route, unparsable server authorities, non-positive route weights, an
+    /// unparsable [`Config::local_addr`], or a `delta = On` policy without a
+    /// history directory.
+    pub fn normalize(mut self) -> Result<Self, crate::ClientError> {
         self.features.validate(&self.history_dir)?;
+        let local_addr = parse_local_addr(self.local_addr.as_deref())?;
+        // `Some("")` and `Some("   ")` both mean unset; normalizing them to
+        // `None` is what makes an absent flag byte-identical to today's
+        // behaviour instead of "configured but empty somewhere downstream".
+        self.local_addr = local_addr.map(|ip| ip.to_string());
         let mut cfg = self;
         if cfg.routes.is_empty() {
             cfg.routes.push(RouteConfig {
                 server_name: cfg.server_name.clone(),
                 transport: cfg.transport,
+                target: RouteTarget::Direct { local_addr },
                 ..RouteConfig::direct("default", cfg.server.clone())
             });
         }
         let mut ids = std::collections::HashSet::new();
-        for route in &cfg.routes {
+        for route in &mut cfg.routes {
             if route.id.is_empty() {
                 return Err(crate::ClientError::Config {
                     message: "route id must not be empty".to_owned(),
@@ -468,6 +568,14 @@ impl Config {
                     message: format!("route `{}`: weight must be positive and finite", route.id),
                 });
             }
+            if let RouteTarget::Direct { local_addr: none } = &route.target
+                && none.is_none()
+                && let Some(ip) = local_addr
+            {
+                route.target = RouteTarget::Direct {
+                    local_addr: Some(ip),
+                };
+            }
             route.host_port()?;
             route.sni()?;
         }
@@ -479,10 +587,188 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The source IP a direct route must bind, if any.
+    ///
+    /// This is [`Config::local_addr`] parsed; `normalize` has already rejected
+    /// an unparsable value, so `None` here means "unset" and never "invalid".
+    /// Used by the dial path when it was handed a config that skipped
+    /// `normalize`, so the route-first precedence holds on both entry paths.
+    /// It deliberately says nothing about the route's own value: a proxy route
+    /// must never bind, and that decision belongs to the caller that knows the
+    /// `RouteTarget` (see `dial_tcp`/`dial_quic` in `tunnel.rs`).
+    #[must_use]
+    pub fn local_addr_ip(&self) -> Option<std::net::IpAddr> {
+        parse_local_addr(self.local_addr.as_deref()).ok().flatten()
+    }
+
     /// The `Host` header value forwarded upstream: the configured tunnel
     /// authority, never a client-supplied one.
     #[must_use]
     pub fn upstream_host(&self) -> &str {
         &self.server
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn base_config() -> Config {
+        Config::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "tunnel.example.com:28443",
+        )
+    }
+
+    fn direct_route_local_addr(config: &Config, index: usize) -> Option<std::net::IpAddr> {
+        match &config.routes[index].target {
+            RouteTarget::Direct { local_addr } => *local_addr,
+            RouteTarget::Proxy { .. } => panic!("route {index} is a proxy route"),
+        }
+    }
+
+    /// The route's own value wins over the client default.
+    ///
+    /// Guarded because the Go reference has a dedicated test for it
+    /// (`TestPerRouteLocalAddrWins`) after an earlier bug let the global
+    /// `-local-addr` overwrite a per-route address.
+    #[test]
+    fn per_route_local_addr_wins_over_the_client_default() {
+        let mut config = base_config();
+        config.local_addr = Some("10.0.0.1".to_owned());
+        config.routes = vec![RouteConfig::direct_bound(
+            "pin",
+            "tunnel.example.com:28443",
+            std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        )];
+        let normalized = config.normalize().expect("normalizes");
+        assert_eq!(
+            direct_route_local_addr(&normalized, 0),
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+        );
+    }
+
+    /// A direct route with no address of its own inherits the client default.
+    #[test]
+    fn a_direct_route_inherits_the_client_default() {
+        let mut config = base_config();
+        config.local_addr = Some(" 192.168.1.106 ".to_owned());
+        config.routes = vec![RouteConfig::direct("plain", "tunnel.example.com:28443")];
+        let normalized = config.normalize().expect("normalizes");
+        assert_eq!(
+            direct_route_local_addr(&normalized, 0),
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 106)))
+        );
+        // The field itself is canonicalized, so a reader sees the address
+        // that will actually be bound.
+        assert_eq!(normalized.local_addr.as_deref(), Some("192.168.1.106"));
+    }
+
+    /// The synthesized default route also inherits the client default.
+    #[test]
+    fn the_synthesized_default_route_inherits_the_client_default() {
+        let mut config = base_config();
+        config.local_addr = Some("192.168.1.106:0".to_owned());
+        let normalized = config.normalize().expect("normalizes");
+        assert_eq!(
+            direct_route_local_addr(&normalized, 0),
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 106)))
+        );
+    }
+
+    /// A proxy route never inherits a source address.
+    ///
+    /// Same rule as the Go `normalizeRoutes` (which skips `KindProxy`): the
+    /// proxy process opens the connection, so binding the client's NIC would
+    /// fight its routing.
+    #[test]
+    fn a_proxy_route_never_inherits_the_client_default() {
+        let mut config = base_config();
+        config.local_addr = Some("192.168.1.106".to_owned());
+        config.routes = vec![RouteConfig::proxy(
+            "via-proxy",
+            "tunnel.example.com:28443",
+            "http://127.0.0.1:7890",
+        )];
+        let normalized = config.normalize().expect("normalizes");
+        assert!(matches!(
+            normalized.routes[0].target,
+            RouteTarget::Proxy { .. }
+        ));
+        // The rule that matters is at the dial path, which reads a direct
+        // route's own field and ignores the default for a proxy target. This
+        // asserts the config never gave the proxy route a binding in the first
+        // place — a `local_addr` on a `RouteTarget::Proxy` is not even
+        // representable, so the only way the default could leak is a future
+        // refactor adding such a field.
+        assert_eq!(
+            normalized.local_addr_ip(),
+            Some("192.168.1.106".parse().unwrap())
+        );
+    }
+
+    /// An unparsable value is a config error naming the value and the fix.
+    #[test]
+    fn an_unparsable_local_addr_is_a_config_error_naming_the_value() {
+        let mut config = base_config();
+        config.local_addr = Some("no-such-interface-ip".to_owned());
+        let error = config.normalize().expect_err("must reject");
+        let message = error.to_string();
+        assert!(
+            matches!(error, crate::ClientError::Config { .. }),
+            "expected Config, got {error:?}"
+        );
+        assert!(
+            message.contains("no-such-interface-ip"),
+            "the message must quote the bad value: {message}"
+        );
+        assert!(
+            message.contains("192.168.1.106"),
+            "the message must show a valid spelling: {message}"
+        );
+    }
+
+    /// `None`, `Some("")` and whitespace all mean "unset", and an unset value
+    /// changes nothing about the routes.
+    #[test]
+    fn an_absent_or_empty_local_addr_preserves_behaviour() {
+        for value in [None, Some(String::new()), Some("   ".to_owned())] {
+            let mut config = base_config();
+            config.local_addr = value.clone();
+            config.routes = vec![RouteConfig::direct("plain", "tunnel.example.com:28443")];
+            let normalized = config.normalize().expect("normalizes");
+            assert_eq!(normalized.local_addr, None, "input {value:?}");
+            assert_eq!(
+                direct_route_local_addr(&normalized, 0),
+                None,
+                "an unset default must not bind anything (input {value:?})"
+            );
+        }
+        // And the synthesized route is likewise unbound.
+        let normalized = base_config().normalize().expect("normalizes");
+        assert_eq!(direct_route_local_addr(&normalized, 0), None);
+    }
+
+    /// `IP:PORT` and bracketed IPv6 are accepted, matching the Go dialer's
+    /// spelling, and the port is dropped (the kernel picks the source port).
+    #[test]
+    fn ip_port_and_bracketed_ipv6_spellings_are_accepted() {
+        for (text, expected) in [
+            ("192.168.1.106:0", "192.168.1.106"),
+            ("[::1]:0", "::1"),
+            ("[::1]", "::1"),
+            ("::1", "::1"),
+        ] {
+            let mut config = base_config();
+            config.local_addr = Some(text.to_owned());
+            let normalized = config.normalize().expect("normalizes");
+            assert_eq!(
+                normalized.local_addr.as_deref(),
+                Some(expected),
+                "input {text}"
+            );
+        }
     }
 }

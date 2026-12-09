@@ -325,6 +325,7 @@ mod tests {
             features: FeaturePolicy::plain(),
             history_dir: PathBuf::new(),
             history_bytes: 0,
+            local_addr: None,
             routes: Vec::new(),
             secrets: Arc::new(|| None),
         }

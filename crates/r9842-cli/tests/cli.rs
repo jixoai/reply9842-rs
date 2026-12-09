@@ -90,6 +90,54 @@ fn invalid_transport_is_a_readable_usage_error() {
 }
 
 #[test]
+fn invalid_local_addr_is_a_readable_runtime_error() {
+    // Not a usage error: the flag's syntax is fine, the *address* is not, and
+    // the client only learns that when it normalizes the configuration. Exit
+    // code 1 (runtime), not 2, because the CLI does not own the address
+    // parser — a second one here would drift from the kernel's.
+    let out = output(&[
+        "-server",
+        "127.0.0.1:28443",
+        "-local-addr",
+        "no-such-interface-ip",
+        "-listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(!out.status.success(), "a bad -local-addr must not exit 0");
+    assert_eq!(out.status.code(), Some(1), "runtime errors use exit code 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no-such-interface-ip"),
+        "the message must name the bad value: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("192.168.1.106"),
+        "the message must show a valid spelling: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("local_addr"),
+        "the message must name the field: {stderr:?}"
+    );
+    // Validation runs before the startup probe and the tunnel target here is
+    // unreachable, so a handshake error would mean the address was accepted.
+    assert!(
+        !stderr.contains("tunnel handshake"),
+        "the config error must fire before the startup probe: {stderr:?}"
+    );
+}
+
+#[test]
+fn help_documents_local_addr() {
+    let out = output(&["-h"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("-local-addr"),
+        "usage should document -local-addr: {stdout:?}"
+    );
+}
+
+#[test]
 fn invalid_delta_value_is_a_readable_usage_error() {
     let out = output(&["-server", "127.0.0.1:28443", "-delta", "maybe"]);
     assert!(!out.status.success());

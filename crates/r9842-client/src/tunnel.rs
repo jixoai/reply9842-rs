@@ -555,8 +555,8 @@ async fn dial_within(
     let mut last_error = None;
     for address in addresses.by_ref() {
         let attempt = match transport {
-            Transport::Tcp => dial_tcp(route, address, &sni, &session_cfg).await,
-            Transport::Quic => dial_quic(route, address, &sni, &session_cfg).await,
+            Transport::Tcp => dial_tcp(route, cfg, address, &sni, &session_cfg).await,
+            Transport::Quic => dial_quic(route, cfg, address, &sni, &session_cfg).await,
         };
         match attempt {
             Ok(session) => return Ok(session),
@@ -589,6 +589,7 @@ fn resolve_transport(kind: TransportKind) -> Transport {
 
 async fn dial_tcp(
     route: &RouteConfig,
+    cfg: &Config,
     address: std::net::SocketAddr,
     sni: &str,
     session_cfg: &SessionConfig,
@@ -602,12 +603,20 @@ async fn dial_tcp(
     let stream: BoxedStream = match &route.target {
         RouteTarget::Direct { local_addr } => match local_addr {
             Some(ip) => connect_bound(&connector, address, *ip, sni).await?,
-            None => Box::new(
-                connector
-                    .connect(address, sni)
-                    .await
-                    .map_err(transport_error)?,
-            ),
+            // No address on the route itself. `normalize` already copied the
+            // client default into every direct route, so this arm is reached
+            // only by a programmatically built config that skipped `normalize`
+            // — or by one whose default was unset. The default is still
+            // honoured here, so the two entry paths agree.
+            None => match cfg.local_addr_ip() {
+                Some(ip) => connect_bound(&connector, address, ip, sni).await?,
+                None => Box::new(
+                    connector
+                        .connect(address, sni)
+                        .await
+                        .map_err(transport_error)?,
+                ),
+            },
         },
         RouteTarget::Proxy { proxy } => {
             let spec = r9842_transport::proxy::ProxySpec::parse(proxy)
@@ -630,6 +639,7 @@ async fn dial_tcp(
 #[cfg(feature = "quic")]
 async fn dial_quic(
     route: &RouteConfig,
+    cfg: &Config,
     address: std::net::SocketAddr,
     sni: &str,
     session_cfg: &SessionConfig,
@@ -640,7 +650,40 @@ async fn dial_quic(
         r9842_transport::quic::QuicDialer::verified()
     }
     .map_err(|source| SessionError::Protocol(source.to_string()))?;
-    let stream = dialer.dial(address, sni).await.map_err(transport_error)?;
+    // Source-address precedence is the same as TCP (route → client default →
+    // kernel picks), and QUIC can honour it: `connect_bound` binds the UDP
+    // socket before connecting, the same way `net.ListenUDP` + `quic.Dial`
+    // does in the Go reference. There is no wildcard fallback on this path —
+    // silently dropping the setting is the failure mode this binding exists to
+    // remove (see `Dialer.LocalAddr` in internal/transport/tunnel.go).
+    let source = match &route.target {
+        RouteTarget::Direct { local_addr } => local_addr.or(cfg.local_addr_ip()),
+        RouteTarget::Proxy { .. } => {
+            // A proxy route never binds: CONNECT is a TCP tunnel opened by the
+            // proxy process. QUIC cannot go through an HTTP/SOCKS proxy at all,
+            // so this combination normally fails at the transport, and burning
+            // a handshake first would only add a misleading timeout.
+            return Err(SessionError::Protocol(
+                "a proxy route cannot carry QUIC: HTTP CONNECT and SOCKS5 are TCP tunnels; \
+                 use transport tcp or auto"
+                    .to_owned(),
+            ));
+        }
+    };
+    let connection = match source {
+        Some(ip) => dialer
+            .connect_bound(ip, address, sni)
+            .await
+            .map_err(transport_error)?,
+        None => dialer
+            .connect(address, sni)
+            .await
+            .map_err(transport_error)?,
+    };
+    // One connection carries one session here, as `QuicDialer::dial` did: this
+    // pool is per route and each lease is one session, so opening exactly one
+    // stream keeps the connection/stream ownership identical to before.
+    let stream = connection.open_session().await.map_err(transport_error)?;
     let session = Session::handshake(Box::new(stream) as BoxedStream, session_cfg.clone()).await?;
     Ok(PooledSession {
         session,
@@ -650,11 +693,26 @@ async fn dial_quic(
 
 #[cfg(not(feature = "quic"))]
 async fn dial_quic(
-    _route: &RouteConfig,
+    route: &RouteConfig,
+    cfg: &Config,
     _address: std::net::SocketAddr,
     _sni: &str,
     _session_cfg: &SessionConfig,
 ) -> Result<PooledSession, SessionError> {
+    // A configured source address is not ignored when QUIC is missing from the
+    // build: say why the dial cannot proceed, naming the fix, instead of
+    // letting the generic "not compiled in" message hide the setting.
+    let has_source = match &route.target {
+        RouteTarget::Direct { local_addr } => local_addr.is_some() || cfg.local_addr_ip().is_some(),
+        RouteTarget::Proxy { .. } => cfg.local_addr_ip().is_some(),
+    };
+    if has_source {
+        return Err(SessionError::UnsupportedFeature(
+            "source-address binding is not available for QUIC in this build; \
+             use -transport tcp, or remove -local-addr"
+                .to_owned(),
+        ));
+    }
     Err(SessionError::UnsupportedFeature(
         "QUIC support is not compiled in".to_owned(),
     ))
