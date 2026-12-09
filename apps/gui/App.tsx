@@ -12,7 +12,7 @@ import {
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
-import { Input, Select, Switch, Tab, Tabs } from "nsh/base";
+import { Input, Select, Switch, Tab, Tabs, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
 import trayIcon from "./assets/tray.svg";
@@ -31,6 +31,11 @@ import {
   encodingTone,
   formatBytes,
   formatMs,
+  grouped,
+  healthCausesLine,
+  healthHeadline,
+  healthTooltipLines,
+  healthTotals,
   latencyHasGaps,
   latencyPeakLabel,
   latencyReadings,
@@ -57,6 +62,7 @@ import {
   windowMsOf,
   CHART_WINDOWS,
   type ActiveRouteReading,
+  type HealthTotals,
   type LatencyPoint,
   type ProbeState,
   type RecordView,
@@ -338,6 +344,14 @@ const portFallback = signal(false);
 /// (`ledger.ts`), so no second number on this screen can disagree with it.
 const requests = signal(0);
 const failed = signal(0);
+/// Responses that arrived complete (`Listener.requestsCompleted`), the
+/// health card's 成功.
+///
+/// Its own signal rather than `requests() - failed()`: a request still in
+/// flight is in neither term, so the subtraction would report a success that
+/// has not happened yet during the window between `Started` and the outcome
+/// event. The kernel's own count is the fact.
+const completed = signal(0);
 const runUpRaw = signal(0);
 const runUpWire = signal(0);
 /// Cumulative **tunnel** bytes each way, for the footer's live rate.
@@ -408,6 +422,8 @@ function refresh(): void {
 
   const nextStarted = listener.requestsStarted;
   if (requests() !== nextStarted) requests.set(nextStarted);
+  const nextCompleted = listener.requestsCompleted;
+  if (completed() !== nextCompleted) completed.set(nextCompleted);
   const nextFailed = listener.requestsFailed;
   if (failed() !== nextFailed) failed.set(nextFailed);
   const nextRaw = listener.upRaw;
@@ -3349,6 +3365,185 @@ function formatMiB(bytes: number): string {
 }
 
 // ---------------------------------------------------------------------------
+// 健康卡：成功 / 失败，粗颗粒度在卡面，细颗粒度在 hover
+// ---------------------------------------------------------------------------
+
+/// The health card's numbers, read from the four signals the panel already
+/// keeps.
+///
+/// A function, not a `const`: calling it inside a JSX expression is an inline
+/// read, so the card follows a new request the second `refresh()` writes the
+/// counters — the same reason `routeMixChips(...)` is called inside `Each of`.
+/// A hoisted `const totals = ...` would freeze the card at the frame it first
+/// rendered, which is exactly the defect this file's notes warn about.
+function healthNow(): HealthTotals {
+  return healthTotals(requests(), completed(), failed(), records());
+}
+
+/// The health card: did the tunnel get the requests through, and if not, why.
+///
+/// # Why it is not one of the two charts
+///
+/// The Owner's two charts answer 「省了多少」 (volume) and 「现在顺不顺」
+/// (traffic + latency) — one question each, equal heights, and the ruling of
+/// 2026-11-14 is that neither may take the leftover height. This card answers
+/// a **third** question, 「有没有失败」, which neither chart can: a 502 that
+/// came back *completed* draws a perfectly normal column upstairs, because the
+/// volume chart plots what a request carried, not whether its answer was good.
+/// So the card is a compact, non-`flex` row: it adds a question without
+/// competing with the two charts' height contract, which is why the
+/// equal-height test still has exactly two `flex: 1` cards.
+///
+/// # Its numbers, and where each comes from
+///
+/// ```text
+/// 承载     listener.requestsStarted    one per request, failovers included
+/// 成功     listener.requestsCompleted  complete responses; replay hits are inside
+/// 失败     listener.requestsFailed     no complete response arrived
+/// 连接 N…  Record::err on the ring      coarse cause, from the kernel's own text
+/// ```
+///
+/// Both are **the run's** counters (they never decay; only a new app run starts
+/// them at zero), which is what makes the card a statement about this app's
+/// life rather than about the last 50 rows. The cause breakdown *is* about the
+/// last 50, and `healthCausesLine` says so in words when that matters.
+///
+/// # Why a replay hit needs no special case
+///
+/// The Owner's ruling: 「A 算成功，属于是重试之后成功」. A replay hit is a
+/// complete response that arrived, so it is already `Completed` and already
+/// inside 成功 — there is nothing to add. The client cannot tell a replay from
+/// an upstream call (v3 reserves `ResponseHead.flags` as zero and `Record`
+/// carries no replay field), so the card neither claims nor needs a marker.
+/// The tooltip's 「（含重放）」 is the statement of that, and its last line
+/// says the hit/reject **counts** are unknown rather than `0` — a `0` there
+/// would be a claim this side cannot make.
+///
+/// # The zero state
+///
+/// A run with no request yet prints 还没有请求 and the sentence 「等第一个
+/// 请求经过本地代理」: a card that has not started counting, not a card
+/// reporting `0%` success. A run where nothing failed prints 全部到达 and
+/// **omits** 失败 from the headline, so the field's appearance is the signal.
+function HealthCard() {
+  return (
+    <View
+      testID="card-health"
+      class="flex-row items-center rounded-(--radius-card) border border-glass-edge bg-card"
+      style={{ paddingVertical: 9, paddingHorizontal: 14, gap: 10 }}
+    >
+      {/* The dot is the state, in the same tones the request rows use (`Dot`):
+          success while nothing failed, danger while something has, muted
+          before any outcome — a grey dot is "not judged yet", never a green
+          one for a run that has proven nothing.
+
+          The tooltip hangs on this left group rather than on one number: the
+          Owner asked for fine detail on hover, and a reader who wants it
+          should not have to hit a 7pt dot to get it. */}
+      <View
+        class="flex-row items-center"
+        style={{ gap: 7 }}
+        tooltip={<HealthTooltip />}
+      >
+        <Dot
+          tone={failed() > 0 ? "bad" : completed() > 0 ? "ok" : "none"}
+          size={7}
+        />
+        <Text class="text-foreground" style={{ fontSize: 11.5, fontWeight: 600 }}>
+          健康
+        </Text>
+      </View>
+
+      {/* The headline. `承载` is its own labelled figure because it is the
+          denominator that makes 成功/失败 mean anything — and because
+          `N + M` may be less than it while a request is in flight. */}
+      <Text
+        testID="health-headline"
+        class="text-foreground"
+        style={{ fontSize: 11.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+      >
+        {healthHeadline(healthNow())}
+      </Text>
+      <Text
+        testID="health-carried"
+        class="text-muted-foreground"
+        style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+      >
+        {`承载 ${grouped(healthNow().started)}`}
+      </Text>
+
+      <View class="flex-1" />
+
+      {/* The coarse causes, or the healthy sentence. In the danger text
+          colour only when there are failures to explain; 全部到达 stays
+          muted, so a healthy card is quiet. */}
+      <Text
+        testID="health-causes"
+        style={{
+          fontSize: 10.5,
+          fontVariant: ["tabular-nums"],
+          numberOfLines: 1,
+          color: failed() > 0 ? token("danger-text") : token("muted-foreground"),
+        }}
+      >
+        {healthCausesLine(healthNow())}
+      </Text>
+    </View>
+  );
+}
+
+/// The health card's tooltip: the fine detail the card's coarse line leaves out.
+///
+/// One line per fact, tabular figures, the popover material — the surface a
+/// menu uses, so it reads as a tooltip and not as a second card.
+///
+/// # Why it reads the signals instead of taking a `HealthTotals` prop
+///
+/// `tooltip={<HealthTooltip/>}` is built once, when the card is: a prop would
+/// freeze the bubble at the numbers the app had at mount (all zeros). So the
+/// bubble computes `healthNow()` inside its own JSX, exactly as the card does,
+/// and the reads stay inline.
+///
+/// The lines themselves come from `healthTooltipLines` (`ledger.ts`), where the
+/// rules live (到达率 only with an outcome; replay counts unknown rather than
+/// zero). This component only lays them out, so the tooltip and a pure test
+/// assert the same strings.
+function HealthTooltip() {
+  return (
+    <Tooltip
+      placement="top"
+      class="rounded-(--radius-control) border bg-popover px-3 py-2"
+      style={{
+        borderColor: token("popover-edge"),
+        boxShadow: [{ x: 0, y: 10, blur: 26, color: token("glass-shade") }],
+        maxWidth: 300,
+      }}
+    >
+      <View style={{ gap: 2 }}>
+        {/* `of` is a JSX expression, so the reads inside it are tracked: the
+            bubble's lines follow the counters while it is open. */}
+        <Each of={healthTooltipLines(healthNow())} key="index">
+          {(line: () => string) => (
+            <Text
+              testID="health-tooltip-line"
+              class="text-popover-foreground"
+              style={{
+                fontSize: 10.5,
+                lineHeight: 15,
+                fontVariant: ["tabular-nums"],
+                numberOfLines: 2,
+              }}
+            >
+              {line()}
+            </Text>
+          )}
+        </Each>
+      </View>
+    </Tooltip>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 面板：Go 版 `panelPane` 的五行（`cmd/gui/view.go:338`）
 // ---------------------------------------------------------------------------
 
@@ -3357,15 +3552,16 @@ function formatMiB(bytes: number): string {
 /// ```text
 /// failureLine      启动失败一句话            （仅失败时出现）
 /// routeMixStrip    上行分布                  （仅多线路时出现）
+/// HealthCard       健康                      （定高一行，不吃剩余高度）
 /// VolumeCard       卡 1 上行体积对比          （flex 1）
 /// TrafficCard      卡 2 流量与延迟            （flex 1）
 /// noticeLine       一次性操作反馈             （仅刚操作失败时出现）
 /// ```
 ///
-/// # Height: two equal cards
+/// # Height: two equal cards, and a fixed row that leaves them alone
 ///
-/// Both cards are `flex: 1`, the Go `Grow(1)` pair, and the Owner's ruling of
-/// 2026-11-14 is the whole reason (`view.go:347-354`):
+/// Both chart cards are `flex: 1`, the Go `Grow(1)` pair, and the Owner's
+/// ruling of 2026-11-14 is the whole reason (`view.go:347-354`):
 ///
 /// > 上一版是「主图 grow + 副图定高 156」，实测 228 vs 154，双序列图信息更多
 /// > 却矮 74px……两图各自回答一个问题……没有哪张该独占剩余空间。等高之后两图
@@ -3377,6 +3573,12 @@ function formatMiB(bytes: number): string {
 /// the settings tab uses — a scrolling panel would let one card's bottom sit
 /// below the fold while the other's fills the viewport, which is exactly the
 /// asymmetry the Owner's note rejects.
+///
+/// `HealthCard` is a **fixed-height** row above that pair, not a third
+/// `flex: 1`: the two charts' ruling is about *them*, and a third card asking
+/// for a share would change their 228-vs-154 relationship into 228-vs-154-vs-
+/// something. A one-line card costs both plots the same ~34pt and leaves them
+/// equal, which is what the equal-height test measures.
 function Panel() {
   return (
     <View
@@ -3395,6 +3597,7 @@ function Panel() {
       <If when={routeMixChips(records(), Date.now(), windowMs()) !== null}>
         <RouteMixStrip />
       </If>
+      <HealthCard />
       <VolumeCard />
       <TrafficCard />
       <If when={notice() !== "" && Date.now() - noticeAt() <= NOTICE_MS}>

@@ -62,6 +62,15 @@ import {
   volumeReadings,
   volumeSummary,
   volumeSummaryLines,
+  classifiedFailures,
+  failureCause,
+  FAILURE_CAUSES,
+  FAILURE_CAUSE_LABELS,
+  healthCausesLine,
+  healthHeadline,
+  healthTooltipLines,
+  healthTotals,
+  type HealthTotals,
 } from "./ledger";
 import {
   hourLine,
@@ -2493,5 +2502,294 @@ test("the 更新 group names what this build cannot do, and checks for real", as
   const note = app.texts().find((text) => text.startsWith("本构建没有更新源") || text === "已是最新版本" || text.startsWith("发现新版本") || text.startsWith("检查失败")) ?? "";
   expect(note.length).toBeGreaterThan(0);
   expect(note).toMatch(/本构建没有更新源|已是最新版本|发现新版本|检查失败/);
+});
+
+// ---------------------------------------------------------------------------
+// 健康卡：成功 / 失败，粗颗粒度在卡面，细颗粒度在 hover
+// ---------------------------------------------------------------------------
+//
+// Owner 2026-12-09 的两句定稿：
+//
+//   1. 「A 算成功，属于是重试之后成功」——重放命中算成功，重放拒绝也不算失败；
+//   2. 「用粗颗粒度就好，但是 hover 可以用 tooltip 显示细颗粒度的信息」。
+//
+// 下面先钉纯函数的规则（用内核真会产出的 `Record::err` 字符串，不用猜的），
+// 再钉卡面真的把这些字符串渲染进了屏上。
+
+/// Every `Record::err` the client kernel can produce, with the bucket it lands
+/// in — each string cited from the crate that writes it, so a change there
+/// breaks this test instead of silently re-bucketing a failure:
+///
+/// | text | written by |
+/// |---|---|
+/// | `tls handshake eof` | `tokio-rustls` via `transport_error` → `SessionError::Io` |
+/// | `timeout while waiting for dial` | `SessionError::Timeouts`, `Display` |
+/// | `remote error 1009: …` | `SessionError::Remote`, `Display` |
+/// | `connection closed by peer` | `SessionError::ConnectionClosed` |
+/// | `session is unusable: …` | `SessionError::Unusable` |
+/// | `no route could complete the request` | `pipeline.rs:1144` `fail()` |
+/// | `tunnel exchange failed` | `pipeline.rs:1175` `abort()` |
+/// | `downstream gone` | `pipeline.rs:524` |
+/// | `route \`x\` is not configured` | `pipeline.rs:373` |
+/// | `every route was excluded for this request` | `RoutePolicy::pick` |
+/// | `route pool is closed` | `SessionError::Unusable` in `tunnel.rs` — a stopped kernel, so `transport` |
+/// | `authentication failed` | `SessionError::AuthFailed` |
+const CLIENT_FAILURES: { err: string; cause: string }[] = [
+  { err: "tls handshake eof", cause: "transport" },
+  { err: "timeout while waiting for dial", cause: "transport" },
+  { err: "timed out after 5s", cause: "transport" },
+  { err: "remote error 1009: no response head", cause: "transport" },
+  { err: "connection closed by peer", cause: "transport" },
+  { err: "session is unusable: route pool has no dial parameters", cause: "transport" },
+  { err: "no route could complete the request", cause: "transport" },
+  { err: "tunnel exchange failed", cause: "transport" },
+  { err: "downstream gone", cause: "downstream" },
+  { err: "route `本地隧道(Rust)` is not configured", cause: "route" },
+  { err: "every route was excluded for this request", cause: "route" },
+  // `Unusable("route pool is closed")` is a stopped kernel, not a bad
+  // configuration: the dial never happened, so it belongs with 连接. The
+  // `session is unusable: route pool has no dial parameters` fixture above
+  // pins the opposite side of the same substring — a broad `route pool` match
+  // would have swallowed both into one bucket.
+  { err: "route pool is closed", cause: "transport" },
+  { err: "authentication failed", cause: "route" },
+];
+
+/// The coarse bucket is decided by the kernel's own text, and every string the
+/// kernel writes lands somewhere known.
+///
+/// The client cannot use a status code here: a `Failed` record always carries
+/// `status: 502` (`pipeline.rs` `fail`/`abort`), so the status says nothing
+/// about why. `Record::err` is the only per-cause evidence on this side.
+test("a client failure is bucketed by the kernel's own error text", () => {
+  for (const { err, cause } of CLIENT_FAILURES) {
+    expect(failureCause(err)).toBe(cause);
+  }
+  // An empty reason is a bug, not a state: the kernel always fills one. It is
+  // counted as 其它 rather than dropped, so the four buckets still sum to 失败.
+  expect(failureCause("")).toBe("other");
+  // An unknown string is preserved as 其它, never mapped onto a known bucket —
+  // the same rule the server applies to unknown failure causes.
+  expect(failureCause("something this build has never seen")).toBe("other");
+  // The four causes partition every failure: the labels cover exactly them.
+  expect(FAILURE_CAUSES.length).toBe(4);
+  for (const cause of FAILURE_CAUSES) {
+    expect(typeof FAILURE_CAUSE_LABELS[cause]).toBe("string");
+  }
+});
+
+/// A run with no request reads as *not started yet*, never as `0%` success.
+///
+/// The Owner's zero-state requirement: a day with no replay hit is normal
+/// (measured: 312 resumes in 163,872 requests = 0.19%), and a fresh app must
+/// not render its own emptiness as a fault.
+test("a run with no request renders a not-yet state, not 0%", () => {
+  const totals = healthTotals(0, 0, 0, []);
+  expect(healthHeadline(totals)).toBe("还没有请求");
+  expect(healthCausesLine(totals)).toBe("等第一个请求经过本地代理");
+  // No ratio is printed at all: a rate over zero has no denominator, and the
+  // card says so by omitting the line instead of printing `0%`.
+  const lines = healthTooltipLines(totals);
+  expect(lines.some((line) => line.includes("到达率"))).toBe(false);
+  expect(lines).toContain("成功 0（含重放）");
+  expect(lines).toContain("失败 0");
+});
+
+/// A healthy run says 全部到达 and **omits** 失败 from the headline, so the
+/// field's appearance is the signal that something is wrong.
+test("a clean run says all arrived and keeps 失败 out of the headline", () => {
+  const totals = healthTotals(12, 12, 0, [view({ requestId: 1 })]);
+  expect(healthHeadline(totals)).toBe("成功 12");
+  expect(healthCausesLine(totals)).toBe("全部到达");
+  // The tooltip still states 失败 0: a reader who hovered asked for detail.
+  expect(healthTooltipLines(totals)).toContain("失败 0");
+  expect(healthTooltipLines(totals)).toContain("到达率 100%");
+});
+
+/// The measured failure text from the Owner's run is the fixture: one
+/// `tls handshake eof` among successes is `连接 1` on the card.
+///
+/// `tls handshake eof` is the real string the kernel produced when the
+/// loopback tunnel's SNI was wrong (the `server_name` trap); it is in this
+/// file's own `view({ err: "tls handshake eof" })` fixtures.
+test("a measured tls failure shows as a coarse 连接 count", () => {
+  const records = [
+    view({ requestId: 3 }),
+    view({ requestId: 2 }),
+    view({ requestId: 1, ok: false, upWire: 0, err: "tls handshake eof" }),
+  ];
+  const totals = healthTotals(3, 2, 1, records);
+  expect(totals.started).toBe(3);
+  expect(totals.ok).toBe(2);
+  expect(totals.failed).toBe(1);
+  expect(totals.causes.transport).toBe(1);
+  expect(classifiedFailures(totals)).toBe(1);
+  // The card: both coarse facts on one line, plus 承载 as its own figure.
+  expect(healthHeadline(totals)).toBe("成功 2 · 失败 1");
+  expect(healthCausesLine(totals)).toBe("连接 1");
+  // The tooltip adds what the card leaves out.
+  const lines = healthTooltipLines(totals);
+  expect(lines[0]).toBe("成功 2（含重放）");
+  expect(lines[1]).toBe("失败 1");
+  expect(lines[2]).toBe("承载 3");
+  expect(lines).toContain("到达率 66.6%");
+  expect(lines).toContain("最近 50 条中的失败：连接 1");
+});
+
+/// A cause breakdown that cannot cover the whole is stated as partial, not
+/// presented as if the parts summed to the total.
+///
+/// `causes` is summed over the ring (50 outcomes) while `failed` is the
+/// kernel's cumulative counter; they differ as soon as a failure falls out of
+/// the ring. Printing `连接 1` under `失败 9` would invite arithmetic that
+/// does not work, so the line names the remainder and the card says which
+/// scope each number has.
+test("a ring smaller than the failure counter says so instead of under-reporting", () => {
+  const totals = healthTotals(40, 31, 9, [
+    view({ requestId: 2 }),
+    view({ requestId: 1, ok: false, upWire: 0, err: "tls handshake eof" }),
+  ]);
+  expect(healthHeadline(totals)).toBe("成功 31 · 失败 9");
+  expect(healthCausesLine(totals)).toBe("连接 1 · 其余 8 次更早");
+  expect(classifiedFailures(totals)).toBe(1);
+
+  // The other end: the ring holds no failure at all (the run's failures were
+  // long enough ago to fall off). The card states both numbers rather than an
+  // empty cause line that would look like "no failures".
+  const stale = healthTotals(40, 31, 9, [view({ requestId: 2 })]);
+  expect(healthCausesLine(stale)).toBe("9 次失败都不在最近 50 条内");
+  expect(healthTooltipLines(stale).some((line) => line.startsWith("最近 50 条"))).toBe(false);
+});
+
+/// The causes print biggest first, and ties keep a fixed order so the line does
+/// not flicker between renders.
+test("causes print biggest first, ties in a fixed order", () => {
+  const records = [
+    view({ requestId: 6, ok: false, err: "downstream gone" }),
+    view({ requestId: 5, ok: false, err: "tls handshake eof" }),
+    view({ requestId: 4, ok: false, err: "timeout while waiting for dial" }),
+    view({ requestId: 3, ok: false, err: "route `x` is not configured" }),
+    view({ requestId: 2 }),
+  ];
+  const totals = healthTotals(5, 1, 4, records);
+  expect(totals.causes).toEqual({ transport: 2, route: 1, downstream: 1, other: 0 });
+  // 2 > 1 > 1; the two 1s come in `FAILURE_CAUSES` order (route before
+  // downstream), so the string is stable.
+  expect(healthCausesLine(totals)).toBe("连接 2 · 配置 1 · 下游 1");
+});
+
+/// The tooltip never claims replay counts this side cannot see.
+///
+/// Owner ruling: replay hits are successes and replay rejects are not
+/// failures. The client cannot distinguish either — v3 reserves
+/// `ResponseHead.flags` as zero and `Record` carries no replay field — so the
+/// tooltip says the counts are unknown. `重放 0` would be a claim: it reads
+/// as "no replay happened", which is false on any server with the plugin on
+/// (measured: 312 resumes in 163,872 requests).
+test("the tooltip says replay counts are unknown rather than zero", () => {
+  for (const totals of [
+    healthTotals(0, 0, 0, []),
+    healthTotals(12, 12, 0, [view({ requestId: 1 })]),
+    healthTotals(3, 2, 1, [view({ requestId: 1, ok: false, err: "tls handshake eof" })]),
+  ]) {
+    const lines = healthTooltipLines(totals);
+    // The success line states a replay is *inside* it, which is the Owner's
+    // framing and not a count.
+    expect(lines[0]).toContain("含重放");
+    const replayLine = lines.find((line) => line.includes("重放命中")) ?? "";
+    expect(replayLine).toContain("未知");
+    // No line ever claims a replay number.
+    for (const line of lines) {
+      expect(line).not.toContain("重放 0");
+      expect(line).not.toContain("拒放 0");
+    }
+  }
+});
+
+/// The card is on the panel, in the panel's reading order, and does not
+/// disturb the two charts.
+///
+/// The Owner's earlier ruling stands: the two charts answer one question each
+/// and are equal height. This card is a **fixed row** above them, so it may
+/// not push either chart down on its own or take a share of their height.
+test("the health card is on the panel between the route strip and the charts", async () => {
+  const app = await open("./App.tsx");
+  const texts = app.texts();
+  const screen = texts.join("\n");
+
+  // The card, in the panel, before both chart titles.
+  expect(app.shows("id:card-health")).toBe(true);
+  const health = texts.indexOf("健康");
+  const volume = texts.indexOf("上行体积对比");
+  const traffic = texts.indexOf("流量与延迟");
+  expect(health).toBeGreaterThan(-1);
+  expect(health).toBeLessThan(volume);
+  expect(volume).toBeLessThan(traffic);
+
+  // The zero state, in words: no 0%, no percentage that would read as a fault.
+  expect(screen).toContain("还没有请求");
+  expect(screen).toContain("等第一个请求经过本地代理");
+  expect(screen).not.toContain("0%");
+  // And the absent 失败 field: the appearance of the word is the signal.
+  expect(screen).not.toContain("失败 0");
+});
+
+/// The card's numbers are the kernel's counters, read through the real
+/// accumulator: one success and one measured `tls handshake eof` failure.
+///
+/// This asserts the wire from `app.fake(...)` → `Accumulator::emit` →
+/// `listener.requestsCompleted` / `requestsFailed` → `healthTotals` → the
+/// JSX, which is the only path the real kernel takes.
+test("a success and a failed request put their counts on the health card", async () => {
+  const app = await open("./App.tsx");
+  expect(app.texts().join("\n")).toContain("还没有请求");
+
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(2, { ok: false, upWire: 0, err: "tls handshake eof" }),
+  ]);
+  await app.wait(1200);
+
+  const screen = app.texts().join("\n");
+  // Two requests started, one completed, one failed.
+  expect(screen).toContain("成功 1 · 失败 1");
+  expect(screen).toContain("承载 2");
+  // The coarse cause, from the kernel's own string.
+  expect(screen).toContain("连接 1");
+  // The failed request is still evidence in the settings tab, unchanged.
+  expect(screen).not.toContain("最近失败");
+});
+
+/// Hovering the health card shows the fine detail the coarse line leaves out.
+///
+/// `Tooltip` only shows on a desktop pointer, so the test opens a desktop
+/// platform and hovers the described element, as a user would.
+test("hovering the health card shows the fine detail in a tooltip", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(2, { ok: false, upWire: 0, err: "tls handshake eof" }),
+  ]);
+  await app.wait(1200);
+
+  // Nothing of the tooltip is on screen yet: the fine detail is a hover fact.
+  // (`到达率` is the health card's own label — the volume card prints 完成率
+  // over a different denominator, which is why the two do not share a word.)
+  expect(app.texts().join("\n")).not.toContain("到达率");
+  expect(app.shows("id:health-tooltip-line")).toBe(false);
+
+  await app.hover("text:健康");
+  // The tooltip's delay is 500 ms by default.
+  await app.wait(900);
+
+  const screen = app.texts().join("\n");
+  // The fine detail: what success contains, the rate, the ring's causes, and
+  // the honest "unknown" for the two server-side replay counters.
+  expect(screen).toContain("成功 1（含重放）");
+  expect(screen).toContain("失败 1");
+  expect(screen).toContain("承载 2");
+  expect(screen).toContain("到达率");
+  expect(screen).toContain("最近 50 条中的失败：连接 1");
+  expect(screen).toContain("重放命中未知");
 });
 

@@ -1902,3 +1902,354 @@ export type ActiveRouteReading = {
   insecure: boolean;
   enabled: boolean;
 };
+
+// ---------------------------------------------------------------------------
+// 健康卡：成功 / 失败，粗颗粒度在卡面，细颗粒度在 hover
+// ---------------------------------------------------------------------------
+
+/// # What this card may and may not count
+///
+/// The Owner's ruling (2026-12-09): 「A 算成功，属于是重试之后成功」 —
+/// a replay hit is a success (the request eventually got its answer), and a
+/// replay **reject** is not a failure either (the plugin stepped aside and the
+/// request went upstream; its own outcome is counted separately).
+///
+/// The health card is built **only** from the client-side counters this GUI
+/// already has (`Listener.requestsStarted` / `requestsCompleted` /
+/// `requestsFailed` and the 50-entry `RecordView` ring). There is deliberately
+/// no channel to the server's snapshot: the health listener is single-route,
+/// and a GUI that fetched `server-stats.json` would need a second route it
+/// is not allowed to have.
+///
+/// That bounds what the card can honestly say, and the difference matters:
+///
+///  * **成功** — `requestsCompleted`, the kernel's own count of responses that
+///    fully arrived. Replay hits are already inside it: the client cannot see
+///    the replay plugin at all (a replay answers from the server's stored
+///    response, and the wire carries no replay flag — `ResponseHead.flags` is
+///    reserved and must be zero in v3), so a replay is indistinguishable from
+///    an upstream call here and is counted as the success it is. This is
+///    exactly the Owner's framing, not a workaround.
+///  * **失败** — `requestsFailed`. These are **transport-run** failures: no
+///    complete response arrived (a dial that never reached the server, a
+///    tunnel that broke mid-stream, `downstream gone`). An upstream 4xx/5xx
+///    is **not** here: the client received a complete response with that
+///    status, so the kernel emits `Completed` and it counts as a success. That
+///    is the same rule the server's own `failure_cause` uses (2xx vs the rest),
+///    applied from the only side this GUI can see.
+///
+/// So the server's `failed_4xx` / `failed_5xx` / `failed_transport` /
+/// `failed_other` buckets **cannot** be reconstructed on this side, and this
+/// card does not pretend to: it reports 失败 as one coarse number and
+/// classifies it by the kernel's own failure text (`Record::err`), which is
+/// the evidence the panel actually holds. The four client-visible causes are
+/// the ones `pipeline.rs` produces, and a test pins each against its real
+/// string rather than a guess:
+
+/// Which coarse cause a client-side failure belongs to.
+///
+/// The four causes partition the failures this GUI can see, so their counts
+/// sum to 失败 by construction (`healthTotals` increments both in one place).
+/// The names follow the server's vocabulary where the meaning is the same
+/// (`transport`), and are deliberately *not* `4xx`/`5xx`: a client failure
+/// never carries an upstream status, and a bucket named `5xx` here would claim
+/// knowledge this side does not have.
+export type FailureCause = "transport" | "route" | "downstream" | "other";
+
+/// The order the card and the tooltip print causes in: transport first
+/// because it is the most common real-world failure (a dial that died), then
+/// the cause that says the *configuration* is wrong, then the local one.
+export const FAILURE_CAUSES: FailureCause[] = ["transport", "route", "downstream", "other"];
+
+/// What each cause is called on screen, in user language.
+///
+/// `连接` rather than 传输: a reader asking "why did it fail" thinks in terms
+/// of the line, not of the transport layer, and 传输 is already the word the
+/// footer uses for `TCP`/`QUIC`. `配置` rather than 线路 for the `route`
+/// bucket: a *dead* route produces transport errors, so the only failures in
+/// that bucket are configuration refusals (`is not configured`, every route
+/// excluded) — naming it 线路 would invite exactly the wrong diagnosis.
+export const FAILURE_CAUSE_LABELS: Record<FailureCause, string> = {
+  transport: "连接",
+  route: "配置",
+  downstream: "下游",
+  other: "其它",
+};
+
+/// `Record::err` → coarse cause, from the kernel's own strings.
+///
+/// # Why the text, not a status
+///
+/// A client-side `Failed` record always carries `status: 502` (`pipeline.rs`
+/// `fail`/`abort`), so the status says nothing about *why* — every failure
+/// would land in one bucket. The kernel writes the reason into
+/// `Record::err` (`SessionErrorExt::summary`, `SessionError`'s `Display`), and
+/// that text is the only per-cause evidence on this side of the tunnel. The
+/// mapping below is therefore written against the strings the kernel can
+/// actually produce, each cited:
+///
+///  * `transport` — the tunnel or the route never delivered a complete
+///    response: IO/TLS/dial errors (`tls handshake eof`, …), phase timeouts
+///    (`timeout while waiting for dial`), a remote `ERROR` frame that ended
+///    the response, `connection closed by peer`, `session is unusable: …`,
+///    `no route could complete the request`, `tunnel exchange failed`.
+///  * `route` — the *configuration* refused before a dial:
+///    `route \`x\` is not configured`, `every route was excluded for this
+///    request` (`RoutePolicy::pick`), `route pool index out of range`, and the
+///    two deterministic handshake answers (`authentication failed`,
+///    `unsupported feature: …`).
+///  * `downstream` — the local HTTP client vanished (`downstream gone`);
+///    a fault of the caller, not of the tunnel.
+///  * `other` — anything else: an empty `err` (the kernel always fills one, so
+///    this is a bug, not a state) or a string this build does not know. It is
+///    counted, never dropped, so the four buckets still sum to 失败.
+///
+/// # Order matters, and the test is why
+///
+/// `session is unusable: route pool has no dial parameters` contains the
+/// substring `route pool`, so a broad `includes("route pool")` in the
+/// configuration branch would swallow it and report a *config* fault for what
+/// is really an unusable session. The configuration branch therefore matches
+/// whole phrases that only a configuration refusal produces, and the
+/// transport branch matches the `session is unusable:` wrapper — a test pins
+/// both strings so a reordering cannot silently re-bucket a failure.
+export function failureCause(err: string): FailureCause {
+  const text = err.trim().toLowerCase();
+  if (text === "") return "other";
+  if (text === "downstream gone") return "downstream";
+  // Configuration refusals. Each is a whole phrase the policy or the handshake
+  // writes; none of them is a substring of a transport message. (Before this,
+  // `route pool` alone matched `session is unusable: route pool has no dial
+  // parameters` and mis-filed a broken session as a bad configuration.)
+  if (
+    text.includes("is not configured") ||
+    text.includes("every route was excluded") ||
+    text.includes("route pool index out of range") ||
+    // Handshake refusals are deterministic configuration answers, not a
+    // transient transport fault: the token is wrong or the server does not
+    // speak a feature this client asked for. Retrying changes nothing.
+    text.includes("authentication failed") ||
+    text.includes("unsupported feature")
+  ) {
+    return "route";
+  // Everything the tunnel did wrong. These are the shapes the session layer
+  // produces: an IO/TLS/dial error, a phase timeout, a remote ERROR frame, a
+  // closed or unusable session (its `Unusable` wrapper included), and the two
+  // catches the pipeline adds when no route completed.
+  }
+  if (
+    text.includes("timeout while waiting") ||
+    text.includes("timed out after") ||
+    text.includes("remote error") ||
+    text.includes("connection closed") ||
+    text.includes("session is unusable") ||
+    // `SessionError::Unusable("route pool is closed")` is the kernel having
+    // stopped, not a bad configuration: the dial never happened. Filing it as
+    // a transport failure is what a reader would expect from 连接.
+    text.includes("route pool is closed") ||
+    text.includes("tls") ||
+    text.includes("dns lookup") ||
+    text.includes("no route could complete") ||
+    text.includes("tunnel exchange failed")
+  ) {
+    return "transport";
+  }
+  return "other";
+}
+
+/// The health card's coarse numbers, from the kernel's own counters.
+///
+/// `started` is what the card calls 承载: one per request however many routes
+/// it tried, so a failover is still one request. The invariant this type
+/// exists to state is `ok + failed <= started` — a request still in flight is
+/// in neither, which is why the card can say 成功 and 失败 without their sum
+/// having to equal 承载.
+export type HealthTotals = {
+  /// Requests the kernel started (`requestsStarted`).
+  started: number;
+  /// Requests that delivered a complete response (`requestsCompleted`) —
+  /// replay hits included, because they are completions.
+  ok: number;
+  /// Requests that ended without a complete response (`requestsFailed`).
+  failed: number;
+  /// The failures this client can classify, by coarse cause.
+  causes: Record<FailureCause, number>;
+};
+
+/// Builds [`HealthTotals`] from the run's counters and the record ring.
+///
+/// # Why the counters *and* the ring
+///
+/// The totals (`ok`/`failed`) are cumulative and never decay, so they are the
+/// truthful headline. The ring is only the last 50 outcomes — it is the
+/// **cause** evidence, and the tooltip must say so rather than present an
+/// old run as if it were the whole story. `causes` therefore describes the
+/// ring, not the run, and the card's tooltip prints both counts so a reader
+/// can see when the two disagree (`近 50 条` against 失败's total).
+///
+/// `failed` is recomputed from the ring only for the causes; the total comes
+/// from the counter. A ring that holds more failures than the counter would
+/// mean records leaked between runs, which the kernel's own `emit` cannot do.
+export function healthTotals(
+  started: number,
+  ok: number,
+  failed: number,
+  records: RecordView[],
+): HealthTotals {
+  const causes: Record<FailureCause, number> = {
+    transport: 0,
+    route: 0,
+    downstream: 0,
+    other: 0,
+  };
+  for (const record of records) {
+    if (record.ok) continue;
+    causes[failureCause(record.err)] += 1;
+  }
+  return {
+    started: Math.max(0, Math.trunc(started)),
+    ok: Math.max(0, Math.trunc(ok)),
+    failed: Math.max(0, Math.trunc(failed)),
+    causes,
+  };
+}
+
+/// The card's headline: 成功 / 失败 / 承载, in that order.
+///
+/// # The zero states
+///
+/// A day with no replay hit is normal (measured: 312 resumes in 163,872
+/// requests = 0.19%), so nothing here is a percentage. A run with **no
+/// request yet** is not "0% success" either — it is a card that has not
+/// started counting, and `healthHeadline` says so in words:
+///
+/// ```text
+/// 还没有请求           (nothing ran yet)
+/// 成功 N               (nothing failed)
+/// 成功 N · 失败 M       (some failed)
+/// ```
+///
+/// 承载 is **not** in this line: it is the card's own label before the number
+/// (see the card's layout), because a reader comparing it with `N + M` would
+/// otherwise have to work out why a request still in flight makes them differ.
+///
+/// The 失败 term is **omitted while zero**, for the same reason the footer
+/// omits it: a permanent `失败 0` trains a reader to ignore the field, and the
+/// day it stops being zero is the day they have stopped looking. The tooltip
+/// prints it unconditionally, because a reader who hovered asked for detail.
+export function healthHeadline(totals: HealthTotals): string {
+  if (totals.started === 0 && totals.ok === 0 && totals.failed === 0) {
+    return "还没有请求";
+  }
+  const words = [`成功 ${grouped(totals.ok)}`];
+  if (totals.failed > 0) words.push(`失败 ${grouped(totals.failed)}`);
+  return words.join(" · ");
+}
+
+/// How many of the run's failures the record ring could classify.
+///
+/// `causes` is summed over the ring (at most 50 outcomes), while `failed` is
+/// the kernel's cumulative counter. They agree only when every failed request
+/// still sits in the ring. Every line that prints a cause therefore has to say
+/// which scope it describes, and this function is the one place that decides
+/// whether it covers the total.
+export function classifiedFailures(totals: HealthTotals): number {
+  return FAILURE_CAUSES.reduce((sum, cause) => sum + totals.causes[cause], 0);
+}
+
+/// The card's second line: what the failures are, in coarse form, or what a
+/// healthy run means.
+///
+/// # The scope is part of the sentence, not a footnote
+///
+/// A cause comes from `Record::err` on a record in the ring, and the ring
+/// keeps 50 outcomes. Printing `连接 3 · 配置 1` under `失败 12` would invite a
+/// reader to add the parts and find they do not equal the whole. So the four
+/// states say their own scope:
+///
+/// ```text
+/// 还没有请求   →  等第一个请求经过本地代理        (nothing to judge)
+/// 失败 0       →  全部到达                        (healthy, no cause to list)
+/// 全部可归类   →  连接 3 · 配置 1                  (the ring holds every failure)
+/// 部分可归类   →  连接 3 · 配置 1（其余 9 次更早）  (the rest fell out of the ring)
+/// 无一可归类   →  12 次失败都不在最近 50 条内
+/// ```
+///
+/// `全部到达` rather than `0 失败`: the card already says 失败 only when it
+/// is non-zero, and a line repeating "failure is zero" in the failure slot
+/// would make the healthy case read like a category with no entries.
+export function healthCausesLine(totals: HealthTotals): string {
+  if (totals.started === 0 && totals.ok === 0 && totals.failed === 0) {
+    return "等第一个请求经过本地代理";
+  }
+  if (totals.failed === 0) return "全部到达";
+  const classified = classifiedFailures(totals);
+  if (classified === 0) {
+    return `${grouped(totals.failed)} 次失败都不在最近 50 条内`;
+  }
+  // Biggest first: the cause with the most failures is the one to fix. Ties
+  // keep `FAILURE_CAUSES`' order, so the line is stable across renders.
+  const byCount = [...FAILURE_CAUSES].sort((a, b) => totals.causes[b] - totals.causes[a]);
+  const parts: string[] = [];
+  for (const cause of byCount) {
+    const count = totals.causes[cause];
+    if (count > 0) parts.push(`${FAILURE_CAUSE_LABELS[cause]} ${grouped(count)}`);
+  }
+  const older = totals.failed - classified;
+  if (older > 0) parts.push(`其余 ${grouped(older)} 次更早`);
+  return parts.join(" · ");
+}
+
+/// The tooltip's fine detail, one string per line.
+///
+/// The Owner asked for coarse buckets on the card and fine detail under the
+/// pointer, so everything this side can say at a finer grain is here and
+/// nowhere else. What it can say — and, importantly, what it cannot:
+///
+/// ```text
+/// 成功 1,204（含重放）          成功 is complete; a replay is inside it
+/// 失败 0                        the run's cumulative failure counter
+/// 承载 1,204                    one per request, failovers included
+/// 到达率 100%                   ok / (ok + failed); omitted with no outcome
+/// 最近 50 条中的失败：连接 2 · 下游 1   the ring's causes, the per-cause evidence
+/// 重放命中未知 · 拒放未知         no channel to the server's replay counters
+/// ```
+///
+/// The last line is the honest answer to 「内含重放 N」. The client cannot
+/// count replay hits or rejects at all — the tunnel carries no replay flag
+/// (v3 reserves `ResponseHead.flags` as zero) and `Record` has no such field
+/// — so rather than print `重放 0` (which reads as "no replays happened",
+/// a claim this side cannot make) the tooltip says it is unknown. The same
+/// sentence names both numbers the server would answer with, so a reader who
+/// later reads `server-stats.json` knows which ones the card never had.
+export function healthTooltipLines(totals: HealthTotals): string[] {
+  const lines: string[] = [`成功 ${grouped(totals.ok)}（含重放）`, `失败 ${grouped(totals.failed)}`];
+  lines.push(`承载 ${grouped(totals.started)}`);
+  // 到达率 only with an outcome: a rate over zero is not 0%, it is undefined,
+  // and printing `0%` would say every request failed on a card that has seen
+  // none. This is the same rule `successRate` uses (`null`, not `0`).
+  //
+  // It is called 到达率, not 完成率, because the volume card's retention line
+  // already prints 完成率 — but over a *different* denominator (`ok / ring
+  // size`, which counts requests that fell out of the ring as incomplete).
+  // Two numbers with one label and two meanings is exactly the untrustworthy
+  // panel this card exists to avoid, so this one names its own scope:
+  // 到达率 = `ok / (ok + failed)`, i.e. "of the requests that reached an
+  // outcome, how many arrived whole".
+  const outcomes = totals.ok + totals.failed;
+  if (outcomes > 0) {
+    const percent = Math.floor((totals.ok / outcomes) * 1000) / 10;
+    lines.push(`到达率 ${percent}%`);
+  }
+  const classified = classifiedFailures(totals);
+  if (classified > 0) {
+    const parts: string[] = [];
+    for (const cause of FAILURE_CAUSES) {
+      const count = totals.causes[cause];
+      if (count > 0) parts.push(`${FAILURE_CAUSE_LABELS[cause]} ${grouped(count)}`);
+    }
+    lines.push(`最近 50 条中的失败：${parts.join(" · ")}`);
+  }
+  lines.push("重放命中未知 · 拒放未知（本端看不到服务端计数器）");
+  return lines;
+}
