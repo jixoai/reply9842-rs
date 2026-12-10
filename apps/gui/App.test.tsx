@@ -128,7 +128,7 @@ function asRecord(index: number, overrides: Partial<RecordView> = {}): Record<st
     downRaw: 0,
     downWire: 0,
     msTotal: measured.ms,
-    route: "本地隧道(Rust)",
+    route: "Rust 28444",
     transport: "tcp",
     err: "",
     ...overrides,
@@ -152,7 +152,7 @@ function view(overrides: Partial<RecordView> = {}): RecordView {
     downRaw: 0,
     downWire: 0,
     msTotal: 0,
-    route: "本地隧道(Rust)",
+    route: "Rust 28444",
     transport: "tcp",
     err: "",
     ...overrides,
@@ -377,7 +377,7 @@ test("the route mix sums each route's tunnel bytes over the window", () => {
   const records = [
     // Newest first, as the ring reports them.
     view({ timeMs: now - 1_000, route: "Clash", upWire: 300 }),
-    view({ timeMs: now - 2_000, route: "本地隧道(Rust)", upWire: 100 }),
+    view({ timeMs: now - 2_000, route: "Rust 28444", upWire: 100 }),
     view({ timeMs: now - 3_000, route: "Clash", upWire: 100 }),
     // Outside the hour: not part of the mix (the charts' window).
     view({ timeMs: now - 2 * 60 * 60 * 1000, route: "Clash", upWire: 9_999 }),
@@ -389,7 +389,7 @@ test("the route mix sums each route's tunnel bytes over the window", () => {
   expect(chips!).toHaveLength(2);
   // 400 of 500 bytes on Clash: 80%; the Rust route carries 20%.
   expect(chips![0]).toEqual({ label: "Clash 80%", index: 0 });
-  expect(chips![1]).toEqual({ label: "本地隧道(Rust) 20%", index: 1 });
+  expect(chips![1]).toEqual({ label: "Rust 28444 20%", index: 1 });
 
   // One route is not a mix: no strip above a two-quart panel.
   expect(routeMixChips([view({ timeMs: now - 1_000, route: "Clash", upWire: 9 })], now)).toBe(null);
@@ -668,7 +668,7 @@ test("the route mix strip is absent on a single-route system", async () => {
 test("the route mix strip names every route that carried bytes", async () => {
   const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [
-    asRecord(1, { route: "本地隧道(Rust)", upWire: 1_801 }),
+    asRecord(1, { route: "Rust 28444", upWire: 1_801 }),
   ]);
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(0, { route: "Clash", upWire: 38_244 }),
@@ -678,7 +678,7 @@ test("the route mix strip names every route that carried bytes", async () => {
   const screen = app.texts().join("\n");
   expect(app.shows("id:route-mix")).toBe(true);
   expect(screen).toContain("上行分布");
-  expect(screen).toContain("本地隧道(Rust)");
+  expect(screen).toContain("Rust 28444");
   expect(screen).toContain("Clash");
   // The bigger carrier first, and its share is a whole percent.
   expect(screen).toMatch(/Clash \d+%/);
@@ -736,7 +736,7 @@ test("the tab strip switches between panel and settings", async () => {
   // inputs the apply sends (`app.value`). This is the change the Owner asked
   // for — 「设置页面没对啊，我改不了设置」 — so a test reads the field, not a
   // string that only proves a value is printed somewhere.
-  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
+  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
   expect(app.value("id:field-route-0-sni")).toBe("magpie.aiweb.xin");
   expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
   expect(settings).toContain("立即应用");
@@ -2035,7 +2035,7 @@ async function openSettings(): Promise<Awaited<ReturnType<typeof open>>> {
 test("a keystroke in a route field becomes the draft's value", async () => {
   const app = await openSettings();
   const before = app.value("id:field-route-0-server");
-  expect(before).toBe("127.0.0.1:28445");
+  expect(before).toBe("118.26.39.57:28444");
 
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:28446");
@@ -2051,7 +2051,7 @@ test("a keystroke in a route field becomes the draft's value", async () => {
   await app.press("取消");
   expect(app.shows("id:panel")).toBe(true);
   await app.press("设置");
-  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
+  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
   expect(app.texts().join("\n")).toContain("与内核配置一致");
 });
 
@@ -2088,7 +2088,7 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
   const active = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as ActiveRoute[];
   expect(active.map(({ id, server, sni, enabled }) => ({ id, server, sni, enabled }))).toEqual([
     {
-      id: "本地隧道(Rust)",
+      id: "Rust 28444",
       server: "127.0.0.1:28446",
       sni: "tunnel.example.test",
       enabled: true,
@@ -2101,7 +2101,7 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
     },
     {
       id: "Clash",
-      server: "127.0.0.1:28445",
+      server: "118.26.39.57:28444",
       sni: "magpie.aiweb.xin",
       enabled: false,
     },
@@ -2141,7 +2141,7 @@ test("an invalid edit is refused with the kernel's reason and nothing changes", 
 test("添加线路 adds a row the apply sends to the kernel", async () => {
   const app = await openSettings();
   const before = app.value("id:field-route-0-server");
-  expect(before).toBe("127.0.0.1:28445");
+  expect(before).toBe("118.26.39.57:28444");
 
   await app.press("id:add-route");
   // The new row is at the end, disabled and empty: it is a configuration the
@@ -2250,17 +2250,16 @@ test("测试连接 dials the draft's fields and shows the kernel's answer", asyn
   expect(app.texts().join("\n")).toContain("有改动尚未生效");
 });
 
-/// 测试连接 against the **working** tunnel deployment reports one measured
+/// 测试连接 against the **working** shipped route reports one measured
 /// dial: the protocol the peer negotiated, both timings and the transport.
 ///
 /// This is the acceptance the Go `probeRow` shows and the Owner asked for
 /// (`通了 · 隧道 v3 (dcz2) · 握手 257 ms · 往返 52 ms`). The default route
-/// is the loopback tunnel the app ships with (`127.0.0.1:28445`,
-/// SNI `magpie.aiweb.xin`, verification off). A machine without that tunnel
-/// cannot answer, so the test states its precondition: when the address
-/// refuses, the row must say so with the kernel's text instead — never a
-/// made-up 通了.
-test("测试连接 reports a real handshake to the tunnel deployment, or its refusal", async () => {
+/// is the real Rust server the app ships with (`118.26.39.57:28444`,
+/// SNI `magpie.aiweb.xin`). A machine that cannot reach it cannot answer, so
+/// the test states its precondition: when the address refuses, the row must
+/// say so with the kernel's text instead — never a made-up 通了.
+test("测试连接 reports a real handshake to the shipped Rust server, or its refusal", async () => {
   const app = await openSettings();
   await app.press("id:probe-route-0");
   await app.waitUntil(
@@ -2280,7 +2279,7 @@ test("测试连接 reports a real handshake to the tunnel deployment, or its ref
   }
   // A probe is a question: the draft is unchanged, and the kernel is still
   // running with its applied configuration.
-  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28445");
+  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
 });
 
 /// A **disabled** route is still dialable from the settings page.
@@ -2352,14 +2351,15 @@ test("every route field carries a hint saying what to type", async () => {
   const app = await openSettings();
   const screen = app.texts().join("\n");
 
-  // 服务器: the shape and the tunnel example.
-  expect(screen).toContain("隧道地址，host:port 格式");
-  expect(screen).toContain("走 SSH 隧道就填隧道本机端");
-  // SNI: what it is, what an empty value does, and what to fill through a
-  // tunnel. 「留空会怎样」 is the part the Owner's report is about.
+  // 服务器: the shape and the shipped address.
+  expect(screen).toContain("服务器地址，host:port 格式");
+  expect(screen).toContain("如 118.26.39.57:28444");
+  // SNI: what it is, what an empty value does, and what to fill when the
+  // certificate's name differs from the address. 「留空会怎样」 is the part
+  // the Owner's report is about.
   expect(screen).toContain("TLS 证书上的域名");
   expect(screen).toContain("留空则用服务器地址里的主机名");
-  expect(screen).toContain("填 127.0.0.1 就会用 127.0.0.1");
+  expect(screen).toContain("填 118.26.39.57 就会用 118.26.39.57");
   // 名称: uniqueness is the rule, and it is stated.
   expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
   // 代理 (the proxy route's own hint): the required scheme, and the truth
@@ -2413,16 +2413,15 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
 /// default so the route rows are not pushed below the fold.
 test("the example configuration is folded away and opens with a real config", async () => {
   const app = await openSettings();
-  expect(app.texts().join("\n")).toContain("示例配置：走本机 SSH 隧道到远程 Rust 服务端");
+  expect(app.texts().join("\n")).toContain("示例配置：直连远程 Rust 服务端");
   expect(app.shows("id:example-config")).toBe(false);
 
   await app.press("id:toggle-example");
   expect(app.shows("id:example-config")).toBe(true);
   const screen = app.texts().join("\n");
-  // The ssh command that makes the loopback address real, and the four
-  // values the example fills — each a value the app can actually dial.
-  expect(screen).toContain("ssh -N -L 127.0.0.1:28445:127.0.0.1:28444");
-  expect(screen).toContain("127.0.0.1:28445");
+  // The four values the example fills — each a value the app can actually
+  // dial.
+  expect(screen).toContain("服务器 118.26.39.57:28444");
   expect(screen).toContain("magpie.aiweb.xin");
   expect(screen).toContain("证书域名必须是服务端证书上的名字");
 });
@@ -2544,7 +2543,7 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "no route could complete the request", cause: "transport" },
   { err: "tunnel exchange failed", cause: "transport" },
   { err: "downstream gone", cause: "downstream" },
-  { err: "route `本地隧道(Rust)` is not configured", cause: "route" },
+  { err: "route `Rust 28444` is not configured", cause: "route" },
   { err: "every route was excluded for this request", cause: "route" },
   // `Unusable("route pool is closed")` is a stopped kernel, not a bad
   // configuration: the dial never happened, so it belongs with 连接. The
@@ -2610,7 +2609,7 @@ test("a clean run says all arrived and keeps 失败 out of the headline", () => 
 /// `tls handshake eof` among successes is `连接 1` on the card.
 ///
 /// `tls handshake eof` is the real string the kernel produced when the
-/// loopback tunnel's SNI was wrong (the `server_name` trap); it is in this
+/// shipped route's SNI was wrong (the `server_name` trap); it is in this
 /// file's own `view({ err: "tls handshake eof" })` fixtures.
 test("a measured tls failure shows as a coarse 连接 count", () => {
   const records = [

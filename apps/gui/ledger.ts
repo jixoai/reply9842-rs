@@ -1710,7 +1710,7 @@ export function routeMix(
 ///
 /// Structured rather than pre-formatted, so the view can put a colour dot in
 /// front of each without re-splitting a sentence: `label` is the text
-/// (`本地隧道(Rust) 100%`), `index` is the dot's palette slot. Formatting a
+/// (`Rust 28444 100%`), `index` is the dot's palette slot. Formatting a
 /// number and colouring a dot are two different jobs, and the strip is the
 /// only place that needs both.
 export type RouteMixChip = {
@@ -1875,7 +1875,7 @@ export function probeIsTunnel(state: ProbeState): boolean {
 }
 
 /// The kernel's configuration as one line per route, for the 内核配置 row:
-/// `本地隧道(Rust) → 127.0.0.1:28446 (tunnel.example.test)`.
+/// `Rust 28444 → 118.26.39.57:28444 (magpie.aiweb.xin)`.
 ///
 /// A **disabled** route is marked `（停用）` so the line states what the kernel
 /// may dial instead of listing a route it will never select, and no route is

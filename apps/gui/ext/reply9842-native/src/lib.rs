@@ -90,7 +90,7 @@ const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 /// `kind` follows the Go GUI's three kinds: `direct` dials the server, `relay`
 /// dials another server (the same direct path; the kind is shown, not acted
 /// on), `proxy` dials through an HTTP `CONNECT` proxy named by `proxy`.
-/// `server` is always the **tunnel** authority; for a proxy route the proxy
+/// `server` is always the remote authority; for a proxy route the proxy
 /// itself is `proxy`, not `server`.
 #[derive(Debug, Clone, JsObject)]
 pub struct RouteSpec {
@@ -98,20 +98,20 @@ pub struct RouteSpec {
     id: String,
     /// `direct`, `proxy` or `relay`.
     kind: String,
-    /// Tunnel `host:port` this route dials.
+    /// Server `host:port` this route dials.
     server: String,
     /// TLS SNI (and certificate name) to present, when it differs from
-    /// `server`'s host. The SSH-tunnelled deployment needs exactly this:
-    /// `server` is `127.0.0.1:28445` but the certificate is issued to
-    /// `magpie.aiweb.xin`, and the kernel's default SNI would be `127.0.0.1`
-    /// (which no server answers). Empty or absent means "the host part of
-    /// `server`", the kernel's own default.
+    /// `server`'s host. The shipped deployment needs exactly this:
+    /// `server` is `118.26.39.57:28444` but the certificate is issued to
+    /// `magpie.aiweb.xin`, and the kernel's default SNI would be the IP
+    /// (which the certificate does not cover). Empty or absent means "the host
+    /// part of `server`", the kernel's own default.
     server_name: Option<String>,
     /// Proxy URL (`http://127.0.0.1:17890`); a proxy route without one will
     /// fail to dial, and that failure is counted.
     proxy: Option<String>,
-    /// Skip certificate verification; absent means verify. Only the
-    /// self-signed/loopback-tunnel deployments need `true`.
+    /// Skip certificate verification; absent means verify. Only a
+    /// self-signed deployment needs `true`.
     insecure: Option<bool>,
     /// Whether the kernel may select it; absent means enabled, as `Route` in
     /// the Go GUI defaults it.
@@ -124,10 +124,10 @@ impl RouteSpec {
     /// panel shows as a failed start with its message.
     ///
     /// `server_name` and `insecure` are copied into the kernel route rather
-    /// than left at `RouteConfig`'s defaults: a route to a *loopback* address
-    /// whose certificate belongs to another name cannot be dialled with the
-    /// default SNI, and the panel would then be showing a route that looks
-    /// enabled and can never succeed.
+    /// than left at `RouteConfig`'s defaults: a route whose `server` is an IP
+    /// address (or a loopback one) while the certificate belongs to a DNS
+    /// name cannot be dialled with the default SNI, and the panel would then
+    /// be showing a route that looks enabled and can never succeed.
     fn to_route(&self) -> Option<RouteConfig> {
         if self.id.is_empty() || self.server.is_empty() {
             return None;
@@ -174,10 +174,10 @@ impl RouteSpec {
     fn checked_route(&self) -> Result<RouteConfig, String> {
         let route = self.to_route().ok_or_else(|| {
             if self.id.is_empty() {
-                "线路名称不能为空：填一个在统计里认得出的名字，如「本地隧道」".to_owned()
+                "线路名称不能为空：填一个在统计里认得出的名字，如「Rust 28444」".to_owned()
             } else {
                 format!(
-                    "「{}」的服务器地址不能为空：填隧道地址，host:port 格式，如 127.0.0.1:28445",
+                    "「{}」的服务器地址不能为空：填服务器地址，host:port 格式，如 118.26.39.57:28444",
                     self.id
                 )
             }
@@ -195,7 +195,7 @@ impl RouteSpec {
         // the sentence can say what to remove.
         if self.server.contains("://") {
             return Err(format!(
-                "「{}」的服务器地址不能带协议头：去掉 http:// 之类，只写 host:port，如 127.0.0.1:28445",
+                "「{}」的服务器地址不能带协议头：去掉 http:// 之类，只写 host:port，如 118.26.39.57:28444",
                 self.id
             ));
         }
@@ -232,17 +232,17 @@ impl RouteSpec {
 fn explain_target(server: &str) -> String {
     let trimmed = server.trim();
     if trimmed.is_empty() {
-        return "它是空的。填 host:port，如 127.0.0.1:28445".to_owned();
+        return "它是空的。填 host:port，如 118.26.39.57:28444".to_owned();
     }
     if !trimmed.contains(':') {
         return format!(
-            "{server:?} 少了端口。写成 host:port，如 127.0.0.1:28445（只写主机名时内核按 28443，\
+            "{server:?} 少了端口。写成 host:port，如 118.26.39.57:28444（只写主机名时内核按 28443，\
              但显式写端口更清楚）"
         );
     }
     if let Some((_, port)) = trimmed.rsplit_once(':') {
         if port.is_empty() {
-            return format!("{server:?} 的冒号后面没有端口。写成 host:port，如 127.0.0.1:28445");
+            return format!("{server:?} 的冒号后面没有端口。写成 host:port，如 118.26.39.57:28444");
         }
         if port.parse::<u16>().is_err() {
             return format!(
@@ -253,7 +253,7 @@ fn explain_target(server: &str) -> String {
             return format!("{server:?} 的端口是 0，但 0 表示「随便挑一个」，拨号没有意义");
         }
     }
-    format!("{server:?} 不是 host:port：前缀不能带协议（去掉 http:// 之类），如 127.0.0.1:28445")
+    format!("{server:?} 不是 host:port：前缀不能带协议（去掉 http:// 之类），如 118.26.39.57:28444")
 }
 
 /// What is wrong with a proxy URL, or `None` when the parser would accept it.
@@ -299,13 +299,13 @@ fn explain_proxy(proxy: &str) -> Option<String> {
 ///
 /// This is the assertion a screen cannot make: `toSpec` once spelled
 /// `server_name` where the `JsObject` derive expects `serverName`, and the
-/// SNI silently defaulted to the loopback host. Reading the kernel's own
+/// SNI silently defaulted to the host part of `server`. Reading the kernel's
 /// routes catches that class of mistake where the panel cannot.
 #[derive(Debug, Clone, JsObject)]
 pub struct RouteReading {
     /// Stable, user-visible id; the counter key the panel reads back.
     id: String,
-    /// Tunnel `host:port` this route dials.
+    /// Server `host:port` this route dials.
     server: String,
     /// TLS SNI the kernel presents (the route's own, or its default).
     server_name: Option<String>,
@@ -776,10 +776,10 @@ impl nsh_core::fake::Fake for Recorder {
         //
         // This is the assertion a screen cannot make. `toSpec` once spelled
         // `server_name` where the `JsObject` derive expects `serverName`; the
-        // key was ignored, the SNI defaulted to the loopback host, and every
-        // request failed its TLS handshake (a `502` from a route that looked
-        // right on screen). Reading the kernel's own routes catches that class
-        // of mistake where the panel cannot.
+        // key was ignored, the SNI defaulted to the host part of `server`, and
+        // every request failed its TLS handshake (a `502` from a route that
+        // looked right on screen). Reading the kernel's own routes catches that
+        // class of mistake where the panel cannot.
         if method == "routes" {
             let routes = LAST_ROUTES
                 .lock()
@@ -2362,28 +2362,29 @@ mod tests {
         listener.stop();
     }
 
-    /// The tunnel deployment's shape: `server` is loopback, SNI is the
-    /// certificate's name, and verification is off.
+    /// The shipped deployment's shape: `server` is an IP address, the SNI is
+    /// the certificate's name, and verification is off (the test server's
+    /// certificate is self-signed; the shipped server's is not).
     ///
     /// This is the regression the acceptance run exposed: with only
     /// `server`/`proxy`/`enabled` passed, the kernel defaulted the SNI to the
-    /// host part of `server` (`127.0.0.1`), which the server's certificate
+    /// host part of `server` (`118.26.39.57`), which the server's certificate
     /// does not cover, so every attempt failed with `tls handshake eof`
     /// downstream as a 502. The spec's `server_name`/`insecure` must reach
     /// `RouteConfig`, or the panel can configure a route it cannot dial.
     #[test]
     fn a_spec_s_server_name_and_insecure_reach_the_kernel_route() {
-        let mut tunnel = spec("本地隧道(Rust)", "127.0.0.1:28445", "direct");
-        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
-        tunnel.insecure = Some(true);
-        let route = tunnel.to_route().expect("a valid spec");
-        assert_eq!(route.server, "127.0.0.1:28445");
+        let mut shipped = spec("Rust 28444", "118.26.39.57:28444", "direct");
+        shipped.server_name = Some("magpie.aiweb.xin".to_owned());
+        shipped.insecure = Some(true);
+        let route = shipped.to_route().expect("a valid spec");
+        assert_eq!(route.server, "118.26.39.57:28444");
         assert_eq!(
             route.server_name.as_deref(),
             Some("magpie.aiweb.xin"),
-            "the SNI must be the certificate's name, not the loopback host"
+            "the SNI must be the certificate's name, not the IP"
         );
-        assert!(route.insecure, "verification must be off for this tunnel");
+        assert!(route.insecure, "the spec's verification switch must reach the kernel");
         // And the kernel's own view agrees: `sni()` prefers `server_name`.
         assert_eq!(route.sni().unwrap(), "magpie.aiweb.xin");
     }
@@ -2530,19 +2531,19 @@ mod tests {
     /// `proxy` and `enabled` independently.
     #[test]
     fn an_apply_changes_the_configuration_the_kernel_runs_with() {
-        let listener = Listener::new(Some(vec![spec("本地隧道(Rust)", "127.0.0.1:1", "direct")]), None);
+        let listener = Listener::new(Some(vec![spec("Rust 28444", "127.0.0.1:1", "direct")]), None);
         assert!(listener.running(), "{:?}", listener.error());
 
         let edited = vec![
             RouteSpec {
                 server_name: Some("magpie.aiweb.xin".to_owned()),
-                server: "127.0.0.1:28445".to_owned(),
-                ..spec("本地隧道(Rust)", "127.0.0.1:28445", "direct")
+                server: "118.26.39.57:28444".to_owned(),
+                ..spec("Rust 28444", "118.26.39.57:28444", "direct")
             },
             RouteSpec {
                 proxy: Some("http://127.0.0.1:17890".to_owned()),
                 enabled: Some(false),
-                ..spec("Clash", "127.0.0.1:28445", "proxy")
+                ..spec("Clash", "118.26.39.57:28444", "proxy")
             },
         ];
         let outcome = listener
@@ -2554,15 +2555,15 @@ mod tests {
 
         let active = listener.active_routes();
         assert_eq!(active.len(), 2, "the new list, not the old one");
-        assert_eq!(active[0].id, "本地隧道(Rust)");
-        assert_eq!(active[0].server, "127.0.0.1:28445", "the edited server is what the kernel holds");
+        assert_eq!(active[0].id, "Rust 28444");
+        assert_eq!(active[0].server, "118.26.39.57:28444", "the edited server is what the kernel holds");
         assert_eq!(active[0].server_name.as_deref(), Some("magpie.aiweb.xin"));
         assert!(active[0].enabled);
         assert_eq!(active[1].id, "Clash");
         assert_eq!(active[1].proxy.as_deref(), Some("http://127.0.0.1:17890"));
         assert!(!active[1].enabled, "the switch reaches the kernel too");
         // And the ids are what the panel reads back for its rows and counters.
-        assert_eq!(listener.route_ids(), vec!["本地隧道(Rust)", "Clash"]);
+        assert_eq!(listener.route_ids(), vec!["Rust 28444", "Clash"]);
         // The port survived the restart: a fixed address that moved on every
         // apply would be a new address for every client pointing at it.
         assert!(listener.port() > 0);
@@ -2743,8 +2744,8 @@ mod tests {
     /// port, with its accept loop running on the runtime's workers.
     ///
     /// The certificate covers `localhost` **and** `magpie.aiweb.xin`, which
-    /// lets a test present the SNI the loopback tunnel deployment needs; the
-    /// client skips verification (`insecure`), as that deployment does.
+    /// lets a test present the SNI the product's route uses; the client skips
+    /// verification (`insecure`), because the test certificate is self-signed.
     fn start_test_server() -> LiveServer {
         use r9842_testserver::{ServerOptions, TestServer};
         let cert = rcgen::generate_simple_self_signed(vec![
@@ -2828,7 +2829,7 @@ mod tests {
     fn a_probe_reports_a_real_handshake_and_round_trip() {
         let server = start_test_server();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
-        let mut tunnel = spec("本地隧道(Rust)", &format!("{}", server.addr), "direct");
+        let mut tunnel = spec("Rust 28444", &format!("{}", server.addr), "direct");
         tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
         tunnel.insecure = Some(true);
         let report = listener
@@ -2858,7 +2859,7 @@ mod tests {
     fn a_probe_s_promise_resolves_with_the_report() {
         let server = start_test_server();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
-        let mut tunnel = spec("本地隧道(Rust)", &format!("{}", server.addr), "direct");
+        let mut tunnel = spec("Rust 28444", &format!("{}", server.addr), "direct");
         tunnel.insecure = Some(true);
         let receiver = listener.probe_channel(tunnel).expect("a valid spec");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2916,14 +2917,14 @@ mod tests {
         // … and the shape to type, with a value: an error a mid-level reader
         // can act on without knowing the config file's grammar.
         assert!(error.contains("host:port"), "{error}");
-        assert!(error.contains("127.0.0.1:28445"), "{error}");
+        assert!(error.contains("118.26.39.57:28444"), "{error}");
 
         let error = listener
             .probe(spec("", "127.0.0.1:1", "direct"))
             .err()
             .expect("an empty id is not dialable");
         assert!(error.contains("名称"), "{error}");
-        assert!(error.contains("如「本地隧道」"), "{error}");
+        assert!(error.contains("如「Rust 28444」"), "{error}");
 
         // A server with no port, or one with a scheme on it: both say what to
         // write instead of passing the kernel's `server must be host:port`.
@@ -2933,7 +2934,7 @@ mod tests {
         assert!(no_port.is_none(), "a host-only authority is still parseable");
 
         let scheme = listener
-            .probe(spec("b", "http://127.0.0.1:28445", "direct"))
+            .probe(spec("b", "http://118.26.39.57:28444", "direct"))
             .err()
             .expect("a URL is not an authority");
         assert!(scheme.contains("去掉 http://"), "{scheme}");
@@ -2946,13 +2947,13 @@ mod tests {
 
         // A proxy route: the empty case names the URL's shape, and a value
         // without a scheme is refused with the schemes that work.
-        let mut proxy = spec("Clash", "127.0.0.1:28445", "proxy");
+        let mut proxy = spec("Clash", "118.26.39.57:28444", "proxy");
         proxy.proxy = Some(String::new());
         let error = listener.probe(proxy).err().expect("a proxy without one");
         assert!(error.contains("代理地址"), "{error}");
         assert!(error.contains("http://127.0.0.1:17890"), "{error}");
 
-        let mut bare = spec("Clash", "127.0.0.1:28445", "proxy");
+        let mut bare = spec("Clash", "118.26.39.57:28444", "proxy");
         bare.proxy = Some("127.0.0.1:17890".to_owned());
         let error = listener.probe(bare).err().expect("a proxy without a scheme");
         assert!(error.contains("少了协议头"), "{error}");

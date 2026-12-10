@@ -121,14 +121,14 @@ type Route = {
   id: string;
   kind: "direct" | "proxy" | "relay";
   server: string;
-  /// TLS SNI when it differs from `server`'s host. The loopback tunnel needs
-  /// this: the socket is `127.0.0.1:28445` but the certificate is issued to
-  /// `magpie.aiweb.xin`, and the kernel's default SNI would be `127.0.0.1`.
+  /// TLS SNI when it differs from `server`'s host. The shipped route needs
+  /// this: the server is `118.26.39.57:28444` but the certificate is issued to
+  /// `magpie.aiweb.xin`, and the kernel's default SNI would be the IP.
   serverName?: string;
-  /// A proxy route's HTTP `CONNECT` proxy; `server` stays the tunnel's
-  /// authority.
+  /// A proxy route's HTTP `CONNECT` proxy; `server` is the authority the proxy
+  /// dials.
   proxy?: string;
-  /// Skip certificate verification. Only the SSH-tunnel deployment needs it.
+  /// Skip certificate verification. Only a self-signed deployment needs it.
   insecure?: boolean;
   enabled: boolean;
   /// When `enabled` is false, why — shown in 高级 so a disabled route is a
@@ -138,15 +138,15 @@ type Route = {
 
 /// The routes the kernel starts with, as **configuration the user can edit**.
 ///
-/// Only one is enabled: `本地隧道(Rust)` is the route that was **measured
+/// Only one is enabled: `Rust 28444` is the route that was **measured
 /// working**. The other two are real endpoints the Owner's Go client uses,
 /// kept **disabled and labelled** rather than deleted, so a reader comparing
 /// the two GUIs sees why this one does not dial them:
 ///
 ///  * `Go 28443` — the Go server negotiates `reply9842/1`,`/2` and this client
 ///    uses `/3`; measured: `No ALPN negotiated`.
-///  * `Clash` — reaches the same tunnel through a proxy the app cannot promise
-///    is running.
+///  * `Clash` — reaches the same server through an HTTP `CONNECT` proxy the
+///    app cannot promise is running.
 ///
 /// `RoutePolicy::new` keeps only enabled routes, and `Config::normalize`
 /// rejects a list with none, so exactly one enabled route is both valid and
@@ -171,9 +171,9 @@ type Route = {
 function defaultRoutes(): Route[] {
   return [
     {
-      id: "本地隧道(Rust)",
+      id: "Rust 28444",
       kind: "direct",
-      server: "127.0.0.1:28445",
+      server: "118.26.39.57:28444",
       serverName: "magpie.aiweb.xin",
       enabled: true,
     },
@@ -187,11 +187,11 @@ function defaultRoutes(): Route[] {
     {
       id: "Clash",
       kind: "proxy",
-      server: "127.0.0.1:28445",
+      server: "118.26.39.57:28444",
       serverName: "magpie.aiweb.xin",
       proxy: "http://127.0.0.1:17890",
       enabled: false,
-      disabledWhy: "走同一个隧道，多一层代理；需要 Clash 在 17890 上运行时才启用",
+      disabledWhy: "经本机 HTTP 代理连同一台服务器；需要 Clash 在 17890 上运行时才启用",
     },
   ];
 }
@@ -209,8 +209,8 @@ const LISTEN_PORT = 18901;
 /// The keys are **camelCase** (`serverName`, not `server_name`): the
 /// `JsObject` derive names every field as JS spells it. An earlier version
 /// wrote Rust's spelling, the field was silently absent, the kernel defaulted
-/// the SNI to the loopback host and every request failed its TLS handshake —
-/// a `502` from a route that looked correctly configured.
+/// the SNI to the host part of `server` and every request failed its TLS
+/// handshake — a `502` from a route that looked correctly configured.
 function toSpec(route: Route) {
   return {
     id: route.id,
@@ -2501,7 +2501,7 @@ function RouteRow(props: {
           testID={`field-route-${props.index()}-id`}
           label="线路名称"
           value={props.route().id}
-          placeholder="如 本地隧道 / 香港"
+          placeholder="如 Rust 28444 / 香港"
           onChange={(value) => props.onEdit(props.index(), { id: value })}
         />
       </SettingRow>
@@ -2536,13 +2536,12 @@ function RouteRow(props: {
           testID={`field-route-${props.index()}-server`}
           label="服务器地址"
           value={props.route().server}
-          placeholder="127.0.0.1:28445"
+          placeholder="118.26.39.57:28444"
           onChange={(value) => props.onEdit(props.index(), { server: value })}
         />
       </SettingRow>
       <Hint>
-        隧道地址，host:port 格式。直连填服务端真实地址；走 SSH 隧道就填隧道本机端
-        （如 127.0.0.1:28445）。
+        服务器地址，host:port 格式，如 118.26.39.57:28444。直连填服务端真实地址。
       </Hint>
       <SettingRow label="SNI">
         <Field
@@ -2559,8 +2558,8 @@ function RouteRow(props: {
         />
       </SettingRow>
       <Hint>
-        TLS 证书上的域名。留空则用服务器地址里的主机名（填 127.0.0.1 就会用
-        127.0.0.1，通常证书对不上）。走隧道时填隧道证书的域名。
+        TLS 证书上的域名。留空则用服务器地址里的主机名（填 118.26.39.57 就会用
+        118.26.39.57，证书对不上）；证书签给别的名字时，填证书上的域名。
       </Hint>
       {/* The proxy field only for a proxy route: a direct route with a proxy
           is refused by the kernel's own validation, so the field would be an
@@ -2651,11 +2650,10 @@ function RouteRow(props: {
 /// The Owner's report was 「和 Golang 不完全一致，我都看不明白，更别说小白」
 /// and the requirement that a mid-level programmer can get a working
 /// configuration from intuition or from an error message. Hints explain each
-/// field; this example shows the **combination** — the one deployment this
-/// app's defaults describe (an SSH tunnel to a remote Rust server), with the
-/// ssh command that makes the loopback address real. A field explained alone
-/// still leaves "which values go together" unanswered, and that is the step a
-/// first-time user fails on.
+/// field; this example shows the **combination** — the deployment this app's
+/// defaults describe (a direct connection to the remote Rust server). A field
+/// explained alone still leaves "which values go together" unanswered, and
+/// that is the step a first-time user fails on.
 ///
 /// Closed by default: the settings card is already long, and an open
 /// five-line block would push the route rows below the fold on a small
@@ -2679,7 +2677,7 @@ function ExampleConfig() {
           {open() ? "▾" : "▸"}
         </Text>
         <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          示例配置：走本机 SSH 隧道到远程 Rust 服务端
+          示例配置：直连远程 Rust 服务端
         </Text>
       </View>
       <If when={open()}>
@@ -2694,29 +2692,20 @@ function ExampleConfig() {
           }}
         >
           <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14 }}>
-            先在终端把隧道立起来（远程 28444 是服务端实际监听的口）：
-          </Text>
-          <Text
-            class="text-foreground"
-            style={{ fontSize: 10.5, lineHeight: 14, fontFamily: token("font-mono") }}
-          >
-            ssh -N -L 127.0.0.1:28445:127.0.0.1:28444 你的服务器
-          </Text>
-          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14, paddingTop: 3 }}>
-            然后一条线路这样填：
+            默认线路就是这组值，照着填即可：
           </Text>
           <Text
             class="text-muted-foreground"
             style={{ fontSize: 10.5, lineHeight: 15, fontVariant: ["tabular-nums"] }}
           >
             类型　直连{"\n"}
-            服务器 127.0.0.1:28445{"\n"}
+            服务器 118.26.39.57:28444{"\n"}
             证书域名 magpie.aiweb.xin{"\n"}
             启用　开
           </Text>
           <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14, paddingTop: 3 }}>
-            证书域名必须是服务端证书上的名字：这里连的是 127.0.0.1，但证书签给
-            magpie.aiweb.xin，留空会用 127.0.0.1 而握手失败。
+            证书域名必须是服务端证书上的名字：这里连的是 IP，但证书签给
+            magpie.aiweb.xin，留空会用 IP 而握手失败。
           </Text>
         </View>
       </If>
@@ -3056,8 +3045,7 @@ function SettingsPane(props: {
         {/* The example, collapsible, because the fields above have to be
             learnable without failing a handshake first. The Owner's words
             were 「中级程序员要能自己基于直觉或错误信息实现配置」: an
-            example that names every field's value — and the ssh command that
-            makes the loopback address real — is what turns 直觉 into a
+            example that names every field's value is what turns 直觉 into a
             working configuration. Closed by default so it does not push the
             route rows off a narrow window. */}
         <ExampleConfig />
