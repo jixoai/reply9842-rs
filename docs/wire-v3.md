@@ -159,13 +159,29 @@ with `encoding=0` or `1` and a new `request_id` on the same connection.
 | request_id | u64 |
 | status | u16 (100–599) |
 | flags | u32 (reserved; MUST be 0 in v3) |
-| encoding | u8 (0 identity, 1 zstd) |
+| encoding | u8 (0 identity, 1 zstd, 2 replay) |
 | body_len | i64 (plaintext length; −1 when unknown) |
 | headers | headers |
 
 `encoding` is the single authority for response compression; there is no
 duplicate flag. When `encoding=1`, the chunk payloads concatenate into one zstd
-stream. When `encoding=0`, chunks are plaintext. Any other value is invalid.
+stream. When `encoding=0`, chunks are plaintext. Any value other than 0, 1 or 2
+is invalid.
+
+`encoding=2` (replay) means the response was **not** produced by the upstream.
+It was served from the idempotency region for a repeated `idem_key` (§6), and
+the chunk payloads are the stored body written verbatim. Because the retained
+region is **plaintext-only**, `encoding=2` decodes exactly like `encoding=0`; the
+byte adds provenance, not a decode rule. A client that treats 2 as identity
+returns the correct bytes.
+
+> **The condition under which this stops working.** `Replay` and "these chunks
+> are compressed" are two independent facts, and one byte can express only one
+> of them. Today they cannot co-occur because no response is stored
+> compressed. If a compressed response path (e.g. `DOWNLINK_ZSTD`) ever
+> retains zstd bodies, "served from the region" must move to a
+> `RESPONSE_HEAD.flags` bit and `encoding` must go back to answering only
+> "how do I decode" — do not allocate a value per (origin, encoding) pair.
 
 When `encoding=1`, the zstd stream starts with the first chunk after the head
 and ends at `RESPONSE_END`. No dictionary is used; CRC is enabled.
@@ -331,7 +347,9 @@ the flag):
 - A completed entry is **reusable** iff: complete, no upstream/transport error,
   2xx status, and `body_written > 0`.
 - Reusable entry → replay `RESPONSE_HEAD` + chunks + `RESPONSE_END` without
-  contacting the upstream.
+  contacting the upstream. The head declares `encoding=2` (replay, §4.4) so the
+  client can tell a replay from a fresh upstream call; the chunk payloads are
+  the stored plaintext, so they decode exactly like `encoding=0`.
 - In-flight entry → attach the new request to it and stream from offset 0.
 - Completed but non-reusable entry (3xx/4xx/5xx, empty 2xx, interrupted
   upstream) → discard it and execute the upstream again. Failure MUST NOT be
@@ -381,6 +399,9 @@ Implementation notes (`r9842-server`, `src/replay.rs`):
   stay real-time.
 - Each response stream is independent; a resume starts a fresh zstd stream at
   the requested plaintext offset.
+- Response `encoding=2` (replay) is **not** a compression layer: the retained
+  body is stored plaintext, so a replay never carries a zstd stream today. See
+  §4.4 for the condition under which that stops being true.
 
 Additional requirements:
 

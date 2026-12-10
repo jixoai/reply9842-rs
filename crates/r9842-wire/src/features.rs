@@ -267,6 +267,31 @@ pub enum ResponseEncoding {
     Identity = 0,
     /// 1: the concatenated chunk payloads form one zstd stream.
     Zstd = 1,
+    /// 2: identity bytes served from the idempotency region, not the upstream.
+    ///
+    /// This answers "how do I decode these chunks" *and* "where did they come
+    /// from": the chunk payloads are plaintext, exactly as
+    /// [`Identity`](Self::Identity), but no upstream call produced this
+    /// response — the server answered a repeated `idem_key` from the retained
+    /// body (`docs/wire-v3.md` §6).
+    ///
+    /// # Why one byte can carry both facts
+    ///
+    /// Only because the retained region is **plaintext-only** by design: the
+    /// Rust server stores upstream body bytes verbatim (`idem.rs`: "the body
+    /// is always plaintext"), and no response is ever compressed on the way
+    /// in. `Replay` therefore can never be asked to describe compressed
+    /// bytes, and a client that treats `2` as identity decodes correctly.
+    ///
+    /// **This is the condition under which the design breaks.** If a
+    /// compressed response path (such as `DOWNLINK_ZSTD`) ever retains
+    /// zstd-encoded bodies, then "served from the replay region" and "the
+    /// chunks are a zstd stream" become two independent facts, and this
+    /// single byte cannot express both. At that point replay must move to a
+    /// `RESPONSE_HEAD.flags` bit and `encoding` must go back to answering
+    /// only "how do I decode". Do not add a `ReplayZstd = 3` instead: that
+    /// multiplies the value set by every future encoding.
+    Replay = 2,
 }
 
 impl ResponseEncoding {
@@ -276,6 +301,7 @@ impl ResponseEncoding {
         match value {
             0 => Some(Self::Identity),
             1 => Some(Self::Zstd),
+            2 => Some(Self::Replay),
             _ => None,
         }
     }
@@ -381,7 +407,9 @@ mod tests {
             Some(ResponseEncoding::Identity)
         );
         assert_eq!(ResponseEncoding::from_u8(1), Some(ResponseEncoding::Zstd));
-        assert_eq!(ResponseEncoding::from_u8(2), None);
+        assert_eq!(ResponseEncoding::from_u8(2), Some(ResponseEncoding::Replay));
+        assert_eq!(ResponseEncoding::from_u8(3), None);
+        assert_eq!(ResponseEncoding::Replay.as_u8(), 2);
 
         assert_eq!(AuthMode::from_u8(0), Some(AuthMode::Anonymous));
         assert_eq!(AuthMode::from_u8(1), Some(AuthMode::TokenRequired));

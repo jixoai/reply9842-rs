@@ -1298,9 +1298,18 @@ impl DeltaPlan {
     }
 }
 
+/// The wire encoding as the string this client records and displays.
+///
+/// This name reaches the GUI: `Record::response_encoding` becomes
+/// `RecordView.responseEncoding` (via `apps/gui/ext/reply9842-native`), which
+/// is what the request row shows and what the health card counts replays
+/// from. So it must be a distinct string for every encoding — folding
+/// `Replay` into `"identity"` would erase the one fact the client can now see,
+/// and the card would go back to reporting replay counts it does not have.
 fn encoding_name(encoding: r9842_wire::ResponseEncoding) -> &'static str {
     match encoding {
         r9842_wire::ResponseEncoding::Zstd => "zstd",
+        r9842_wire::ResponseEncoding::Replay => "replay",
         _ => "identity",
     }
 }
@@ -1364,6 +1373,13 @@ mod tests {
             "identity"
         );
         assert_eq!(encoding_name(r9842_wire::ResponseEncoding::Zstd), "zstd");
+        // Distinct, not folded into "identity": the GUI counts replays by
+        // this string, and the whole point of the `Replay` byte is that a
+        // client can finally tell a served replay from a fresh call.
+        assert_eq!(
+            encoding_name(r9842_wire::ResponseEncoding::Replay),
+            "replay"
+        );
     }
 
     #[test]

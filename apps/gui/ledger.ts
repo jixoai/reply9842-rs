@@ -1924,12 +1924,12 @@ export type ActiveRouteReading = {
 /// That bounds what the card can honestly say, and the difference matters:
 ///
 ///  * **成功** — `requestsCompleted`, the kernel's own count of responses that
-///    fully arrived. Replay hits are already inside it: the client cannot see
-///    the replay plugin at all (a replay answers from the server's stored
-///    response, and the wire carries no replay flag — `ResponseHead.flags` is
-///    reserved and must be zero in v3), so a replay is indistinguishable from
-///    an upstream call here and is counted as the success it is. This is
-///    exactly the Owner's framing, not a workaround.
+///    fully arrived. Replay hits are already inside it and are counted as the
+///    success they are, per the Owner's framing. Since
+///    `ResponseEncoding::Replay` landed the client *can* also recognise them:
+///    the replayed head declares it, `pipeline.rs` records it as `"replay"`,
+///    and `healthTotals` counts those over the ring. That is a refinement on
+///    top of 成功, not a reclassification of it.
 ///  * **失败** — `requestsFailed`. These are **transport-run** failures: no
 ///    complete response arrived (a dial that never reached the server, a
 ///    tunnel that broke mid-stream, `downstream gone`). An upstream 4xx/5xx
@@ -2074,6 +2074,21 @@ export type HealthTotals = {
   failed: number;
   /// The failures this client can classify, by coarse cause.
   causes: Record<FailureCause, number>;
+  /// Responses the server served from its idempotency region, **counted over
+  /// the ring only** — not over the run.
+  ///
+  /// This is a measured number since `ResponseEncoding::Replay` exists:
+  /// `pipeline.rs` writes `"replay"` into `Record::response_encoding` for a
+  /// replayed head, and the native bridge passes it through unchanged. It is
+  /// deliberately scoped to the ring: the kernel's cumulative counters have no
+  /// replay field, so a run-wide total would have to be invented. `ring` is
+  /// carried alongside so the tooltip can say which window the count covers.
+  replay: number;
+  /// How many records the ring actually holds (0–50).
+  ///
+  /// The denominator of `replay`, and what separates "no replays observed"
+  /// from "unknown": with `ring === 0` nothing has been measured yet.
+  ring: number;
 };
 
 /// Builds [`HealthTotals`] from the run's counters and the record ring.
@@ -2102,7 +2117,13 @@ export function healthTotals(
     downstream: 0,
     other: 0,
   };
+  let replay = 0;
   for (const record of records) {
+    // A replayed response is a *completed* request whose head says `replay`.
+    // Counting only `ok` keeps a failure out of the replay tally: the
+    // encoding describes the response, and a request that produced no complete
+    // response has none.
+    if (record.ok && record.responseEncoding === "replay") replay += 1;
     if (record.ok) continue;
     causes[failureCause(record.err)] += 1;
   }
@@ -2111,6 +2132,8 @@ export function healthTotals(
     ok: Math.max(0, Math.trunc(ok)),
     failed: Math.max(0, Math.trunc(failed)),
     causes,
+    replay,
+    ring: records.length,
   };
 }
 
@@ -2212,16 +2235,33 @@ export function healthCausesLine(totals: HealthTotals): string {
 /// 承载 1,204                    one per request, failovers included
 /// 到达率 100%                   ok / (ok + failed); omitted with no outcome
 /// 最近 50 条中的失败：连接 2 · 下游 1   the ring's causes, the per-cause evidence
-/// 重放命中未知 · 拒放未知         no channel to the server's replay counters
+/// 重放命中 3（最近 50 条中）      measured, over the ring
+/// 重放命中 0（最近 12 条中）      zero *observed* over 12 records, not unknown
+/// 重放命中未观测（本端尚无记录）· 拒放未知   no records yet: genuinely unknown
 /// ```
 ///
-/// The last line is the honest answer to 「内含重放 N」. The client cannot
-/// count replay hits or rejects at all — the tunnel carries no replay flag
-/// (v3 reserves `ResponseHead.flags` as zero) and `Record` has no such field
-/// — so rather than print `重放 0` (which reads as "no replays happened",
-/// a claim this side cannot make) the tooltip says it is unknown. The same
-/// sentence names both numbers the server would answer with, so a reader who
-/// later reads `server-stats.json` knows which ones the card never had.
+/// # The replay line, and the three states it must keep apart
+///
+/// Before `ResponseEncoding::Replay` existed the wire carried no replay
+/// signal, so the honest line was 「重放命中未知」. That is no longer the
+/// only option: `pipeline.rs` records `"replay"` for a replayed head and the
+/// native bridge forwards the string, so the ring **does** count hits.
+///
+/// The distinction the old line protected still applies, and the new line
+/// keeps it:
+///
+///  * **a count** — the ring holds records and some are replays: `重放命中 N`;
+///  * **an observed zero** — the ring holds records and none is a replay:
+///    `重放命中 0`, qualified with how many records were actually looked at,
+///    so the reader can tell a zero over 3 records from one over 50;
+///  * **unknown** — the ring is empty, so nothing was measured: printing
+///    `重放 0` here would be exactly the fabricated claim the original test
+///    existed to prevent.
+///
+/// 拒放 (replay **rejects**) stays unknown in every state: a rejected entry
+/// is a decision the server makes *before* answering, so the response the
+/// client eventually receives is a normal upstream one with no marker. There
+/// is no wire signal for it, and `HealthTotals` has no field for it.
 export function healthTooltipLines(totals: HealthTotals): string[] {
   const lines: string[] = [`成功 ${grouped(totals.ok)}（含重放）`, `失败 ${grouped(totals.failed)}`];
   lines.push(`承载 ${grouped(totals.started)}`);
@@ -2250,6 +2290,14 @@ export function healthTooltipLines(totals: HealthTotals): string[] {
     }
     lines.push(`最近 50 条中的失败：${parts.join(" · ")}`);
   }
-  lines.push("重放命中未知 · 拒放未知（本端看不到服务端计数器）");
+  // The replay line: a measured count when the ring holds records, and an
+  // explicit "not observed" when it does not. See the function's doc for why
+  // the empty-ring case must not print `0`. 拒放 stays unknown in every state
+  // for the reason stated there: a refusal leaves no marker on the wire.
+  if (totals.ring > 0) {
+    lines.push(`重放命中 ${grouped(totals.replay)}（最近 ${grouped(totals.ring)} 条中）`);
+  } else {
+    lines.push("重放命中未观测（本端尚无记录）· 拒放未知（本端看不到服务端计数器）");
+  }
   return lines;
 }

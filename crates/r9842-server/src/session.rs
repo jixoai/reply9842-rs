@@ -941,9 +941,17 @@ impl Connection {
     ///
     /// Structurally this is the `RESUME` writer with `from = 0`: the same
     /// `RESPONSE_HEAD` → `RESPONSE_CHUNK`* → `RESPONSE_END` sequence, so a
-    /// client that can decode one can decode the other. The only difference is
-    /// the record it leaves behind (`enc: "replay"`, `replay: true`), which is
-    /// what makes the plugin's work visible.
+    /// client that can decode one can decode the other. Two things differ: the
+    /// head declares [`ResponseEncoding::Replay`], and the record it leaves
+    /// behind (`enc: "replay"`, `replay: true`) makes the plugin's work
+    /// visible.
+    ///
+    /// `Replay` is honest about the bytes: the retained body is plaintext by
+    /// design (`idem.rs`), and this writer emits it verbatim through
+    /// [`stream_frames`], so the client decodes it exactly like identity. The
+    /// only thing `Replay` adds is provenance — the upstream was not
+    /// contacted (see the `Replay` variant's doc for when that stops being
+    /// expressible in one byte).
     async fn serve_replay(
         &mut self,
         request: &Request,
@@ -961,7 +969,11 @@ impl Connection {
             request_id: request.request_id,
             status,
             flags: ResponseFlags::NONE,
-            encoding: ResponseEncoding::Identity,
+            // Not `Identity`: a client that sees this must be able to tell a
+            // replay from a fresh upstream call. The chunk payloads are the
+            // stored plaintext, unchanged (see the method doc), so the decode
+            // path stays the identity one.
+            encoding: ResponseEncoding::Replay,
             // `-1` (length unknown) like every other response this server
             // emits, including the normal upstream path and the Go server
             // (`main.go:537`). The real total is carried by `RESPONSE_END`.

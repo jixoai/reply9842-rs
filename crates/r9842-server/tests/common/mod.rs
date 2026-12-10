@@ -482,14 +482,32 @@ impl Client {
     }
 
     /// Reads `RESPONSE_HEAD`, returning its status and headers.
+    ///
+    /// The encoding is deliberately **not** asserted here: a replayed response
+    /// declares [`ResponseEncoding::Replay`] while a normal one never does,
+    /// and which one is correct depends on the test. The two facts that hold
+    /// for every response this server emits — `body_len == -1` and
+    /// `flags == NONE` — are asserted, because a regression in either is a
+    /// protocol bug in every test at once.
     pub async fn read_head(&mut self) -> (u16, Headers) {
+        let (status, headers, _encoding) = self.read_head_with_encoding().await;
+        (status, headers)
+    }
+
+    /// Reads `RESPONSE_HEAD`, returning its status, headers and encoding.
+    ///
+    /// Use this when the test is about *which* encoding the head declares —
+    /// the replay tests are, since that byte is how a client tells a served
+    /// replay from a fresh upstream call.
+    pub async fn read_head_with_encoding(
+        &mut self,
+    ) -> (u16, Headers, r9842_wire::ResponseEncoding) {
         let frame = self.read_frame().await.expect("RESPONSE_HEAD must arrive");
         assert_eq!(frame.frame_type, FrameType::ResponseHead, "expected a head");
         let head = r9842_wire::ResponseHead::from_frame(&frame).expect("the head must decode");
-        assert_eq!(head.encoding, r9842_wire::ResponseEncoding::Identity);
         assert_eq!(head.body_len, -1);
         assert_eq!(head.flags, r9842_wire::ResponseFlags::NONE);
-        (head.status, head.headers)
+        (head.status, head.headers, head.encoding)
     }
 
     /// Reads chunks until `RESPONSE_END`, returning every chunk and the total.

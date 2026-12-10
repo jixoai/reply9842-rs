@@ -445,7 +445,11 @@ pub struct RecordView {
     ok: bool,
     /// Request body encoding actually used: `identity`, `zstd` or `dcz2`.
     request_encoding: String,
-    /// Response body encoding (`identity`/`zstd`), empty when no head.
+    /// Response body encoding (`identity`/`zstd`/`replay`), empty when no head.
+    ///
+    /// `replay` is a distinct value rather than folded into `identity`: it
+    /// means the response came from the server's idempotency region, and the
+    /// health card counts replay hits by this string.
     response_encoding: String,
     /// Plaintext request body bytes.
     up_raw: u64,

@@ -32,7 +32,8 @@ pub enum Event {
         request_id: u64,
         /// Upstream HTTP status.
         status: u16,
-        /// Response body encoding as reported on the wire (`identity`/`zstd`).
+        /// Response body encoding as reported on the wire
+        /// (`identity`/`zstd`/`replay`).
         encoding: &'static str,
         /// Milliseconds from `Started` to the head.
         ms_wire: u64,
@@ -122,7 +123,10 @@ pub struct Record {
     pub status: u16,
     /// Request body encoding actually used (`identity` in Phase 1).
     pub request_encoding: &'static str,
-    /// Response body encoding (`identity`/`zstd`), empty when no head.
+    /// Response body encoding (`identity`/`zstd`/`replay`), empty when no head.
+    ///
+    /// `replay` means the server answered from its idempotency region; the
+    /// bytes are still plaintext, so it decodes like `identity`.
     pub response_encoding: &'static str,
     /// Plaintext request body bytes.
     pub up_raw: u64,

@@ -1453,13 +1453,21 @@ fn unknown_and_invalid_field_values_are_rejected() {
         DecodeError::UnknownEncoding(9)
     );
 
-    // RESPONSE_HEAD.encoding = 2. Offset: id(8)+status(2)+flags(4).
+    // RESPONSE_HEAD.encoding = 3 is unknown (0, 1 and 2 are defined).
+    // Offset: id(8)+status(2)+flags(4).
     let mut payload = sample_response_head().encode_payload().unwrap().to_vec();
-    payload[14] = 2;
+    payload[14] = 3;
     assert_eq!(
         ResponseHead::decode_payload(&payload).unwrap_err(),
-        DecodeError::UnknownEncoding(2)
+        DecodeError::UnknownEncoding(3)
     );
+
+    // RESPONSE_HEAD.encoding = 2 decodes as `Replay` — not as identity,
+    // precisely so a client can tell a served replay from a fresh call.
+    let mut payload = sample_response_head().encode_payload().unwrap().to_vec();
+    payload[14] = 2;
+    let head = ResponseHead::decode_payload(&payload).expect("2 is a defined encoding");
+    assert_eq!(head.encoding, ResponseEncoding::Replay);
 
     // RESPONSE_HEAD.flags = 1 is reserved in v3.
     let mut payload = sample_response_head().encode_payload().unwrap().to_vec();

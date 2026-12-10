@@ -10,7 +10,7 @@ mod common;
 
 use bytes::Bytes;
 use r9842_server::{IdemStore, ServerOptions, Snapshot, Stats};
-use r9842_wire::{Feature, RequestFlags};
+use r9842_wire::{Feature, RequestFlags, ResponseEncoding};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -124,6 +124,74 @@ async fn a_repeated_request_is_answered_without_touching_the_upstream() {
         1,
         "a replay must not contact the upstream — that is its entire value"
     );
+
+    fixture.server.shutdown().await.expect("shutdown");
+}
+
+/// The head is how a client learns it was served from the region.
+///
+/// Both directions matter, and a test that only checked the replay would pass
+/// if the server marked *every* response `Replay`:
+///
+///  * a normal upstream response never declares `Replay` — a client that
+///    trusted the byte would otherwise be told a fresh call was a replay, and
+///    the health card would count replays that never happened;
+///  * the replay of that same response *does* declare it.
+///
+/// The bytes are the stored plaintext either way (the region is
+/// plaintext-only, `idem.rs`), so `Replay` adds provenance without changing
+/// how the client decodes: that is the whole reason one byte can carry it.
+#[tokio::test]
+async fn only_a_replay_declares_the_replay_encoding() {
+    let body = pattern(1024);
+    let upstream = Upstream::new(200);
+    let idem_dir = tempfile::tempdir().expect("idem dir");
+    let idem = Arc::new(IdemStore::open(idem_dir.path().to_path_buf(), 8 << 20).expect("idem"));
+    let fixture = fixture(&upstream, body.clone(), ServerOptions::default(), Some(idem)).await;
+
+    let mut client = common::Client::connect(
+        fixture.addr,
+        &fixture.cert,
+        Feature::AI_SSE | Feature::IDEMPOTENT_REPLAY,
+    )
+    .await;
+    let flags = RequestFlags::RESUME_ENABLED | RequestFlags::IDEMPOTENT_REPLAY;
+    let key = [0x22; 32];
+
+    // The first request is a fresh upstream call, so its head must not claim
+    // otherwise.
+    client
+        .send_request(7, key, "/v1/messages", Bytes::from_static(b"prompt"), flags)
+        .await;
+    let (status, _, encoding) = client.read_head_with_encoding().await;
+    assert_eq!(status, 200);
+    assert_ne!(
+        encoding,
+        ResponseEncoding::Replay,
+        "a response produced by the upstream is not a replay"
+    );
+    let (chunks, _) = client.read_to_end().await;
+    assert_eq!(chunks.concat(), body.to_vec());
+
+    // The same key again is answered from the region, and says so.
+    client
+        .send_request(8, key, "/v1/messages", Bytes::from_static(b"prompt"), flags)
+        .await;
+    let (status, _, encoding) = client.read_head_with_encoding().await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        encoding,
+        ResponseEncoding::Replay,
+        "a served replay must declare itself in the head — the byte is the \
+         only channel a client has for this fact"
+    );
+    let (chunks, _) = client.read_to_end().await;
+    assert_eq!(
+        chunks.concat(),
+        body.to_vec(),
+        "the replay carries the stored plaintext, so `Replay` decodes like identity"
+    );
+    assert_eq!(upstream.calls(), 1, "the second answer came from the region");
 
     fixture.server.shutdown().await.expect("shutdown");
 }

@@ -3400,12 +3400,13 @@ function healthNow(): HealthTotals {
 ///
 /// The Owner's ruling: 「A 算成功，属于是重试之后成功」. A replay hit is a
 /// complete response that arrived, so it is already `Completed` and already
-/// inside 成功 — there is nothing to add. The client cannot tell a replay from
-/// an upstream call (v3 reserves `ResponseHead.flags` as zero and `Record`
-/// carries no replay field), so the card neither claims nor needs a marker.
-/// The tooltip's 「（含重放）」 is the statement of that, and its last line
-/// says the hit/reject **counts** are unknown rather than `0` — a `0` there
-/// would be a claim this side cannot make.
+/// inside 成功 — there is nothing to add to the headline. What the client now
+/// *can* do is count them: `ResponseEncoding::Replay` gives every replayed
+/// head a distinct encoding, `pipeline.rs` records it as `"replay"`, and the
+/// native bridge forwards the string, so the tooltip reports the hits it saw
+/// over the ring. It still does not pretend: a replay **reject** leaves no
+/// marker on the wire, so that count stays unknown, and an empty ring reports
+/// 未观测 rather than `0`.
 ///
 /// # The zero state
 ///

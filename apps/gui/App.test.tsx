@@ -2677,32 +2677,73 @@ test("causes print biggest first, ties in a fixed order", () => {
   expect(healthCausesLine(totals)).toBe("连接 2 · 配置 1 · 下游 1");
 });
 
-/// The tooltip never claims replay counts this side cannot see.
+/// The tooltip reports replay hits it can see, and never invents a zero for
+/// ones it cannot.
 ///
-/// Owner ruling: replay hits are successes and replay rejects are not
-/// failures. The client cannot distinguish either — v3 reserves
-/// `ResponseHead.flags` as zero and `Record` carries no replay field — so the
-/// tooltip says the counts are unknown. `重放 0` would be a claim: it reads
-/// as "no replay happened", which is false on any server with the plugin on
-/// (measured: 312 resumes in 163,872 requests).
-test("the tooltip says replay counts are unknown rather than zero", () => {
-  for (const totals of [
-    healthTotals(0, 0, 0, []),
-    healthTotals(12, 12, 0, [view({ requestId: 1 })]),
-    healthTotals(3, 2, 1, [view({ requestId: 1, ok: false, err: "tls handshake eof" })]),
-  ]) {
-    const lines = healthTooltipLines(totals);
-    // The success line states a replay is *inside* it, which is the Owner's
-    // framing and not a count.
-    expect(lines[0]).toContain("含重放");
-    const replayLine = lines.find((line) => line.includes("重放命中")) ?? "";
-    expect(replayLine).toContain("未知");
-    // No line ever claims a replay number.
-    for (const line of lines) {
-      expect(line).not.toContain("重放 0");
-      expect(line).not.toContain("拒放 0");
-    }
-  }
+/// This test's lesson survived the feature that made its old assertion
+/// obsolete. It used to pin 「重放命中未知」 because the wire carried no replay
+/// signal at all. `ResponseEncoding::Replay` now gives the client one, and
+/// `pipeline.rs` writes `"replay"` into `Record::response_encoding`, so the
+/// ring can be counted. What must **not** change is the rule underneath: a
+/// number may only be printed when something was actually measured.
+///
+/// So the test pins all three states:
+///  * an empty ring says 未观测 — it must not print `0`;
+///  * a ring with records but no replay prints an **observed** zero,
+///    qualified by the ring size — a different statement from "unknown", and
+///    the tooltip must not call it unknown either;
+///  * a ring with replays prints the real count.
+///
+/// 拒放 (rejects) stays unknown everywhere: a refusal leaves no marker on the
+/// wire, so this side cannot count it and must not pretend otherwise.
+test("the tooltip counts observed replays and never fabricates a zero", () => {
+  // No records: nothing was measured, so the count is unobserved, not 0.
+  const empty = healthTooltipLines(healthTotals(0, 0, 0, []));
+  expect(empty[0]).toContain("含重放");
+  // `重放命中` and not `重放`: the success line itself says 「含重放」, so the
+  // looser match would test the wrong line.
+  const emptyReplay = empty.find((line) => line.includes("重放命中")) ?? "";
+  expect(emptyReplay).toContain("未观测");
+  expect(emptyReplay).toContain("拒放未知");
+  expect(emptyReplay).not.toContain("重放命中 0");
+
+  // Records with no replay: a measured zero, and the ring size that qualifies
+  // it. Must not be phrased as unknown — that would be the opposite failure,
+  // hiding a number the client genuinely has.
+  const observedZero = healthTooltipLines(
+    healthTotals(12, 12, 0, [view({ requestId: 1 }), view({ requestId: 2 })]),
+  );
+  const zeroLine = observedZero.find((line) => line.includes("重放命中")) ?? "";
+  expect(zeroLine).toContain("重放命中 0");
+  expect(zeroLine).toContain("2 条");
+  expect(observedZero.join("\n")).not.toContain("重放命中未知");
+
+  // Records with replays: the real count, over the ring.
+  const replayLine = healthTooltipLines(
+    healthTotals(12, 9, 0, [
+      view({ requestId: 1, responseEncoding: "replay" }),
+      view({ requestId: 2, responseEncoding: "replay" }),
+      view({ requestId: 3, responseEncoding: "identity" }),
+    ]),
+  ).find((line) => line.includes("重放命中")) ?? "";
+  expect(replayLine).toContain("重放命中 2");
+});
+
+/// A replay is counted only when the response actually completed.
+///
+/// The encoding describes a *response*; a request that failed produced none.
+/// `RecordView.responseEncoding` can in principle carry the string from a head
+/// that arrived before the stream broke — counting that as a hit would report
+/// a success the card's own 失败 line contradicts.
+test("a failed request is never counted as a replay hit", () => {
+  const totals = healthTotals(3, 2, 1, [
+    view({ requestId: 3, responseEncoding: "replay" }),
+    view({ requestId: 2 }),
+    // A head arrived (so the field is set) but the stream did not complete.
+    view({ requestId: 1, ok: false, err: "tls handshake eof", responseEncoding: "replay" }),
+  ]);
+  expect(totals.replay).toBe(1);
+  expect(totals.ring).toBe(3);
 });
 
 /// The card is on the panel, in the panel's reading order, and does not
@@ -2783,12 +2824,14 @@ test("hovering the health card shows the fine detail in a tooltip", async () => 
 
   const screen = app.texts().join("\n");
   // The fine detail: what success contains, the rate, the ring's causes, and
-  // the honest "unknown" for the two server-side replay counters.
+  // the replay count — which is now a *measured* zero over the two records
+  // pushed here (neither head said `replay`), so it is qualified by the ring
+  // size rather than left unknown.
   expect(screen).toContain("成功 1（含重放）");
   expect(screen).toContain("失败 1");
   expect(screen).toContain("承载 2");
   expect(screen).toContain("到达率");
   expect(screen).toContain("最近 50 条中的失败：连接 1");
-  expect(screen).toContain("重放命中未知");
+  expect(screen).toContain("重放命中 0（最近 2 条中）");
 });
 
