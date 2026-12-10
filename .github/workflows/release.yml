@@ -1,0 +1,149 @@
+name: release
+
+# Rust 版的发布流程。与 Go 仓库的 `release.yml` 对齐**产物命名**，因为 npm
+# 引导器（`reply9842` 包里的 `lib/run.js`）按 `artifactName(kind)` 拼出
+# `cli-darwin-arm64` 这样的名字去 GitHub Release 里找文件。名字对不上，
+# 引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
+#
+# 为什么先只做 darwin-arm64：整条链路（tag → build → 改名 → checksums →
+# release → 引导器跑通）比「一次性铺满 6 个目标」更值得先验证。矩阵在
+# `MATRIX` 里加行即可扩展；每多一个目标就多一个「GTIHUB Release 里文件名
+# 是否真对得上」的失败面。
+#
+# self-hosted macOS runner（与 ci.yml 同一台，原因见那里：private repo 的
+# Actions 分钟数走账号配额）。交叉编译 Linux 用 cargo-zigbuild（远端 glibc
+# 2.17，见 DEPLOY.md）；Windows 需要 mingw，暂不纳入本次链路验证。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只构建，不发布 Release"
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          # tag 是唯一信源：v0.1.0 → 0.1.0。workflow_dispatch 时用 Cargo.toml
+          # 的版本（dry run 只验构建，不需要真 tag）。
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="$(cargo metadata --no-deps --format-version 1 \
+                 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1)"
+            v="${v:-0.0.0-dryrun}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $v"
+
+      # ---- 构建 ----
+      #
+      # 二进制名 → 发布名 的映射是这里唯一有讲究的地方：
+      #   target/release/r9842         → cli-darwin-arm64
+      #   target/release/r9842-server  → server-darwin-arm64
+      #
+      # 没有 GUI：nsh 的 GUI 是 `.app` 包，不是单文件二进制，npm 的
+      # `gui-darwin-arm64` 期待一个可执行文件。Rust GUI 的分发是 `.app`
+      # 或 `.dmg`，走另一条路（尚未实现）。所以本 workflow 只发 cli + server。
+      - name: Build (darwin-arm64)
+        run: |
+          set -euo pipefail
+          cargo build --release -p r9842-cli -p r9842-server
+          mkdir -p dist
+          cp target/release/r9842        "dist/cli-darwin-arm64"
+          cp target/release/r9842-server "dist/server-darwin-arm64"
+          chmod +x dist/*
+
+      - name: Self-check binaries
+        run: |
+          set -euo pipefail
+          # 不是「文件存在」就算过：两个二进制都要能跑起 --help，且架构要对。
+          # 改名后跑不起来是这条链路最典型的翻车方式（自引用路径 / 硬编码
+          # 自身名字）。
+          file dist/cli-darwin-arm64 dist/server-darwin-arm64
+          dist/cli-darwin-arm64 --help | head -1
+          dist/server-darwin-arm64 --help | head -1
+
+      - name: Checksums
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          cd dist
+          # 排除自身：workflow 重跑时它已存在，会把上一轮的也算进去。
+          shopt -s extglob nullglob
+          files=(!(*SHA256SUMS.txt))
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "dist 为空，没有可校验的产物" >&2
+            exit 1
+          fi
+          # shasum 是 macOS 自带；sha256sum 在 Linux 才有。两条都写，因为
+          # runner 将来可能换。
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+          else
+            shasum -a 256 "${files[@]}" > SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+
+      - name: Upload artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: dist/*
+          retention-days: 3
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## Rust 版（金丝雀）
+
+            这是 `reply9842-rs` 的发布产物：wire v3（ALPN `reply9842/3`），
+            与 Go 版的 `/1`、`/2` **没有 ALPN 重叠**——Go 客户端连不上这里，
+            反之亦然。
+
+            ### 产物
+
+            | 文件 | 对应 |
+            |---|---|
+            | `cli-<os>-<arch>` | `r9842` 客户端 |
+            | `server-<os>-<arch>` | `r9842-server` 服务端 |
+
+            GUI 不在其中：它是 nsh 的 `.app` 包，不是单文件二进制。
+
+            ### 经 npm 引导器使用
+
+            npm 包 `reply9842` 的引导器按 `cli-darwin-arm64` 这类名字下载。
+            **本仓库的 release 与 Go 仓库的 release 是两套**，引导器默认去
+            Go 仓库找。要指向本仓库需要一个 flag（尚未实现，见 issue #4）。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
