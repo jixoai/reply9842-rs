@@ -160,13 +160,14 @@ jobs:
           fi
           cat SHA256SUMS.txt
 
-      - name: Upload artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
-        with:
-          name: binaries
-          path: dist/*
-          retention-days: 3
+      # 这里刻意没有 `actions/upload-artifact`。
+      #
+      # 私有仓库的 Actions 制品存储有配额，配额耗尽时 upload-artifact 直接
+      # 失败（run 48818822069：`Artifact storage quota has been hit`），而它
+      # 失败会把后面的 Publish 步骤一并挡成 skipped——发布链路被一个纯缓存
+      # 步骤掐死。本仓库没有任何 `download-artifact` 消费者：
+      # `softprops/action-gh-release` 直接读 `dist/*` 上传 Release 资产。
+      # 保留 upload-artifact 只换来配额风险，不换来任何功能。
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
