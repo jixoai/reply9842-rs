@@ -31,3 +31,7 @@ r9842-wire = { path = "../r9842-wire" }
 rcgen = "0.13"
 rustls.workspace = true
 tempfile = "3"
+# The end-to-end downlink test drives the *real* client pipeline (session,
+# zstd decoder, local HTTP surface) against this server. A dev-dependency only:
+# `r9842-client` does not depend on `r9842-server`, so there is no cycle.
+r9842-client = { path = "../r9842-client" }

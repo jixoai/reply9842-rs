@@ -291,6 +291,15 @@ pub enum ResponseEncoding {
     /// `RESPONSE_HEAD.flags` bit and `encoding` must go back to answering
     /// only "how do I decode". Do not add a `ReplayZstd = 3` instead: that
     /// multiplies the value set by every future encoding.
+    ///
+    /// `DOWNLINK_ZSTD` is implemented as of #16 and the condition is still
+    /// **not** met: compression happens at the wire-writing layer
+    /// (`r9842-server/src/downlink.rs`), after the bytes leave the buffer, so
+    /// the region keeps storing plaintext and a replayed response is declared
+    /// `Replay` with plaintext chunks even when the client negotiated and
+    /// requested zstd. Serving a replayed body compressed would make both
+    /// facts true at once and require the flags-bit change above; it is
+    /// deliberately not done.
     Replay = 2,
 }
 

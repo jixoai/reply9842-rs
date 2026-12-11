@@ -399,9 +399,21 @@ Implementation notes (`r9842-server`, `src/replay.rs`):
   stay real-time.
 - Each response stream is independent; a resume starts a fresh zstd stream at
   the requested plaintext offset.
+- A server MAY leave a response uncompressed even when the client set
+  `ACCEPT_DOWN_ZSTD`: a body below a size threshold compresses to *more* bytes
+  than the plaintext (measured: a 172-byte error body grew once frame overhead
+  was counted). The head's `encoding` byte is authoritative for what the chunks
+  are; `ACCEPT_DOWN_ZSTD` means "zstd is acceptable", not "zstd is mandatory".
+- `RESUME_INFO.COMPRESSED` (bit 0x01) describes the stream that **follows** the
+  frame — the resumed bytes — and must agree with the `encoding` of the
+  `RESPONSE_HEAD` that may come after it. It does not describe how the retained
+  body is stored, which is always plaintext.
 - Response `encoding=2` (replay) is **not** a compression layer: the retained
-  body is stored plaintext, so a replay never carries a zstd stream today. See
-  §4.4 for the condition under which that stops being true.
+  body is stored plaintext, and a replay is served as plaintext even when the
+  client negotiated and requested `DOWNLINK_ZSTD`. Compressing a replayed body
+  would make "served from the region" and "the chunks are a zstd stream"
+  simultaneous, which one `encoding` byte cannot express; see §4.4 for what
+  that would require instead.
 
 Additional requirements:
 

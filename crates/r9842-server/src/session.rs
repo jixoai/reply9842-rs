@@ -32,6 +32,7 @@ use crate::Dictionary;
 use crate::PumpRegistry;
 use crate::UpstreamSet;
 use crate::buffer::{BufferState, Cursor, Retained, Store, next_slice, next_spilled_slice};
+use crate::downlink::{self, Downlink};
 use crate::error::WireError;
 use crate::framing::{
     BoxedStream, FrameReader, ReadFrameError, SharedWriter, WriteFrameError, split_stream,
@@ -769,13 +770,65 @@ impl Connection {
             replay_saved_bytes: 0,
         };
 
+        // Both are needed for the head, which is written *after* the encoding
+        // decision below, so they are captured before `response` is moved into
+        // the pump task.
+        let status = response.status;
+        let headers = response.headers.clone();
+
+        // The pump owns the retention handle: it decides where each chunk goes
+        // and commits the finished body. A response with no region retains in
+        // memory, which is the behaviour before the spool existed.
+        //
+        // Started **before** the head is written when compression is on the
+        // table: the encoding decision is made from the produced plaintext
+        // (`DOWNLINK_ZSTD`'s `MIN_USEFUL` gate), so the body must be able to
+        // arrive while the head waits. Without compression the head goes out
+        // immediately and the pump start is only a task-spawn order detail.
+        let pump = tokio::spawn(response.pump(
+            Arc::clone(&buffer),
+            self.options.upstream_idle_timeout,
+            retention,
+        ));
+
+        // The downlink encoding decision.
+        //
+        // Both gates are required: the deployment offers `DOWNLINK_ZSTD` (via
+        // `HELLO_ACK`) *and* the client set `ACCEPT_DOWN_ZSTD` on this request.
+        // The per-request flag is what makes a client able to decline a
+        // compressed body even on a connection that negotiated the feature.
+        let wants_downlink_zstd = self.negotiated.contains(Feature::DOWNLINK_ZSTD)
+            && request.flags.contains(RequestFlags::ACCEPT_DOWN_ZSTD);
+        let encoder = if wants_downlink_zstd {
+            // Wait at most one flush period for the body to prove it is worth
+            // compressing; a small or slow-starting response falls back to
+            // identity, which is also what keeps the head honest — an encoding
+            // declared once cannot be taken back.
+            if downlink::decide(&buffer, 0, downlink::DEFAULT_FLUSH_IDLE).await {
+                // A zstd context that cannot be created is not a request
+                // failure: the response goes out as identity, which every
+                // client can read. Declaring `Zstd` and then failing would
+                // turn a local resource problem into a broken response.
+                Downlink::new().ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let encoding = if encoder.is_some() {
+            ResponseEncoding::Zstd
+        } else {
+            ResponseEncoding::Identity
+        };
         let head = ResponseHead {
             request_id: request.request_id,
-            status: response.status,
+            status,
             flags: ResponseFlags::NONE,
-            encoding: ResponseEncoding::Identity,
+            encoding,
             body_len: -1,
-            headers: response.headers.clone(),
+            headers,
         };
         let frame = match head.to_frame() {
             Ok(frame) => frame,
@@ -791,14 +844,6 @@ impl Connection {
             return FrameAction::Stop;
         }
 
-        // The pump owns the retention handle: it decides where each chunk goes
-        // and commits the finished body. A response with no region retains in
-        // memory, which is the behaviour before the spool existed.
-        let pump = tokio::spawn(response.pump(
-            Arc::clone(&buffer),
-            self.options.upstream_idle_timeout,
-            retention,
-        ));
         let retained_entry = self.store.get_live(&request.idem_key, Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         let writer = tokio::spawn(stream_frames(FrameSink {
@@ -811,6 +856,7 @@ impl Connection {
             },
             cursor: Cursor::default(),
             stop: Arc::clone(&stop),
+            encoder,
             stats: Arc::clone(&self.stats),
             record,
         }));
@@ -965,6 +1011,39 @@ impl Connection {
         let spilled = state.spill();
         let headers = state.lock().headers.clone();
 
+        // ---- Replay **and** downlink zstd: the case one byte cannot express ----
+        //
+        // The stored body is plaintext (`idem.rs`), so the only way to compress
+        // it is to wrap it on the way out — which is what `stream_frames` does
+        // for every response. That leaves the head with two facts to declare
+        // (origin = replay, decode = zstd) and one field, and `Replay = 2` is
+        // defined as "plaintext, served from the region".
+        //
+        // The decision here is: **never compress a replay**, and declare
+        // `Replay`. The reasoning, in order of weight:
+        //
+        // 1. `Replay`'s doc and `docs/wire-v3.md` §4.4 both state the break
+        //    condition explicitly, and it is met exactly here: the client
+        //    would be asked to decode a zstd stream AND told the bytes came
+        //    from a region that stores plaintext. Declaring `Zstd` instead
+        //    would be honest about the decode but would silently erase the
+        //    provenance the byte exists for, and the GUI counts replays from
+        //    that string (`pipeline::encoding_name`) — a replay that suddenly
+        //    reads as `zstd` is an observability regression in the one place
+        //    replay is visible at all.
+        // 2. Replay is 0.19% of traffic (Owner's figure, issue #16). Compressing
+        //    it buys a rounding error of bandwidth and costs a protocol
+        //    decision, which the Owner explicitly reserved for themselves.
+        // 3. The alternative is not "compress then lie": it is a head flag
+        //    (`RESPONSE_HEAD.flags` carries the provenance bit, `encoding`
+        //    answers only "how do I decode"), which is a wire change. That is
+        //    the Owner's call, not this change's.
+        //
+        // So `encoder: None` here is deliberate, not an oversight: this is the
+        // one response path whose encoding is pinned to plaintext. A future
+        // change that adds compressed replay must move provenance to a flags
+        // bit first; the assertion in `docs/wire-v3.md` §4.4 and the `Replay`
+        // variant doc both say so.
         let head = ResponseHead {
             request_id: request.request_id,
             status,
@@ -1044,6 +1123,9 @@ impl Connection {
             },
             cursor,
             stop: Arc::clone(&stop),
+            // Pinned to plaintext: the head declares `Replay`, which promises
+            // identity-decodable chunks. See the decision documented above.
+            encoder: None,
             stats: Arc::clone(&self.stats),
             record,
         }));
@@ -1190,9 +1272,65 @@ impl Connection {
             self.store.insert(resume.idem_key, Arc::clone(&retained));
         }
 
+        // ---- Downlink zstd on a resume ----
+        //
+        // A resume is a *new connection's* read of bytes this server already
+        // produced, so it starts a **fresh zstd stream** at `resume.from` rather
+        // than continuing the producer's encoder. That is what
+        // `docs/wire-v3.md` §7 requires ("a resume starts a fresh zstd stream at
+        // the requested plaintext offset") and it is the only workable choice:
+        // the encoder state of the connection that produced these bytes is gone
+        // (that connection may have been a different process), and no client
+        // decoder could be expected to hold it across a reconnect.
+        //
+        // The decision is taken here, before `RESUME_INFO` is written, because
+        // `RESUME_INFO.COMPRESSED` is the *only* encoding declaration this path
+        // sends: unlike a fresh response there is no separate `RESPONSE_HEAD`
+        // frame, and the client synthesizes one from `RESUME_INFO`, taking its
+        // encoding from this bit (`r9842-session/src/session.rs`,
+        // `FrameType::ResumeInfo`). Flipping it after the fact would make the
+        // client parse zstd as plaintext.
+        //
+        // `decide` measures `total - from` — the plaintext this stream will
+        // actually send — not `total`. A resume of a short tail of a long
+        // response is therefore plaintext, which is the same `MIN_USEFUL` rule
+        // the fresh path applies, and it keeps the two consistent.
+        //
+        // §4.9 phrases the flag as agreeing with the `encoding` of a head "that
+        // may come after it" because the client cannot distinguish the two
+        // shapes. Here the bit and the chunks agree by construction: both come
+        // from the single `encoder` value below.
+        let encoder = if resume.flags.contains(ResumeFlags::ACCEPT_DOWN_ZSTD)
+            && self.negotiated.contains(Feature::DOWNLINK_ZSTD)
+        {
+            // An entry that is already complete needs no wait: the plaintext is
+            // all there. One still being produced waits at most one flush period,
+            // exactly like the fresh path.
+            let wait = if done {
+                std::time::Duration::ZERO
+            } else {
+                downlink::DEFAULT_FLUSH_IDLE
+            };
+            if downlink::decide(&state, resume.from, wait).await {
+                Downlink::new().ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut info_flags = ResumeInfoFlags::NONE;
         if done {
             info_flags.insert(ResumeInfoFlags::COMPLETE);
+        }
+        if encoder.is_some() {
+            // §4.9 bit 0x01: "the retained stream is zstd-compressed". For a
+            // resume that means *this* stream, not the stored body — the
+            // stored body is plaintext by design (see the replay decision
+            // above). There is no separate head on this path, so this bit is
+            // what tells the client how to decode the chunks that follow.
+            info_flags.insert(ResumeInfoFlags::COMPRESSED);
         }
         let info = ResumeInfo {
             request_id: resume.request_id,
@@ -1239,6 +1377,7 @@ impl Connection {
             },
             cursor,
             stop: Arc::clone(&stop),
+            encoder,
             // A resume replays an already-counted response; it must not add
             // another request to the counters. The discarding is done by
             // `stats.rs::record`, which treats a record with `not_a_request`
@@ -1514,6 +1653,14 @@ struct FrameSink {
     cursor: Cursor,
     /// Asks the writer to stop at the next frame boundary.
     stop: Arc<AtomicBool>,
+    /// Downlink encoder, present exactly when the head declared `Zstd`.
+    ///
+    /// It is the *wire-side* layer: the bytes the cursor reads stay the plain
+    /// text stored in the buffer (and in the idem region for a retained body),
+    /// and this encoder wraps them on their way into `RESPONSE_CHUNK`. That
+    /// split is what keeps `ResponseEncoding::Replay` representable — see the
+    /// variant's doc and [`ResponseEncoding::Replay`]'s break condition.
+    encoder: Option<Downlink>,
     /// Request log.
     stats: Arc<Stats>,
     /// Row being completed as the response proceeds.
@@ -1540,12 +1687,19 @@ async fn stream_frames(sink: FrameSink) {
         ticker,
         cursor,
         stop,
+        encoder,
         stats,
         mut record,
     } = sink;
     let mut cursor = cursor;
     let spilled = buffer.spill();
     let mut changed = buffer.subscribe();
+    let mut encoder = encoder;
+    // Compressed payload bytes actually written, for `down_wire`. `down_raw`
+    // keeps meaning plaintext (`total`): the two columns differ exactly by the
+    // compression, and reporting the plaintext figure on both was what made
+    // `down_wire` unable to say anything about the downlink.
+    let mut down_wire: u64 = 0;
     loop {
         // Checked between frames only: aborting inside a write would corrupt
         // the stream.
@@ -1557,13 +1711,51 @@ async fn stream_frames(sink: FrameSink) {
 
         if !slices.is_empty() {
             ticker.tick();
-            for data in slices {
-                let chunk = ResponseChunk { request_id, data };
-                let Ok(frame) = chunk.to_frame() else {
-                    return;
-                };
-                if writer.write_frame(&frame).await.is_err() {
-                    return;
+            match encoder.as_mut() {
+                Some(downlink) => {
+                    // One frame per drain, not one per read batch: the encoder
+                    // flushes every 4 KiB, so draining after each slice turns
+                    // those flushes into frames of roughly that size instead of
+                    // collecting sixteen 32 KiB slices into one large frame.
+                    for data in slices {
+                        // The slices are plaintext; the encoder is the only
+                        // thing that turns them into wire bytes. This is the
+                        // invariant that keeps `ResponseEncoding::Replay`
+                        // representable: what the cursor reads is what the
+                        // buffer (and the idem region) stores.
+                        if let Err(codec) = downlink.write(&data) {
+                            fail_stream(
+                                &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                            )
+                            .await;
+                            return;
+                        }
+                        if let Some(bytes) = downlink.take_output() {
+                            down_wire = down_wire.saturating_add(bytes.len() as u64);
+                            let chunk = ResponseChunk {
+                                request_id,
+                                data: bytes,
+                            };
+                            let Ok(frame) = chunk.to_frame() else {
+                                return;
+                            };
+                            if writer.write_frame(&frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for data in slices {
+                        down_wire = down_wire.saturating_add(data.len() as u64);
+                        let chunk = ResponseChunk { request_id, data };
+                        let Ok(frame) = chunk.to_frame() else {
+                            return;
+                        };
+                        if writer.write_frame(&frame).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             // Streaming mode: those bytes are downstream now, so drop them.
@@ -1580,7 +1772,7 @@ async fn stream_frames(sink: FrameSink) {
         if let Some(error) = error {
             record.err = error.message.clone();
             record.down_raw = total;
-            record.down_wire = total;
+            record.down_wire = down_wire;
             stats.record(&record);
             let message = truncate_message(&error.message);
             if let Ok(frame) =
@@ -1591,6 +1783,35 @@ async fn stream_frames(sink: FrameSink) {
             return;
         }
         if done {
+            // Finish the compressed stream before the terminator. The client
+            // needs the frame footer to accept the response; without it the
+            // decoder never reaches the end of the stream and a complete
+            // response reads as truncated.
+            if let Some(mut downlink) = encoder.take() {
+                match downlink.finish() {
+                    Ok(Some(bytes)) => {
+                        down_wire = down_wire.saturating_add(bytes.len() as u64);
+                        let chunk = ResponseChunk {
+                            request_id,
+                            data: bytes,
+                        };
+                        let Ok(frame) = chunk.to_frame() else {
+                            return;
+                        };
+                        if writer.write_frame(&frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(codec) => {
+                        fail_stream(
+                            &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
             let end = ResponseEnd {
                 request_id,
                 body_written: total,
@@ -1602,7 +1823,7 @@ async fn stream_frames(sink: FrameSink) {
             // upstream ended. The Go server has the same split and its
             // `down_raw` figures come from this point.
             record.down_raw = total;
-            record.down_wire = total;
+            record.down_wire = down_wire;
             record.ms_total = record.ms_total.max(record.ms_upstream);
             stats.record(&record);
             let _ = writer.write_frame(&frame).await;
@@ -1611,9 +1832,109 @@ async fn stream_frames(sink: FrameSink) {
 
         // A notification that arrived between the snapshot and this await is
         // still observed: the receiver remembers its own seen version.
-        if changed.changed().await.is_err() {
-            return;
+        //
+        // When compressing, the wait is bounded by the encoder's deadline: the
+        // time trigger has to fire even though no byte arrives, and the
+        // silent-upstream case is exactly what it exists for (an SSE stream
+        // that pauses must still deliver what it already produced).
+        //
+        // Three outcomes, and they are not interchangeable: a *change* means
+        // new plaintext (loop and compress it), a *deadline* means flush what
+        // is already pending, and a *closed channel* means the response was
+        // dropped, so the writer must stop rather than spin.
+        let woke = match encoder.as_ref() {
+            // Only wait against the timer while there is plaintext inside the
+            // encoder. With nothing pending there is nothing to flush, and a
+            // silent upstream would otherwise wake the task five times a second
+            // for no work.
+            Some(downlink) if downlink.pending() > 0 => {
+                let deadline = tokio::time::Instant::from_std(downlink.deadline());
+                match tokio::time::timeout_at(deadline, changed.changed()).await {
+                    Ok(Ok(())) => Wake::Changed,
+                    // The timer fired: no more input for a while, so flush.
+                    Err(_) => Wake::Deadline,
+                    Ok(Err(_)) => return,
+                }
+            }
+            _ => {
+                if changed.changed().await.is_err() {
+                    return;
+                }
+                Wake::Changed
+            }
+        };
+        // A flush is only due on a deadline wake; after a change the next
+        // iteration reads the new plaintext first, which keeps the bytes in
+        // arrival order.
+        if let Wake::Deadline = woke
+            && let Some(downlink) = encoder.as_mut()
+        {
+            match downlink.flush_if_idle(Instant::now()) {
+                Ok(true) => {
+                    if let Some(bytes) = downlink.take_output() {
+                        down_wire = down_wire.saturating_add(bytes.len() as u64);
+                        let chunk = ResponseChunk {
+                            request_id,
+                            data: bytes,
+                        };
+                        let Ok(frame) = chunk.to_frame() else {
+                            return;
+                        };
+                        if writer.write_frame(&frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                // Not due yet: the next iteration re-reads the buffer first,
+                // which is what lets a byte that arrived during the wait be
+                // compressed before the deadline is checked again.
+                Ok(false) => {}
+                Err(codec) => {
+                    fail_stream(
+                        &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
+    }
+}
+
+/// Why the writer's idle wait woke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The buffer changed: new plaintext is available.
+    Changed,
+    /// The downlink encoder's idle deadline elapsed with nothing new arriving.
+    Deadline,
+}
+
+/// Reports a mid-stream encoder failure as one request-level `ERROR`.
+///
+/// A zstd failure is local and not retryable by re-sending bytes: the stream is
+/// already truncated, so the honest outcome is an `ERROR` frame rather than a
+/// `RESPONSE_END` that claims the body arrived. Reported as `9001 INTERNAL`
+/// because no upstream or client behaviour caused it.
+async fn fail_stream(
+    writer: &SharedWriter,
+    stats: &Stats,
+    record: &mut RequestRecord,
+    request_id: u64,
+    total: u64,
+    down_wire: u64,
+    error: r9842_codec::Error,
+) {
+    record.err = format!("downlink zstd: {error}");
+    record.down_raw = total;
+    record.down_wire = down_wire;
+    record.ms_total = record.ms_total.max(record.ms_upstream);
+    stats.record(record);
+    let message = truncate_message(&record.err);
+    if let Ok(frame) =
+        ErrorFrame::new(request_id, ErrorCode::from_u16(wirecodes::INTERNAL), message).to_frame()
+    {
+        let _ = writer.write_frame(&frame).await;
     }
 }
 

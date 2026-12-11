@@ -61,7 +61,15 @@ pub struct RequestRecord {
     pub up_wire: u64,
     /// Plaintext response bytes.
     pub down_raw: u64,
-    /// Response bytes actually sent on the wire.
+    /// Response body bytes actually sent on the wire.
+    ///
+    /// The sum of the `RESPONSE_CHUNK` **payload** lengths — the zstd stream
+    /// when the head declared `Zstd`, the plaintext otherwise. Frame headers are
+    /// excluded, so for an uncompressed response this equals `down_raw`.
+    ///
+    /// Set from the writer's own counter, not from `total`: the two differ by
+    /// exactly the compression, and setting both from the plaintext total (as
+    /// before `DOWNLINK_ZSTD` existed) hides the effect of the feature entirely.
     pub down_wire: u64,
     /// Total wall time from request start to response end.
     pub ms_total: u64,

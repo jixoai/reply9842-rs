@@ -633,6 +633,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "r9842-client",
  "r9842-codec",
  "r9842-transport",
  "r9842-wire",

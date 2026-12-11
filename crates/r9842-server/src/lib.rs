@@ -43,6 +43,7 @@
 mod buffer;
 pub mod cli;
 pub mod dictionary;
+mod downlink;
 mod error;
 mod framing;
 pub mod idem;

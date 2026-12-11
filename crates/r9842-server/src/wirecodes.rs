@@ -36,6 +36,13 @@ pub(crate) const UPSTREAM_BAD_RESPONSE: u16 = 2004;
 /// instead of buffering the body, so its stall surfaces here rather than as
 /// unbounded memory growth.
 pub(crate) const DOWNSTREAM_GONE: u16 = 4001;
+/// `9001 INTERNAL`.
+///
+/// Reported when the server's own machinery failed mid-response — today only a
+/// downlink zstd encoder error. Not attributable to upstream or client
+/// behaviour, which is why it gets its own code instead of reusing a
+/// `1011 INTEGRITY_MISMATCH` that would blame the client's bytes.
+pub(crate) const INTERNAL: u16 = 9001;
 
 /// How an upstream exchange failed before a response head was available.
 #[derive(Debug)]
