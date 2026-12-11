@@ -31,7 +31,9 @@ pub(crate) static LOCK_DISCIPLINE: Mutex<()> = Mutex::new(());
 pub(crate) fn lock_discipline_guard() -> MutexGuard<'static, ()> {
     // A poison means an earlier run already failed; recovering keeps one red
     // from cascading into every test that follows it.
-    LOCK_DISCIPLINE.lock().unwrap_or_else(PoisonError::into_inner)
+    LOCK_DISCIPLINE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The 90th-percentile sample, sorting in place.

@@ -31,7 +31,7 @@ use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use common::{constant, pattern, start_upstream, TestCert, UpstreamHandle};
+use common::{TestCert, UpstreamHandle, constant, pattern, start_upstream};
 
 /// A live QUIC-enabled server plus its upstream.
 struct QuicFixture {
@@ -91,7 +91,14 @@ fn quic_dialer(cert: &TestCert) -> QuicDialer {
 
 /// Destructures a fixture into the pieces a test needs, keeping the upstream
 /// handle so its port is released at the end.
-fn split_fixture(fixture: QuicFixture) -> (TestCert, SocketAddr, r9842_server::ServerHandle, UpstreamHandle) {
+fn split_fixture(
+    fixture: QuicFixture,
+) -> (
+    TestCert,
+    SocketAddr,
+    r9842_server::ServerHandle,
+    UpstreamHandle,
+) {
     (fixture.cert, fixture.addr, fixture.server, fixture.upstream)
 }
 
@@ -215,7 +222,10 @@ where
 
         let mut chunks = Vec::new();
         loop {
-            let frame = self.read_frame().await.expect("a response frame must arrive");
+            let frame = self
+                .read_frame()
+                .await
+                .expect("a response frame must arrive");
             match frame.frame_type {
                 FrameType::ResponseChunk => {
                     let chunk =
@@ -253,11 +263,21 @@ async fn quic_round_trip_serves_a_request() {
     let mut client = FrameClient::new(stream);
 
     client.handshake(Feature::NONE).await;
-    let (status, chunks, total) = client.request("/v1/chat", Bytes::from_static(b"hello quic")).await;
+    let (status, chunks, total) = client
+        .request("/v1/chat", Bytes::from_static(b"hello quic"))
+        .await;
     assert_eq!(status, 200, "the fixture upstream answers 200");
     let body: Vec<u8> = chunks.iter().flat_map(|c| c.to_vec()).collect();
-    assert_eq!(body.len() as u64, total, "chunks must account for the total");
-    assert_eq!(body, pattern(4096).to_vec(), "the body must be the upstream's");
+    assert_eq!(
+        body.len() as u64,
+        total,
+        "chunks must account for the total"
+    );
+    assert_eq!(
+        body,
+        pattern(4096).to_vec(),
+        "the body must be the upstream's"
+    );
 
     server.shutdown().await.expect("shutdown must succeed");
     assert_udp_port_released(addr).await;
@@ -382,7 +402,10 @@ async fn serve_quic_session(dialer: &QuicDialer, addr: SocketAddr) -> Result<(),
         auth_token: Bytes::new(),
     };
     client.write_payload(&hello).await;
-    let frame = client.read_frame().await.map_err(|error| format!("read: {error}"))?;
+    let frame = client
+        .read_frame()
+        .await
+        .map_err(|error| format!("read: {error}"))?;
     assert_eq!(frame.frame_type, FrameType::HelloAck, "expected HELLO_ACK");
     Ok(())
 }

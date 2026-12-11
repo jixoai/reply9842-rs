@@ -166,7 +166,8 @@ fn the_encoder_declares_a_content_size_so_the_window_tracks_the_body() {
         let payload = encode_dcz2(&body, &base, level).expect("encode");
         let window = declared_window_bytes(&payload);
         assert_eq!(
-            window, BODY,
+            window,
+            BODY,
             "a {BODY}-byte body at {level:?} must declare a {BODY}-byte window \
              (window log {}); the frame declared {window} bytes. Without a \
              pledged content size zstd writes the level's default 2^23 and \

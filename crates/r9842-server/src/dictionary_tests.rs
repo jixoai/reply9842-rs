@@ -15,7 +15,9 @@ fn temp_dir(tag: &str) -> tempfile::TempDir {
 }
 
 fn body(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|index| seed.wrapping_add(index as u8)).collect()
+    (0..len)
+        .map(|index| seed.wrapping_add(index as u8))
+        .collect()
 }
 
 #[test]
@@ -198,9 +200,15 @@ fn a_truncated_body_is_treated_as_a_miss_and_dropped() {
     let path = dir.path().join(format!("{}.bin", hex(id.as_bytes())));
     std::fs::write(&path, &payload[..1024]).expect("truncate");
 
-    assert!(store.get(&id).is_none(), "a short base cannot decode a delta");
+    assert!(
+        store.get(&id).is_none(),
+        "a short base cannot decode a delta"
+    );
     assert!(store.get(&id).is_none());
-    assert!(store.is_empty(), "the broken entry must be dropped, not retried");
+    assert!(
+        store.is_empty(),
+        "the broken entry must be dropped, not retried"
+    );
 }
 
 /// The invariant that cost the Go server three production incidents: no

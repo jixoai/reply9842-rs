@@ -419,13 +419,21 @@ async fn a_memory_retained_body_within_the_budget_is_resumable() -> Result<(), S
         .send_resume(2, [0x87; 32], 4096, ResumeFlags::NONE)
         .await;
     assert_eq!(
-        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        resumed
+            .read_frame()
+            .await
+            .expect("a frame must arrive")
+            .frame_type,
         FrameType::ResumeInfo,
         "a memory-retained body inside the budget must stay resumable"
     );
     let (chunks, _) = resumed.read_to_end().await;
     let assembled: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
-    assert_eq!(&assembled[..], &expected[4096..], "the tail must be byte-identical");
+    assert_eq!(
+        &assembled[..],
+        &expected[4096..],
+        "the tail must be byte-identical"
+    );
     fixture.shutdown().await;
     Ok(())
 }
@@ -468,7 +476,10 @@ async fn a_memory_retained_body_over_the_budget_answers_delta_miss() -> Result<(
     // delivery. A demoted buffer releases sent chunks, so the body still
     // arrives in full.
     let (_, written) = client.read_to_end().await;
-    assert_eq!(written as usize, BODY, "the body must still reach the client");
+    assert_eq!(
+        written as usize, BODY,
+        "the body must still reach the client"
+    );
     drop(client);
 
     let mut resumed = Client::connect(fixture.addr, &fixture.cert, Feature::RESUME).await;
@@ -476,7 +487,11 @@ async fn a_memory_retained_body_over_the_budget_answers_delta_miss() -> Result<(
         .send_resume(2, [0x88; 32], 1024, ResumeFlags::NONE)
         .await;
     assert_eq!(
-        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        resumed
+            .read_frame()
+            .await
+            .expect("a frame must arrive")
+            .frame_type,
         FrameType::DeltaMiss,
         "a body that outgrew the budget cannot still be retained: answering \
          RESUME_INFO here means the store was never charged for the appended \
@@ -530,7 +545,11 @@ async fn an_expired_memory_only_entry_is_reclaimed_without_traffic() -> Result<(
         .send_resume(2, [0x89; 32], 0, ResumeFlags::NONE)
         .await;
     assert_eq!(
-        resumed.read_frame().await.expect("a frame must arrive").frame_type,
+        resumed
+            .read_frame()
+            .await
+            .expect("a frame must arrive")
+            .frame_type,
         FrameType::DeltaMiss,
         "an entry past its TTL must be gone after a period of silence; \
          answering RESUME_INFO means nothing reclaims expiry while idle"

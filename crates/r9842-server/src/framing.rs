@@ -13,9 +13,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use r9842_wire::{DecodeError, DecodeLimits, EncodeError, Frame};
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::time::timeout;
 
 /// Bytes requested per socket read while waiting for a frame.
@@ -160,7 +158,10 @@ impl FrameReader {
                 // Validate the header before touching the payload: this is the
                 // cheap rejection (`PayloadTooLarge`, bad magic, bad version,
                 // unknown type) from the same function the wire crate exports.
-                match Frame::decode_prefix_with_limits(&self.buffer[..Frame::HEADER_LEN], &self.limits) {
+                match Frame::decode_prefix_with_limits(
+                    &self.buffer[..Frame::HEADER_LEN],
+                    &self.limits,
+                ) {
                     Ok(_) => {}
                     Err(error) if error.is_incomplete() => {}
                     Err(error) => return Err(ReadFrameError::Decode(error)),
@@ -348,10 +349,7 @@ mod tests {
     fn reader_over(bytes: Vec<u8>) -> (FrameReader, tokio::io::DuplexStream) {
         let (client, server) = tokio::io::duplex(bytes.len().max(1));
         let (read_half, _write_half) = split(Box::new(server) as BoxedStream);
-        (
-            FrameReader::new(read_half, DecodeLimits::default()),
-            client,
-        )
+        (FrameReader::new(read_half, DecodeLimits::default()), client)
     }
 
     /// The regression this reclaims for: one large frame must not pin its
@@ -363,8 +361,8 @@ mod tests {
     /// otherwise-idle reservation, four times the whole process target.
     #[tokio::test]
     async fn a_large_frame_does_not_pin_its_capacity() {
-        use tokio::io::AsyncWriteExt as _;
         use r9842_wire::FrameType;
+        use tokio::io::AsyncWriteExt as _;
 
         // 2 MiB payload: well over the reclaim threshold, small enough that
         // this test stays cheap.
@@ -393,8 +391,8 @@ mod tests {
     /// compile or would observe changed bytes.
     #[tokio::test]
     async fn a_zero_copy_payload_outlives_its_reader() {
-        use tokio::io::AsyncWriteExt as _;
         use r9842_wire::FrameType;
+        use tokio::io::AsyncWriteExt as _;
 
         const PAYLOAD: usize = 2 * 1024 * 1024;
         let frame = Frame::new(FrameType::Hello, Bytes::from(vec![0x11; PAYLOAD]));
@@ -407,7 +405,11 @@ mod tests {
         drop(reader);
         drop(client);
 
-        assert_eq!(read.payload.len(), PAYLOAD, "the whole payload must be present");
+        assert_eq!(
+            read.payload.len(),
+            PAYLOAD,
+            "the whole payload must be present"
+        );
         assert!(
             read.payload.iter().all(|byte| *byte == 0x11),
             "the payload must still hold its bytes after the reader is gone"
@@ -421,8 +423,8 @@ mod tests {
     /// `read_frame`, which is what makes pipelining safe.
     #[tokio::test]
     async fn a_pipelined_tail_survives_the_next_frame() {
-        use tokio::io::AsyncWriteExt as _;
         use r9842_wire::FrameType;
+        use tokio::io::AsyncWriteExt as _;
 
         let first = Frame::new(FrameType::Ping, Bytes::from(vec![0x22; 4096]))
             .encode()
@@ -449,8 +451,8 @@ mod tests {
     /// A small frame must not cause a rebuild, because rebuilding on every    /// frame would trade a memory bug for allocator churn.
     #[tokio::test]
     async fn a_small_frame_keeps_the_buffer() {
-        use tokio::io::AsyncWriteExt as _;
         use r9842_wire::FrameType;
+        use tokio::io::AsyncWriteExt as _;
 
         let encoded = Frame::new(FrameType::Ping, Bytes::from_static(b"ping"))
             .encode()

@@ -90,8 +90,13 @@ fn peak_since_reset() -> usize {
 #[tokio::test]
 async fn a_non_retained_response_is_not_accumulated() {
     const BODY: usize = 16 * 1024 * 1024;
-    let fixture = start_fixture(constant(200, common::pattern(BODY)), ServerOptions::default()).await;
-    let mut client = Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
+    let fixture = start_fixture(
+        constant(200, common::pattern(BODY)),
+        ServerOptions::default(),
+    )
+    .await;
+    let mut client =
+        Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
 
     reset_peak();
     client
@@ -135,8 +140,13 @@ async fn a_non_retained_response_is_not_accumulated() {
 #[tokio::test]
 async fn a_retained_response_still_keeps_its_body() {
     const BODY: usize = 2 * 1024 * 1024;
-    let fixture = start_fixture(constant(200, common::pattern(BODY)), ServerOptions::default()).await;
-    let mut client = Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
+    let fixture = start_fixture(
+        constant(200, common::pattern(BODY)),
+        ServerOptions::default(),
+    )
+    .await;
+    let mut client =
+        Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
 
     client
         .send_request(
@@ -154,7 +164,8 @@ async fn a_retained_response_still_keeps_its_body() {
 
     // Reconnect and ask for the tail. The body is well inside the default 8 MiB
     // retention budget, so this must hit.
-    let mut resumed = Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
+    let mut resumed =
+        Client::connect(fixture.addr, &fixture.cert, r9842_wire::Feature::RESUME).await;
     resumed
         .send_resume(2, [0x92; 32], 4096, r9842_wire::ResumeFlags::NONE)
         .await;

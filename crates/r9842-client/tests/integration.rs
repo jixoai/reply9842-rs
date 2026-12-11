@@ -1327,9 +1327,12 @@ async fn replay_on_without_negotiated_replay_does_not_set_the_flag() {
         ..FeaturePolicy::default()
     };
     let sink = Arc::new(CollectSink::default());
-    let handle = Client::start(config_for(server.addr, policy, PathBuf::new(), 0), sink.clone())
-        .await
-        .expect("client starts");
+    let handle = Client::start(
+        config_for(server.addr, policy, PathBuf::new(), 0),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
 
     let response = raw_http(
         handle.local_addr(),
@@ -1370,16 +1373,14 @@ async fn replay_on_without_negotiated_replay_does_not_set_the_flag() {
 /// at all.
 #[tokio::test]
 async fn replay_on_with_negotiated_replay_sets_the_flag() {
-    let server = FakeServer::start_with_features(
-        Feature::RESUME | Feature::IDEMPOTENT_REPLAY,
-        |_| {
+    let server =
+        FakeServer::start_with_features(Feature::RESUME | Feature::IDEMPOTENT_REPLAY, |_| {
             vec![Step::ServeRepeatedly(Response::ok(vec![
                 Bytes::from_static(b"plain"),
             ]))]
-        },
-    )
-    .await
-    .expect("fake server binds");
+        })
+        .await
+        .expect("fake server binds");
     let policy = FeaturePolicy {
         replay: r9842_client::Toggle::On,
         ..FeaturePolicy::default()
@@ -1416,24 +1417,25 @@ async fn replay_on_with_negotiated_replay_sets_the_flag() {
 /// it never offers it back — the switch has to work before the first byte.
 #[tokio::test]
 async fn replay_off_does_not_advertise_the_feature() {
-    let server = FakeServer::start_with_features(
-        Feature::RESUME | Feature::IDEMPOTENT_REPLAY,
-        |_| {
+    let server =
+        FakeServer::start_with_features(Feature::RESUME | Feature::IDEMPOTENT_REPLAY, |_| {
             vec![Step::ServeRepeatedly(Response::ok(vec![
                 Bytes::from_static(b"plain"),
             ]))]
-        },
-    )
-    .await
-    .expect("fake server binds");
+        })
+        .await
+        .expect("fake server binds");
     let policy = FeaturePolicy {
         replay: r9842_client::Toggle::Off,
         ..FeaturePolicy::default()
     };
     let sink = Arc::new(CollectSink::default());
-    let handle = Client::start(config_for(server.addr, policy, PathBuf::new(), 0), sink.clone())
-        .await
-        .expect("client starts");
+    let handle = Client::start(
+        config_for(server.addr, policy, PathBuf::new(), 0),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
 
     let response = raw_http(
         handle.local_addr(),

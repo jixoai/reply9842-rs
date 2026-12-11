@@ -1725,7 +1725,13 @@ async fn stream_frames(sink: FrameSink) {
                         // buffer (and the idem region) stores.
                         if let Err(codec) = downlink.write(&data) {
                             fail_stream(
-                                &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                                &writer,
+                                &stats,
+                                &mut record,
+                                request_id,
+                                total,
+                                down_wire,
+                                codec,
                             )
                             .await;
                             return;
@@ -1805,7 +1811,13 @@ async fn stream_frames(sink: FrameSink) {
                     Ok(None) => {}
                     Err(codec) => {
                         fail_stream(
-                            &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                            &writer,
+                            &stats,
+                            &mut record,
+                            request_id,
+                            total,
+                            down_wire,
+                            codec,
                         )
                         .await;
                         return;
@@ -1891,7 +1903,13 @@ async fn stream_frames(sink: FrameSink) {
                 Ok(false) => {}
                 Err(codec) => {
                     fail_stream(
-                        &writer, &stats, &mut record, request_id, total, down_wire, codec,
+                        &writer,
+                        &stats,
+                        &mut record,
+                        request_id,
+                        total,
+                        down_wire,
+                        codec,
                     )
                     .await;
                     return;
@@ -1931,8 +1949,12 @@ async fn fail_stream(
     record.ms_total = record.ms_total.max(record.ms_upstream);
     stats.record(record);
     let message = truncate_message(&record.err);
-    if let Ok(frame) =
-        ErrorFrame::new(request_id, ErrorCode::from_u16(wirecodes::INTERNAL), message).to_frame()
+    if let Ok(frame) = ErrorFrame::new(
+        request_id,
+        ErrorCode::from_u16(wirecodes::INTERNAL),
+        message,
+    )
+    .to_frame()
     {
         let _ = writer.write_frame(&frame).await;
     }

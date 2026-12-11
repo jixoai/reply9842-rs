@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use r9842_server::{Dictionary, ServerOptions};
-use r9842_wire::{Feature, FrameType, RequestEncoding, RequestFlags};
 use r9842_wire::DecodePayload;
+use r9842_wire::{Feature, FrameType, RequestEncoding, RequestFlags};
 
 use common::{Client, constant, start_fixture, start_fixture_with_dictionary};
 
@@ -104,7 +104,9 @@ impl HeapWatch {
     }
 
     fn allocated(&self) -> usize {
-        ALLOCATED.load(Ordering::SeqCst).saturating_sub(self.baseline)
+        ALLOCATED
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.baseline)
     }
 }
 
@@ -208,8 +210,7 @@ async fn assert_session_survives(client: &mut Client, request_id: u64) {
     let (chunks, total) = client.read_to_end().await;
     let assembled: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
     assert_eq!(
-        assembled,
-        b"ok",
+        assembled, b"ok",
         "the follow-up response body must be intact (total {total})"
     );
 }
@@ -320,12 +321,8 @@ async fn a_dcz2_bomb_is_rejected_with_frame_too_large_and_keeps_the_session() {
     assert!(!dictionary.is_empty(), "the base must be retained");
 
     // 2) The bomb: dcz2 against that base, inflating to 16 MiB.
-    let payload = r9842_codec::encode_dcz2(
-        &bomb(INFLATE),
-        &base,
-        r9842_codec::Level::Fast,
-    )
-    .expect("dcz2 encode");
+    let payload = r9842_codec::encode_dcz2(&bomb(INFLATE), &base, r9842_codec::Level::Fast)
+        .expect("dcz2 encode");
     assert!(
         (payload.len() as u64) < LIMIT,
         "the dcz2 bomb's wire form ({} bytes) must fit the frame limit",
@@ -496,8 +493,8 @@ async fn a_frame_declaring_an_absurd_window_is_rejected_before_allocating() {
     .await;
     let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::NONE).await;
 
-    let valid = r9842_codec::compress(&bomb(PLAINTEXT), r9842_codec::Level::Fast)
-        .expect("zstd encode");
+    let valid =
+        r9842_codec::compress(&bomb(PLAINTEXT), r9842_codec::Level::Fast).expect("zstd encode");
 
     // Rewrite the header so the frame declares an explicit 2^27 window.
     //
@@ -616,8 +613,8 @@ async fn a_delta_declaring_window_log_23_survives_a_small_max_request_bytes() {
     //    because it is a prefix of the base with one edited byte.
     let mut body = base[..48 * 1024].to_vec();
     body[0] = body[0].wrapping_add(1);
-    let payload = r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Best)
-        .expect("dcz2 encode");
+    let payload =
+        r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Best).expect("dcz2 encode");
 
     // 3) Rewrite the frame header to declare exactly log 23.
     //

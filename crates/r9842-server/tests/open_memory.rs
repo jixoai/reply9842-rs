@@ -63,8 +63,7 @@ unsafe impl GlobalAlloc for TrackingAlloc {
         let new = unsafe { System.realloc(ptr, layout, new_size) };
         if !new.is_null() {
             if new_size >= layout.size() {
-                let live = LIVE
-                    .fetch_add(new_size - layout.size(), Ordering::Relaxed)
+                let live = LIVE.fetch_add(new_size - layout.size(), Ordering::Relaxed)
                     + (new_size - layout.size());
                 PEAK.fetch_max(live, Ordering::Relaxed);
             } else {

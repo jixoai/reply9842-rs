@@ -209,7 +209,10 @@ async fn a_rehydrated_tail_is_byte_identical() {
     client
         .send_resume(2, [0x63; 32], from, ResumeFlags::NONE)
         .await;
-    assert_eq!(client.read_frame().await.expect("frame").frame_type, FrameType::ResumeInfo);
+    assert_eq!(
+        client.read_frame().await.expect("frame").frame_type,
+        FrameType::ResumeInfo
+    );
     let (chunks, _) = client.read_to_end().await;
     let assembled: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
     assert_eq!(

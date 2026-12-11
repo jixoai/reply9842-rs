@@ -501,10 +501,7 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let cfg = crate::config::Config::new(
-            "127.0.0.1:0".parse().expect("addr"),
-            "127.0.0.1:1",
-        );
+        let cfg = crate::config::Config::new("127.0.0.1:0".parse().expect("addr"), "127.0.0.1:1");
         let cfg = std::sync::Arc::new(cfg.normalize().expect("normalize"));
         let listener = HttpListener::bind(cfg.listen).await.expect("bind");
         let addr = listener.local_addr();
@@ -535,8 +532,8 @@ mod tests {
             .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await
             .expect("write complete");
-        let read = tokio::time::timeout(Duration::from_millis(500), blocked.read(&mut [0u8; 32]))
-            .await;
+        let read =
+            tokio::time::timeout(Duration::from_millis(500), blocked.read(&mut [0u8; 32])).await;
         assert!(
             read.is_err(),
             "a complete request was served while the cap was full: the cap is not applied"
@@ -546,8 +543,7 @@ mod tests {
         // request is then accepted and answered (with a 5xx from the dead
         // tunnel target, which is still a *response*).
         drop(holder);
-        let read =
-            tokio::time::timeout(Duration::from_secs(5), blocked.read(&mut [0u8; 32])).await;
+        let read = tokio::time::timeout(Duration::from_secs(5), blocked.read(&mut [0u8; 32])).await;
         assert!(
             read.is_ok(),
             "the queued request was never served after the slot freed"

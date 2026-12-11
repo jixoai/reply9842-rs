@@ -45,7 +45,13 @@ async fn a_second_body_compressed_against_the_first_is_served_without_a_miss() {
     let base = body_a();
     let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::DELTA).await;
     client
-        .send_request(1, [0x21; 32], "/v1/chat", Bytes::from(base.clone()), RequestFlags::NONE)
+        .send_request(
+            1,
+            [0x21; 32],
+            "/v1/chat",
+            Bytes::from(base.clone()),
+            RequestFlags::NONE,
+        )
         .await;
     client.read_head().await;
     client.read_to_end().await;
@@ -87,11 +93,13 @@ async fn a_second_body_compressed_against_the_first_is_served_without_a_miss() {
     assert_eq!(head.expect("a head").0, 200);
 
     let (chunks, total) = client.read_to_end().await;
-    let assembled: Bytes = chunks.iter().fold(Vec::new(), |mut acc, chunk| {
-        acc.extend_from_slice(chunk);
-        acc
-    })
-    .into();
+    let assembled: Bytes = chunks
+        .iter()
+        .fold(Vec::new(), |mut acc, chunk| {
+            acc.extend_from_slice(chunk);
+            acc
+        })
+        .into();
     assert_eq!(assembled, Bytes::from_static(b"ok"));
     assert_eq!(total, 2);
 }
@@ -111,7 +119,14 @@ async fn a_delta_against_an_unknown_base_is_answered_with_delta_miss() {
     let base = body_a();
     let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::DELTA).await;
     client
-        .send_delta_request(1, [0x31; 32], "/v1/chat", &body_b(&base), &base, RequestFlags::NONE)
+        .send_delta_request(
+            1,
+            [0x31; 32],
+            "/v1/chat",
+            &body_b(&base),
+            &base,
+            RequestFlags::NONE,
+        )
         .await;
 
     assert_eq!(
@@ -123,18 +138,24 @@ async fn a_delta_against_an_unknown_base_is_answered_with_delta_miss() {
 
 #[tokio::test]
 async fn without_a_dictionary_every_delta_is_a_miss() {
-    let fixture =
-        start_fixture_with_dictionary(
-            constant(200, Bytes::from_static(b"ok")),
-            ServerOptions::default(),
-            None,
-        )
-        .await;
+    let fixture = start_fixture_with_dictionary(
+        constant(200, Bytes::from_static(b"ok")),
+        ServerOptions::default(),
+        None,
+    )
+    .await;
 
     let base = body_a();
     let mut client = Client::connect(fixture.addr, &fixture.cert, Feature::DELTA).await;
     client
-        .send_delta_request(1, [0x41; 32], "/v1/chat", &body_b(&base), &base, RequestFlags::NONE)
+        .send_delta_request(
+            1,
+            [0x41; 32],
+            "/v1/chat",
+            &body_b(&base),
+            &base,
+            RequestFlags::NONE,
+        )
         .await;
 
     assert_eq!(
@@ -165,7 +186,13 @@ async fn a_delta_body_itself_becomes_a_base_for_the_next_request() {
 
     // 1) A in full.
     client
-        .send_request(1, [0x51; 32], "/v1/chat", Bytes::from(base.clone()), RequestFlags::NONE)
+        .send_request(
+            1,
+            [0x51; 32],
+            "/v1/chat",
+            Bytes::from(base.clone()),
+            RequestFlags::NONE,
+        )
         .await;
     client.read_head().await;
     client.read_to_end().await;
@@ -177,7 +204,14 @@ async fn a_delta_body_itself_becomes_a_base_for_the_next_request() {
     // 2) B as a delta against A.
     let delta_body = body_b(&base);
     client
-        .send_delta_request(2, [0x52; 32], "/v1/chat", &delta_body, &base, RequestFlags::NONE)
+        .send_delta_request(
+            2,
+            [0x52; 32],
+            "/v1/chat",
+            &delta_body,
+            &base,
+            RequestFlags::NONE,
+        )
         .await;
     assert_eq!(
         client.read_frame_type_and_head().await.0,
@@ -199,7 +233,14 @@ async fn a_delta_body_itself_becomes_a_base_for_the_next_request() {
 
     let final_body = body_b(&delta_body);
     client
-        .send_delta_request(3, [0x53; 32], "/v1/chat", &final_body, &delta_body, RequestFlags::NONE)
+        .send_delta_request(
+            3,
+            [0x53; 32],
+            "/v1/chat",
+            &final_body,
+            &delta_body,
+            RequestFlags::NONE,
+        )
         .await;
     assert_eq!(
         client.read_frame_type_and_head().await.0,
@@ -213,8 +254,8 @@ async fn a_delta_body_itself_becomes_a_base_for_the_next_request() {
 fn the_test_client_encodes_dcz2() {
     let base = body_a();
     let body = body_b(&base);
-    let payload = r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Default)
-        .expect("encode");
+    let payload =
+        r9842_codec::encode_dcz2(&body, &base, r9842_codec::Level::Default).expect("encode");
     let sha = r9842_codec::peek_dcz2_sha256(&payload).expect("header");
     assert_eq!(sha, r9842_codec::DictSha::hash(&base));
     let decoded = r9842_codec::decode_dcz2(&payload, &base).expect("decode");

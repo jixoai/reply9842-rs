@@ -147,7 +147,13 @@ async fn only_a_replay_declares_the_replay_encoding() {
     let upstream = Upstream::new(200);
     let idem_dir = tempfile::tempdir().expect("idem dir");
     let idem = Arc::new(IdemStore::open(idem_dir.path().to_path_buf(), 8 << 20).expect("idem"));
-    let fixture = fixture(&upstream, body.clone(), ServerOptions::default(), Some(idem)).await;
+    let fixture = fixture(
+        &upstream,
+        body.clone(),
+        ServerOptions::default(),
+        Some(idem),
+    )
+    .await;
 
     let mut client = common::Client::connect(
         fixture.addr,
@@ -191,7 +197,11 @@ async fn only_a_replay_declares_the_replay_encoding() {
         body.to_vec(),
         "the replay carries the stored plaintext, so `Replay` decodes like identity"
     );
-    assert_eq!(upstream.calls(), 1, "the second answer came from the region");
+    assert_eq!(
+        upstream.calls(),
+        1,
+        "the second answer came from the region"
+    );
 
     fixture.server.shutdown().await.expect("shutdown");
 }

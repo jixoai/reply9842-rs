@@ -725,7 +725,10 @@ mod tests {
             body: Bytes::new(),
         };
         let built = build_http_request("magpie.aiweb.xin", request).expect("build");
-        assert_eq!(built.headers().get(hyper::header::HOST).unwrap(), "magpie.aiweb.xin");
+        assert_eq!(
+            built.headers().get(hyper::header::HOST).unwrap(),
+            "magpie.aiweb.xin"
+        );
         assert_eq!(built.headers().get("accept").unwrap(), "*/*");
         assert!(built.headers().get("host").is_some());
         assert_eq!(

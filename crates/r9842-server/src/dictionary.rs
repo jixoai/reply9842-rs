@@ -214,7 +214,11 @@ impl Dictionary {
             };
             // `entries` is append-only except for eviction, so the position
             // must be searched rather than assumed.
-            if let Some(pos) = guard.entries.iter().position(|candidate| candidate.id == *id) {
+            if let Some(pos) = guard
+                .entries
+                .iter()
+                .position(|candidate| candidate.id == *id)
+            {
                 guard.entries.remove(pos);
             }
             guard.used_bytes = guard.used_bytes.saturating_sub(entry.size as u64);
@@ -360,7 +364,11 @@ fn wipe_own_files(dir: &Path) -> io::Result<()> {
 
 /// Re-indexes bodies on disk, newest first, up to the budget.
 /// The index shape produced by a startup rebuild.
-type RebuiltIndex = (Vec<Arc<Entry>>, std::collections::HashMap<BaseId, Arc<Entry>>, u64);
+type RebuiltIndex = (
+    Vec<Arc<Entry>>,
+    std::collections::HashMap<BaseId, Arc<Entry>>,
+    u64,
+);
 
 fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<RebuiltIndex> {
     let mut bodies = Vec::new();
@@ -384,7 +392,13 @@ fn rebuild_index(dir: &Path, budget_bytes: u64) -> io::Result<RebuiltIndex> {
     // Newest first; ties fall back to the name so a rebuild is deterministic.
     // `modified()` is `Result`, so map to `Option` (an unreadable mtime sorts
     // last) instead of moving the `Result` out of the tuple.
-    bodies.sort_by(|a, b| b.3.as_ref().ok().cmp(&a.3.as_ref().ok()).reverse().then_with(|| a.1.cmp(&b.1)));
+    bodies.sort_by(|a, b| {
+        b.3.as_ref()
+            .ok()
+            .cmp(&a.3.as_ref().ok())
+            .reverse()
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let mut entries = Vec::new();
     let mut by_id = std::collections::HashMap::new();

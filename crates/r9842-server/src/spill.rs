@@ -508,11 +508,7 @@ mod tests {
         const N: u64 = 7;
         let store = std::sync::Arc::new(Store::default());
         let buffer = std::sync::Arc::new(BufferState::new());
-        let retain = Retain::new(
-            std::sync::Arc::clone(&store),
-            None,
-            [0x5a; 32],
-        );
+        let retain = Retain::new(std::sync::Arc::clone(&store), None, [0x5a; 32]);
         assert!(retain.spill().is_none(), "this is the memory-only mode");
         let retained = std::sync::Arc::new(crate::buffer::Retained::new(
             std::sync::Arc::clone(&buffer),

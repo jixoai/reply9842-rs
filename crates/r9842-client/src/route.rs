@@ -193,8 +193,7 @@ impl RouteHealth {
     fn new(cfg: &RouteConfig) -> Self {
         Self {
             prior_overhead_ms: DEFAULT_FIXED_MS,
-            prior_bandwidth: (DEFAULT_BANDWIDTH * cfg.weight)
-                .clamp(MIN_BANDWIDTH, MAX_BANDWIDTH),
+            prior_bandwidth: (DEFAULT_BANDWIDTH * cfg.weight).clamp(MIN_BANDWIDTH, MAX_BANDWIDTH),
             samples: VecDeque::with_capacity(MAX_SAMPLES),
             fit: None,
             failures: 0,
@@ -391,7 +390,6 @@ fn clamp_bandwidth(value: f64) -> f64 {
     }
     value.clamp(MIN_BANDWIDTH, MAX_BANDWIDTH)
 }
-
 
 /// Where a route's estimate came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,11 +880,7 @@ mod tests {
     /// A fit fixture: `per_kb` ms per KB plus `overhead` ms, at several
     /// sizes, through the same `observe_success` the pipeline calls.
     fn observe(policy: &RoutePolicy, index: usize, bytes: u64, ms: f64) -> u64 {
-        policy.observe_success(
-            index,
-            bytes,
-            Duration::from_secs_f64(ms / 1000.0),
-        );
+        policy.observe_success(index, bytes, Duration::from_secs_f64(ms / 1000.0));
         bytes
     }
 
@@ -950,7 +944,10 @@ mod tests {
             observe(&policy, 0, kb * 1024, 10.0 + kb as f64);
         }
         let fast = policy.snapshots()[0].est_1mb_ms.expect("fit 2");
-        assert!(fast > slow, "1 MB estimate did not follow: {slow} -> {fast}");
+        assert!(
+            fast > slow,
+            "1 MB estimate did not follow: {slow} -> {fast}"
+        );
         assert_eq!(policy.snapshots()[0].samples, MAX_SAMPLES.min(6));
     }
 
@@ -1009,7 +1006,10 @@ mod tests {
         policy.observe_success(0, 0, Duration::from_millis(1));
         assert!(policy.is_proven(0));
         let snapshot = &policy.snapshots()[0];
-        assert_eq!(snapshot.samples, 0, "no timing can be fitted from zero bytes");
+        assert_eq!(
+            snapshot.samples, 0,
+            "no timing can be fitted from zero bytes"
+        );
         assert_eq!(snapshot.est_1mb_ms, None);
         // It is still a success for the rate, as the Go model counts it.
         assert_eq!(snapshot.success, 1);
@@ -1027,7 +1027,11 @@ mod tests {
         assert_eq!(snapshots[1].id, "b");
         assert_eq!(snapshots[0].failure, 2);
         assert_eq!(snapshots[0].success, 0);
-        assert_eq!(snapshots[0].rate, Some(0.0), "tried and failed is 0%, not unknown");
+        assert_eq!(
+            snapshots[0].rate,
+            Some(0.0),
+            "tried and failed is 0%, not unknown"
+        );
         assert_eq!(snapshots[0].consecutive_failures, 2);
         assert_eq!(snapshots[1].failure, 0);
         assert_eq!(snapshots[1].success, 1);

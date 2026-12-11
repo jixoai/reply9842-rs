@@ -990,7 +990,10 @@ mod tests {
             );
             (inner.chunks.len() * WINDOW, inner.total)
         };
-        assert_eq!(PAYLOAD, 64_635, "the frame arithmetic is the measured shape");
+        assert_eq!(
+            PAYLOAD, 64_635,
+            "the frame arithmetic is the measured shape"
+        );
         assert_eq!(
             legacy_payload as usize, PAYLOAD,
             "the legacy payload itself is exact"
@@ -1068,11 +1071,7 @@ mod tests {
 
         let store = std::sync::Arc::new(Store::default());
         let buffer = std::sync::Arc::new(BufferState::new());
-        let retain = crate::spill::Retain::new(
-            std::sync::Arc::clone(&store),
-            None,
-            [0x7b; 32],
-        );
+        let retain = crate::spill::Retain::new(std::sync::Arc::clone(&store), None, [0x7b; 32]);
         assert!(retain.spill().is_none(), "this is the memory-only mode");
         store.insert(
             [0x7b; 32],
@@ -1133,7 +1132,8 @@ mod tests {
             "a 64 KiB body must fit the default budget"
         );
         assert_eq!(
-            buffer.lock().total, PAYLOAD,
+            buffer.lock().total,
+            PAYLOAD,
             "the wire byte count must stay the payload, independent of accounting"
         );
     }
