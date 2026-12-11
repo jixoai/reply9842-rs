@@ -1310,7 +1310,7 @@ async fn downlink_on_without_negotiated_downlink_does_not_ask_for_compression() 
 ///
 /// A server that does not offer `IDEMPOTENT_REPLAY` answers a request carrying
 /// that flag with `1003 UNSUPPORTED_FEATURE` and **rejects it outright** — the
-/// request does not degrade, it fails. So `replay = Auto` (the default) on a
+/// request does not degrade, it fails. So `replay = On` (the default) on a
 /// deployment without the plugin must produce exactly the traffic of a client
 /// that never heard of replay.
 #[tokio::test]
@@ -1323,7 +1323,7 @@ async fn replay_on_without_negotiated_replay_does_not_set_the_flag() {
     .await
     .expect("fake server binds");
     let policy = FeaturePolicy {
-        replay: r9842_client::FeatureSwitch::Auto,
+        replay: r9842_client::Toggle::On,
         ..FeaturePolicy::default()
     };
     let sink = Arc::new(CollectSink::default());
@@ -1381,7 +1381,7 @@ async fn replay_on_with_negotiated_replay_sets_the_flag() {
     .await
     .expect("fake server binds");
     let policy = FeaturePolicy {
-        replay: r9842_client::FeatureSwitch::Auto,
+        replay: r9842_client::Toggle::On,
         ..FeaturePolicy::default()
     };
     let handle = Client::start(
@@ -1427,7 +1427,7 @@ async fn replay_off_does_not_advertise_the_feature() {
     .await
     .expect("fake server binds");
     let policy = FeaturePolicy {
-        replay: r9842_client::FeatureSwitch::Off,
+        replay: r9842_client::Toggle::Off,
         ..FeaturePolicy::default()
     };
     let sink = Arc::new(CollectSink::default());

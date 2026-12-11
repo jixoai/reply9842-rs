@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 /// Transport kind used when dialing a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportKind {
@@ -35,37 +37,44 @@ impl fmt::Display for TransportKind {
     }
 }
 
-/// Per-layer runtime switch (`off | auto | on`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FeatureSwitch {
+/// Per-layer runtime switch (`off | on`).
+///
+/// Phase 1's three-position `FeatureSwitch` is gone: `auto` promised a traffic
+/// classifier that never shipped, and the two features it governed have
+/// opposite defaults, so an `auto` that meant "off" for downlink and "on" for
+/// replay was a trap. A layer is now either off or on, explicitly.
+///
+/// Old configuration files are the one exception: [`FeaturePolicy`]'s field
+/// deserializers still accept `"auto"` for one release and map it to the old
+/// effective value. The CLI does **not** accept it (see `r9842-cli`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Toggle {
     /// Never enable the layer.
     #[default]
     Off,
-    /// Enable per request when the traffic looks like AI/SSE.
-    Auto,
     /// Always enable the layer.
     On,
 }
 
-impl FeatureSwitch {
-    /// Whether the layer is enabled at all (either fixed or by classifier).
+impl Toggle {
+    /// Whether the layer is enabled.
     #[must_use]
     pub const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Off)
+        matches!(self, Self::On)
     }
 
-    /// Lower-case name used in diagnostics.
+    /// Lower-case name used in diagnostics and configuration files.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Auto => "auto",
             Self::On => "on",
         }
     }
 }
 
-impl fmt::Display for FeatureSwitch {
+impl fmt::Display for Toggle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -73,37 +82,115 @@ impl fmt::Display for FeatureSwitch {
 
 /// Feature policy for the optional AI-SSE layers.
 ///
-/// Every layer has three positions:
+/// Every layer has exactly two positions:
 ///
 /// - `Off` bypasses the layer completely: no history lookup, no dictionary,
 ///   no compression request, nothing added to the tunnel stream;
-/// - `On` enables the layer unconditionally;
-/// - `Auto` is the Phase 1 pass-through for `delta`/`downlink-zstd`: the
-///   traffic classifier has not landed yet, so `Auto` currently behaves like
-///   `Off` for those two layers and like `On` for `resume`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// - `On` enables the layer unconditionally.
+///
+/// Defaults are per layer rather than global: `replay` is `On` (on by default,
+/// switchable off), while `delta`, `downlink_zstd` and the library-level
+/// `resume` default to `Off`. The CLI passes `resume = On` explicitly so its
+/// pre-collapse behaviour is preserved.
+///
+/// # Configuration-file migration
+///
+/// `FeaturePolicy` is the shape a host's configuration file deserializes into.
+/// Files written before the `FeatureSwitch` collapse may contain `"auto"`; the
+/// field deserializers below map it to the value that spelling actually
+/// produced (`downlink_zstd`/`delta`: `Off`, `replay`/`resume`: `On`). Unknown
+/// values such as `"yes"` are still errors. This shim exists for configuration
+/// files only — the CLI rejects `auto` outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeaturePolicy {
     /// Delta request encoding (dcz2).
-    pub delta: FeatureSwitch,
+    #[serde(default = "toggle_off", deserialize_with = "deserialize_auto_as_off")]
+    pub delta: Toggle,
     /// Response compression (downlink zstd).
-    pub downlink_zstd: FeatureSwitch,
+    #[serde(default = "toggle_off", deserialize_with = "deserialize_auto_as_off")]
+    pub downlink_zstd: Toggle,
     /// Response retention plus `RESUME` orchestration.
-    pub resume: FeatureSwitch,
+    ///
+    /// A configuration file that says `"auto"` keeps the old effective value
+    /// (`On`); an absent field takes the library default (`Off`).
+    #[serde(default = "toggle_off", deserialize_with = "deserialize_auto_as_on")]
+    pub resume: Toggle,
     /// Idempotent replay: may the server answer a repeated request from the
     /// idempotency region instead of contacting the upstream?
     ///
     /// A plugin, not a layer: it changes no byte of the traffic, it only lets
-    /// the server skip a call. Off is therefore fully equivalent to the
+    /// the server skip a call. `Off` is therefore fully equivalent to the
     /// previous behaviour — the client simply does not set the request flag,
     /// and the server has nothing to serve.
     ///
-    /// `Auto` behaves like `On` here, and unlike `delta`/`downlink` it cannot
-    /// depend on the traffic classifier: whether a request is a *repeat* is
-    /// only knowable with a key the classifier already computed, and a
-    /// replay-only-on-some-requests policy would make hit rates depend on a
-    /// heuristic. The Owner's requirement is "on by default, switchable", which
-    /// this is.
-    pub replay: FeatureSwitch,
+    /// Default `On`: "on by default, switchable" is the Owner's requirement.
+    #[serde(default = "toggle_on", deserialize_with = "deserialize_auto_as_on")]
+    pub replay: Toggle,
+}
+
+/// Serde default for a field whose absent value is `Off`.
+fn toggle_off() -> Toggle {
+    Toggle::Off
+}
+
+/// Serde default for a field whose absent value is `On`.
+fn toggle_on() -> Toggle {
+    Toggle::On
+}
+
+/// One-shot configuration-file migration: the old `delta`/`downlink` spelling
+/// `"auto"` behaved like `Off`.
+fn deserialize_auto_as_off<'de, D>(deserializer: D) -> Result<Toggle, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_toggle_migrating_auto(deserializer, Toggle::Off)
+}
+
+/// One-shot configuration-file migration: the old `resume`/`replay` spelling
+/// `"auto"` behaved like `On`.
+fn deserialize_auto_as_on<'de, D>(deserializer: D) -> Result<Toggle, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_toggle_migrating_auto(deserializer, Toggle::On)
+}
+
+/// Shared body of the two migration shims.
+///
+/// TODO(#18): delete this shim and the `deserialize_with` attributes once no
+/// configuration file written before the collapse can still be loaded.
+fn deserialize_toggle_migrating_auto<'de, D>(
+    deserializer: D,
+    auto: Toggle,
+) -> Result<Toggle, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(Toggle::Off),
+        "on" => Ok(Toggle::On),
+        // Legacy configuration files only: `auto` is gone from the type and
+        // rejected by the CLI, but a file must keep loading with the value it
+        // always actually produced.
+        "auto" => Ok(auto),
+        _ => Err(serde::de::Error::custom(format!(
+            "invalid switch {raw:?}: expected \"off\" or \"on\" \
+             (\"auto\" was removed; downlink defaults to off, replay to on)"
+        ))),
+    }
+}
+
+impl Default for FeaturePolicy {
+    fn default() -> Self {
+        Self {
+            delta: Toggle::Off,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::Off,
+            replay: Toggle::On,
+        }
+    }
 }
 
 impl FeaturePolicy {
@@ -111,10 +198,10 @@ impl FeaturePolicy {
     #[must_use]
     pub const fn plain() -> Self {
         Self {
-            delta: FeatureSwitch::Off,
-            downlink_zstd: FeatureSwitch::Off,
-            resume: FeatureSwitch::Off,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::Off,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::Off,
+            replay: Toggle::Off,
         }
     }
 
@@ -122,10 +209,10 @@ impl FeaturePolicy {
     #[must_use]
     pub const fn resume_only() -> Self {
         Self {
-            delta: FeatureSwitch::Off,
-            downlink_zstd: FeatureSwitch::Off,
-            resume: FeatureSwitch::On,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::Off,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::On,
+            replay: Toggle::Off,
         }
     }
 
@@ -133,10 +220,10 @@ impl FeaturePolicy {
     #[must_use]
     pub const fn delta_only() -> Self {
         Self {
-            delta: FeatureSwitch::On,
-            downlink_zstd: FeatureSwitch::Off,
-            resume: FeatureSwitch::Off,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::On,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::Off,
+            replay: Toggle::Off,
         }
     }
 
@@ -144,35 +231,33 @@ impl FeaturePolicy {
     #[must_use]
     pub const fn downlink_only() -> Self {
         Self {
-            delta: FeatureSwitch::Off,
-            downlink_zstd: FeatureSwitch::On,
-            resume: FeatureSwitch::Off,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::Off,
+            downlink_zstd: Toggle::On,
+            resume: Toggle::Off,
+            replay: Toggle::Off,
         }
     }
 
     /// Whether the delta layer is active for this request.
     #[must_use]
     pub const fn delta_active(&self) -> bool {
-        matches!(self.delta, FeatureSwitch::On)
+        matches!(self.delta, Toggle::On)
     }
 
     /// Whether the downlink zstd layer is active for this request.
     #[must_use]
     pub const fn downlink_active(&self) -> bool {
-        matches!(self.downlink_zstd, FeatureSwitch::On)
+        matches!(self.downlink_zstd, Toggle::On)
     }
 
     /// Whether idempotent replay is active for this request.
     ///
-    /// `Auto` counts as active: the layer has no traffic classifier, and asking
-    /// for it costs nothing when the server cannot serve a repeat (the request
-    /// simply goes to the upstream). `Off` is the only position that suppresses
-    /// the request flag entirely, which is what makes "off" byte-identical to
-    /// the behaviour before the plugin existed.
+    /// `Off` is the only position that suppresses the request flag entirely,
+    /// which is what makes "off" byte-identical to the behaviour before the
+    /// plugin existed. `On` is the default.
     #[must_use]
     pub const fn replay_active(&self) -> bool {
-        !matches!(self.replay, FeatureSwitch::Off)
+        matches!(self.replay, Toggle::On)
     }
 
     /// Validates the policy against what the binary can honour.
@@ -770,5 +855,101 @@ mod tests {
                 "input {text}"
             );
         }
+    }
+
+    // ---- Toggle / FeaturePolicy: defaults and configuration-file migration ----
+
+    #[test]
+    fn toggle_serializes_as_off_and_on() {
+        assert_eq!(serde_json::to_string(&Toggle::Off).unwrap(), "\"off\"");
+        assert_eq!(serde_json::to_string(&Toggle::On).unwrap(), "\"on\"");
+        assert_eq!(
+            serde_json::from_str::<Toggle>("\"on\"").unwrap(),
+            Toggle::On
+        );
+        assert_eq!(
+            serde_json::from_str::<Toggle>("\"off\"").unwrap(),
+            Toggle::Off
+        );
+        // `auto` is gone from the type; only `FeaturePolicy`'s field shims
+        // below still understand it.
+        assert!(serde_json::from_str::<Toggle>("\"auto\"").is_err());
+    }
+
+    #[test]
+    fn feature_policy_defaults_match_the_issue_18_ruling() {
+        let policy = FeaturePolicy::default();
+        assert_eq!(policy.delta, Toggle::Off);
+        assert_eq!(policy.downlink_zstd, Toggle::Off);
+        assert_eq!(policy.resume, Toggle::Off);
+        assert_eq!(policy.replay, Toggle::On);
+        assert!(!policy.downlink_active(), "downlink defaults to off");
+        assert!(policy.replay_active(), "replay defaults to on");
+    }
+
+    #[test]
+    fn feature_policy_serializes_only_off_and_on() {
+        let json = serde_json::to_string(&FeaturePolicy::default()).expect("serializes");
+        assert_eq!(
+            json,
+            r#"{"delta":"off","downlink_zstd":"off","resume":"off","replay":"on"}"#
+        );
+    }
+
+    /// A configuration file written before issue #18 still says `"auto"`.
+    /// Downlink's `auto` never compressed, so it migrates to `Off`; replay's
+    /// `auto` was on, so it migrates to `On`.
+    #[test]
+    fn config_file_auto_migrates_each_layer_to_its_old_effective_value() {
+        let file: FeaturePolicy = serde_json::from_str(
+            r#"{"delta":"auto","downlink_zstd":"auto","resume":"auto","replay":"auto"}"#,
+        )
+        .expect("the old spelling must still load");
+        assert_eq!(file.delta, Toggle::Off);
+        assert_eq!(file.downlink_zstd, Toggle::Off);
+        assert_eq!(file.resume, Toggle::On);
+        assert_eq!(file.replay, Toggle::On);
+        assert!(!file.downlink_active());
+        assert!(file.replay_active());
+    }
+
+    /// The two directions are pinned independently: one field's migration must
+    /// not be an accident of the other field's default.
+    #[test]
+    fn config_file_auto_migrates_downlink_and_replay_in_opposite_directions() {
+        let downlink: FeaturePolicy =
+            serde_json::from_str(r#"{"downlink_zstd":"auto","replay":"off"}"#)
+                .expect("downlink auto loads");
+        assert_eq!(downlink.downlink_zstd, Toggle::Off);
+        assert_eq!(downlink.replay, Toggle::Off);
+
+        let replay: FeaturePolicy =
+            serde_json::from_str(r#"{"downlink_zstd":"off","replay":"auto"}"#)
+                .expect("replay auto loads");
+        assert_eq!(replay.downlink_zstd, Toggle::Off);
+        assert_eq!(replay.replay, Toggle::On);
+    }
+
+    /// Missing fields take each layer's default: downlink off, replay on.
+    #[test]
+    fn config_file_absent_fields_take_their_layer_defaults() {
+        let policy: FeaturePolicy = serde_json::from_str("{}").expect("an empty file loads");
+        assert_eq!(policy.delta, Toggle::Off);
+        assert_eq!(policy.downlink_zstd, Toggle::Off);
+        assert_eq!(policy.resume, Toggle::Off);
+        assert_eq!(policy.replay, Toggle::On);
+    }
+
+    /// `auto` is the only accepted legacy spelling; every other unknown value
+    /// is still an error that names the valid choices.
+    #[test]
+    fn config_file_unknown_switch_value_is_an_error() {
+        let error = serde_json::from_str::<FeaturePolicy>(r#"{"downlink_zstd":"yes"}"#)
+            .expect_err("an unknown value must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("\"yes\""), "{message}");
+        assert!(message.contains("\"off\""), "{message}");
+        assert!(message.contains("\"on\""), "{message}");
+        assert!(message.contains("auto"), "{message}");
     }
 }

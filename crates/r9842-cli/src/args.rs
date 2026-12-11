@@ -8,7 +8,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use r9842_client::{Config, FeaturePolicy, FeatureSwitch, RouteConfig, RouteTarget, TransportKind};
+use r9842_client::{Config, FeaturePolicy, RouteConfig, RouteTarget, Toggle, TransportKind};
 
 /// Environment variable used to derive the default history directory.
 const HOME_VAR: &str = "HOME";
@@ -47,11 +47,14 @@ Flags:
                        tunnel server and cuts the TLS handshake mid-way.
   -history-dir DIR     delta base history directory (default ~/.r9842-rs/history)
   -history-mb N        history budget in MiB (default 64)
-  -delta MODE          off | auto | on (default auto)
-  -resume MODE         off | auto | on (default auto)
-  -downlink MODE       off | auto | on (default auto)
-  -replay MODE         off | auto | on (default auto = on): let the server
-                       answer a repeated request from its idempotency region
+  -delta MODE          off | on (default off)
+  -resume MODE         off | on (default on)
+  -downlink MODE       off | on (default off)
+  -replay MODE         off | on (default on): let the server answer a repeated
+                       request from its idempotency region
+  -no-replay           alias for -replay off
+                       (the old `auto` value was removed: downlink defaults
+                       off, replay defaults on; write on/off explicitly)
   -log PATH            write JSONL events here (default stdout)
   -version             print version and exit
   -h, --help           print this help and exit
@@ -96,20 +99,19 @@ pub struct Args {
     pub history_dir: PathBuf,
     /// History budget in MiB.
     pub history_mb: u64,
-    /// Delta switch (`off | auto | on`).
-    pub delta: FeatureSwitch,
-    /// Resume switch (`off | auto | on`).
-    pub resume: FeatureSwitch,
-    /// Downlink zstd switch (`off | auto | on`).
-    pub downlink: FeatureSwitch,
-    /// Idempotent-replay switch (`off | auto | on`, default `auto` = on).
+    /// Delta switch (`off | on`, default `off`).
+    pub delta: Toggle,
+    /// Resume switch (`off | on`, default `on`).
+    pub resume: Toggle,
+    /// Downlink zstd switch (`off | on`, default `off`).
+    pub downlink: Toggle,
+    /// Idempotent-replay switch (`off | on`, default `on`).
     ///
     /// Separate from `resume` on purpose: replay is a **plugin** with its own
     /// risk profile (it may serve a response the caller would have preferred to
     /// regenerate), so it must be switchable without losing retention or
-    /// compression. `auto` counts as on — see
-    /// [`r9842_client::FeaturePolicy::replay_active`].
-    pub replay: FeatureSwitch,
+    /// compression. `-no-replay` remains an alias for `-replay off`.
+    pub replay: Toggle,
     /// JSONL event log path; `None` writes to stdout.
     pub log: Option<PathBuf>,
 }
@@ -125,10 +127,10 @@ impl Default for Args {
             local_addr: String::new(),
             history_dir: default_history_dir(),
             history_mb: DEFAULT_HISTORY_MB,
-            delta: FeatureSwitch::Auto,
-            resume: FeatureSwitch::Auto,
-            downlink: FeatureSwitch::Auto,
-            replay: FeatureSwitch::Auto,
+            delta: Toggle::Off,
+            resume: Toggle::On,
+            downlink: Toggle::Off,
+            replay: Toggle::On,
             log: None,
         }
     }
@@ -235,6 +237,10 @@ where
     }
 
     let mut args = Args::default();
+    // Kept apart from `args.replay` so `-replay on` can be distinguished from
+    // the default when checking it against the `-no-replay` alias.
+    let mut replay_explicit: Option<Toggle> = None;
+    let mut no_replay = false;
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].clone();
@@ -298,6 +304,16 @@ where
             "replay" => {
                 let value = take_value(name, inline, &tokens, &mut index)?;
                 args.replay = parse_switch(name, &value)?;
+                replay_explicit = Some(args.replay);
+            }
+            // `-no-replay` predates the two-state collapse (DEPLOY.md and the
+            // server's own CLI still speak it); it is exactly `-replay off`.
+            // A bare flag means off; `=false` is the inverse, mirroring the
+            // other booleans. It never consumes the next token.
+            "no-replay" => {
+                let off = bool_value(name, inline)?;
+                args.replay = if off { Toggle::Off } else { Toggle::On };
+                no_replay = off;
             }
             "log" => {
                 args.log = Some(PathBuf::from(take_value(
@@ -308,6 +324,11 @@ where
                 return Err(ArgError::new(format!("unknown flag `{token}`")));
             }
         }
+    }
+    if no_replay && replay_explicit == Some(Toggle::On) {
+        return Err(ArgError::new(
+            "-replay on conflicts with -no-replay: -no-replay is an alias for -replay off",
+        ));
     }
     if args.server.is_empty() {
         return Err(ArgError::new("missing required flag -server host:port"));
@@ -390,15 +411,39 @@ fn parse_transport(value: &str) -> Result<TransportKind, ArgError> {
     }
 }
 
-/// Parses a feature switch (`off | auto | on`).
-fn parse_switch(name: &str, value: &str) -> Result<FeatureSwitch, ArgError> {
+/// Parses a feature switch (`off | on`).
+///
+/// `auto` was removed in #18 and is rejected explicitly. Silently mapping it
+/// would preserve the exact ambiguity the collapse exists to remove: it meant
+/// "off" for downlink and "on" for replay. Configuration files are the only
+/// place the old spelling is still accepted (see
+/// [`r9842_client::FeaturePolicy`]'s deserializer).
+fn parse_switch(name: &str, value: &str) -> Result<Toggle, ArgError> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "off" => Ok(FeatureSwitch::Off),
-        "auto" => Ok(FeatureSwitch::Auto),
-        "on" => Ok(FeatureSwitch::On),
+        "off" => Ok(Toggle::Off),
+        "on" => Ok(Toggle::On),
+        "auto" => Err(ArgError::new(auto_removed(name))),
         _ => Err(ArgError::new(format!(
-            "invalid value `{value}` for -{name}: expected off, auto or on"
+            "invalid value `{value}` for -{name}: expected off or on"
         ))),
+    }
+}
+
+/// The hard error for `-delta`/`-resume`/`-downlink`/`-replay auto`.
+fn auto_removed(name: &str) -> String {
+    match name {
+        // The two headline features get one message with both defaults: the
+        // whole point of the collapse is that `auto` no longer has one meaning.
+        "downlink" | "replay" => format!(
+            "invalid value `auto` for -{name}: auto 已移除：下行默认 off，重放默认 on，\
+             请显式写 on/off"
+        ),
+        "resume" => format!(
+            "invalid value `auto` for -{name}: auto 已移除，resume 默认 on，请显式写 on/off"
+        ),
+        _ => format!(
+            "invalid value `auto` for -{name}: auto 已移除，delta 默认 off，请显式写 on/off"
+        ),
     }
 }
 
@@ -462,9 +507,10 @@ mod tests {
         let args = run_args(&["-server", "127.0.0.1:28443"]);
         assert_eq!(args.listen, SocketAddr::from(([127, 0, 0, 1], 18899)));
         assert_eq!(args.transport, TransportKind::Tcp);
-        assert_eq!(args.delta, FeatureSwitch::Auto);
-        assert_eq!(args.resume, FeatureSwitch::Auto);
-        assert_eq!(args.downlink, FeatureSwitch::Auto);
+        assert_eq!(args.delta, Toggle::Off);
+        assert_eq!(args.resume, Toggle::On);
+        assert_eq!(args.downlink, Toggle::Off);
+        assert_eq!(args.replay, Toggle::On);
         assert_eq!(args.history_mb, DEFAULT_HISTORY_MB);
         assert!(!args.insecure);
         assert!(args.server_name.is_none());
@@ -504,6 +550,74 @@ mod tests {
             ),
             "bad boolean must be a usage error"
         );
+    }
+
+    /// `auto` is gone; every feature flag rejects it with the migration hint
+    /// instead of guessing which default the user meant.
+    #[test]
+    fn auto_is_a_hard_error_with_the_two_state_hint() {
+        for flag in ["-delta", "-resume", "-downlink", "-replay"] {
+            let error = parse_vec(&["-server", "a:1", flag, "auto"]).expect_err("auto must fail");
+            let message = error.message();
+            assert!(
+                message.contains("auto 已移除"),
+                "{flag}: message must say auto was removed: {message}"
+            );
+            assert!(
+                message.contains("on/off"),
+                "{flag}: message must say what to write instead: {message}"
+            );
+        }
+
+        let downlink = parse_vec(&["-server", "a:1", "-downlink", "auto"])
+            .expect_err("downlink auto must fail");
+        assert!(downlink.message().contains("下行默认 off"));
+        assert!(downlink.message().contains("重放默认 on"));
+
+        let replay =
+            parse_vec(&["-server", "a:1", "-replay", "auto"]).expect_err("replay auto must fail");
+        assert!(replay.message().contains("下行默认 off"));
+        assert!(replay.message().contains("重放默认 on"));
+    }
+
+    #[test]
+    fn no_replay_is_an_alias_for_replay_off() {
+        for args in [
+            run_args(&["-server", "a:1", "-no-replay"]),
+            run_args(&["-server", "a:1", "-no-replay=true"]),
+        ] {
+            assert_eq!(args.replay, Toggle::Off);
+            assert_eq!(args.config().features.replay, Toggle::Off);
+        }
+        // `=false` is the inverse, like every other boolean.
+        assert_eq!(
+            run_args(&["-server", "a:1", "-no-replay=false"]).replay,
+            Toggle::On
+        );
+    }
+
+    #[test]
+    fn replay_on_conflicts_with_no_replay_in_either_order() {
+        for args in [
+            ["-server", "a:1", "-replay", "on", "-no-replay"],
+            ["-server", "a:1", "-no-replay", "-replay", "on"],
+        ] {
+            let error = parse_vec(&args).expect_err("a contradictory pair must fail");
+            assert!(
+                error.message().contains("conflict"),
+                "message should name the conflict: {}",
+                error.message()
+            );
+            assert!(
+                error.message().contains("-no-replay") && error.message().contains("-replay"),
+                "{}",
+                error.message()
+            );
+        }
+
+        // The same value twice is not a conflict.
+        let args = run_args(&["-server", "a:1", "-replay", "off", "-no-replay"]);
+        assert_eq!(args.replay, Toggle::Off);
     }
 
     #[test]
@@ -590,13 +704,13 @@ mod tests {
         assert_eq!(config.transport, TransportKind::Quic);
         assert_eq!(config.history_dir, PathBuf::from("/tmp/cli-history"));
         assert_eq!(config.history_bytes, 8 * MIB);
-        assert_eq!(config.features.delta, FeatureSwitch::On);
-        assert_eq!(config.features.resume, FeatureSwitch::Off);
-        assert_eq!(config.features.downlink_zstd, FeatureSwitch::On);
+        assert_eq!(config.features.delta, Toggle::On);
+        assert_eq!(config.features.resume, Toggle::Off);
+        assert_eq!(config.features.downlink_zstd, Toggle::On);
         // The plugin's switch is independent of the other three: turning it
         // off here must not disturb any compression layer.
-        assert_eq!(config.features.replay, FeatureSwitch::Off);
-        assert_eq!(config.features.delta, FeatureSwitch::On);
+        assert_eq!(config.features.replay, Toggle::Off);
+        assert_eq!(config.features.delta, Toggle::On);
         assert_eq!(config.routes.len(), 1);
         let route = config.routes.first().expect("one route");
         assert_eq!(route.id, DEFAULT_ROUTE_ID);

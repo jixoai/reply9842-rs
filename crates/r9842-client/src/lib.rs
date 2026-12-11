@@ -14,9 +14,8 @@
 //! bodies as dcz2 against a base picked from [`r9842_history::DiskHistory`];
 //! `downlink-zstd` asks the server to compress and lets
 //! [`r9842_session::Session`] decode it; `resume` drives retention and resend.
-//! `Off` bypasses a layer completely. `Auto` is the Phase 1 pass-through: the
-//! traffic classifier has not landed, so `Auto` behaves like `Off` for the two
-//! data layers.
+//! Each layer is either `Off` (bypass it completely) or `On` (always enable
+//! it); the old `Auto` position was removed in #18.
 //!
 //! # Runtime ownership
 //!
@@ -52,7 +51,7 @@ pub mod session;
 pub mod target;
 pub mod tunnel;
 
-pub use config::{Config, FeaturePolicy, FeatureSwitch, RouteConfig, RouteTarget, TransportKind};
+pub use config::{Config, FeaturePolicy, RouteConfig, RouteTarget, Toggle, TransportKind};
 pub use error::{ClientError, SessionError, StreamError, retryable_before_head};
 pub use events::{Event, EventSink, NoopSink, Record};
 pub use idem::SELECTED_HEADERS;
@@ -345,7 +344,7 @@ mod tests {
     #[tokio::test]
     async fn delta_on_is_accepted_at_startup() {
         let mut cfg = test_config();
-        cfg.features.delta = FeatureSwitch::On;
+        cfg.features.delta = Toggle::On;
         cfg.history_bytes = 1 << 20;
         // A directory that can be created: delta=On is a supported
         // configuration once a usable history exists.
@@ -361,7 +360,7 @@ mod tests {
     #[tokio::test]
     async fn delta_on_without_history_dir_is_rejected() {
         let mut cfg = test_config();
-        cfg.features.delta = FeatureSwitch::On;
+        cfg.features.delta = Toggle::On;
         let error = match Client::start(cfg, Arc::new(NoopSink)).await {
             Ok(handle) => {
                 handle.shutdown().await;
@@ -378,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn downlink_zstd_on_is_accepted_at_startup() {
         let mut cfg = test_config();
-        cfg.features.downlink_zstd = FeatureSwitch::On;
+        cfg.features.downlink_zstd = Toggle::On;
         let handle = Client::start(cfg, Arc::new(NoopSink))
             .await
             .expect("downlink-zstd=On starts");

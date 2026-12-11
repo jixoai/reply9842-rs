@@ -168,7 +168,7 @@ pub struct Config {
     pub server_name: Option<String>,
     pub auth_token: Option<Vec<u8>>,
     pub transport: TransportKind,  // Auto | Tcp | Quic
-    pub features: FeaturePolicy,   // per-layer Off | Auto | On
+    pub features: FeaturePolicy,   // per-layer Off | On
     pub history_dir: PathBuf,
     pub history_bytes: u64,
     pub routes: Vec<RouteConfig>,
@@ -204,9 +204,9 @@ Phase 1 scope for `r9842-client`:
   re-issue with the same idem key, downstream-gone → `CANCEL`;
 - `EventSink` events: `Started`, `Headed`, `Bytes`, `Completed`, `Failed`,
   `Resumed`, `DeltaMiss`, `RouteChanged`;
-- feature policy plumbing: `Off` bypasses the layer, `Auto` applies to
-  AI/SSE-looking traffic, `On` always. Phase 1 wires `Off/On` for delta and
-  downlink; the `Auto` classifier lands with the feature layers.
+- feature policy plumbing: `Off` bypasses the layer, `On` always enables it.
+  The old `Auto` position was removed in #18; configuration files still
+  deserialize it to each layer's old effective value.
 - `tokio` runtime ownership: expose both `async fn start` and a
   `spawn(cfg, sink) -> ClientHandle` that creates its own runtime on a
   dedicated thread (for nsh/Go hosts).

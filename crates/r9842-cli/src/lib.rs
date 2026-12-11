@@ -23,7 +23,7 @@ mod eventlog;
 
 use std::sync::Arc;
 
-use r9842_client::FeatureSwitch;
+use r9842_client::Toggle;
 use r9842_client::config::Config;
 use r9842_client::events::EventSink;
 use r9842_client::tunnel::RoutePool;
@@ -100,7 +100,7 @@ fn insecure_route_ids(config: &Config) -> Vec<&str> {
 
 /// Checks the CLI-level invariants and normalizes the client configuration.
 fn validated(args: &Args) -> Result<Config, String> {
-    if matches!(args.delta, FeatureSwitch::On) && args.history_mb == 0 {
+    if matches!(args.delta, Toggle::On) && args.history_mb == 0 {
         return Err("-delta on needs a non-zero -history-mb budget".to_owned());
     }
     args.config()

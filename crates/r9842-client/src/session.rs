@@ -35,7 +35,7 @@ use r9842_wire::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::config::{FeaturePolicy, FeatureSwitch};
+use crate::config::{FeaturePolicy, Toggle};
 use crate::error::SessionError;
 
 pub use r9842_session::SessionConfig;
@@ -58,20 +58,19 @@ const END_PAYLOAD_LEN: u64 = 16;
 /// `RESUME` is always advertised: it only says the client *can* continue a
 /// response, and orchestration is gated separately by
 /// [`FeaturePolicy::resume`]. `DELTA` and `DOWNLINK_ZSTD` are advertised only
-/// when the corresponding layer is explicitly `On`; `Auto` stays off in Phase 1
-/// because the traffic classifier has not landed yet.
+/// when the corresponding layer is `On`.
 ///
-/// `IDEMPOTENT_REPLAY` follows [`FeaturePolicy::replay_active`], where `Auto`
-/// counts as on. Advertising it is what lets the server offer the bit back in
-/// `HELLO_ACK`; the per-request flag is then set only when the negotiated
-/// intersection contains it (see `pipeline::request_flags`).
+/// `IDEMPOTENT_REPLAY` follows [`FeaturePolicy::replay_active`]. Advertising it
+/// is what lets the server offer the bit back in `HELLO_ACK`; the per-request
+/// flag is then set only when the negotiated intersection contains it (see
+/// `pipeline::request_flags`).
 #[must_use]
 pub fn client_features(policy: &FeaturePolicy) -> r9842_session::Feature {
     let mut features = r9842_session::Feature::RESUME;
-    if matches!(policy.delta, FeatureSwitch::On) {
+    if matches!(policy.delta, Toggle::On) {
         features.insert(r9842_session::Feature::DELTA);
     }
-    if matches!(policy.downlink_zstd, FeatureSwitch::On) {
+    if matches!(policy.downlink_zstd, Toggle::On) {
         features.insert(r9842_session::Feature::DOWNLINK_ZSTD);
     }
     if policy.replay_active() {
@@ -662,48 +661,53 @@ mod tests {
         assert_eq!(client_features(&plain), r9842_session::Feature::RESUME);
 
         let mut delta = plain;
-        delta.delta = FeatureSwitch::On;
+        delta.delta = Toggle::On;
         let features = client_features(&delta);
         assert!(features.contains(r9842_session::Feature::DELTA));
         assert!(!features.contains(r9842_session::Feature::DOWNLINK_ZSTD));
 
         let mut downlink = plain;
-        downlink.downlink_zstd = FeatureSwitch::On;
+        downlink.downlink_zstd = Toggle::On;
         let features = client_features(&downlink);
         assert!(features.contains(r9842_session::Feature::DOWNLINK_ZSTD));
         assert!(!features.contains(r9842_session::Feature::DELTA));
 
-        let mut auto = plain;
-        auto.delta = FeatureSwitch::Auto;
-        auto.downlink_zstd = FeatureSwitch::Auto;
-        // Phase 1 has no classifier: Auto does not advertise the layer.
-        assert_eq!(client_features(&auto), r9842_session::Feature::RESUME);
+        // `Off` is the only other position, and it advertises nothing extra.
+        let mut off = plain;
+        off.delta = Toggle::Off;
+        off.downlink_zstd = Toggle::Off;
+        assert_eq!(client_features(&off), r9842_session::Feature::RESUME);
     }
 
     #[test]
-    fn replay_is_advertised_when_auto_or_on_and_never_when_off() {
-        // `Auto` is the default and the Owner's "on by default": the plugin has
-        // no traffic classifier, so there is no shape to detect.
-        for switch in [FeatureSwitch::Auto, FeatureSwitch::On] {
-            let policy = FeaturePolicy {
-                replay: switch,
-                ..FeaturePolicy::plain()
-            };
-            assert!(
-                client_features(&policy).contains(r9842_session::Feature::IDEMPOTENT_REPLAY),
-                "{switch} must advertise IDEMPOTENT_REPLAY"
-            );
-        }
+    fn replay_is_advertised_when_on_and_never_when_off() {
+        let on = FeaturePolicy {
+            replay: Toggle::On,
+            ..FeaturePolicy::plain()
+        };
+        assert!(
+            client_features(&on).contains(r9842_session::Feature::IDEMPOTENT_REPLAY),
+            "replay=On must advertise IDEMPOTENT_REPLAY"
+        );
+        assert!(on.replay_active());
 
         // `Off` must not advertise: a server that sees the bit would offer it
         // back, and the client would then set the request flag — which is
         // exactly the state `Off` exists to prevent.
-        let policy = FeaturePolicy {
-            replay: FeatureSwitch::Off,
+        let off = FeaturePolicy {
+            replay: Toggle::Off,
             ..FeaturePolicy::plain()
         };
-        assert!(!client_features(&policy).contains(r9842_session::Feature::IDEMPOTENT_REPLAY));
-        assert!(!policy.replay_active());
+        assert!(!client_features(&off).contains(r9842_session::Feature::IDEMPOTENT_REPLAY));
+        assert!(!off.replay_active());
+    }
+
+    #[test]
+    fn the_default_policy_advertises_replay_but_not_the_data_layers() {
+        let features = client_features(&FeaturePolicy::default());
+        assert!(features.contains(r9842_session::Feature::IDEMPOTENT_REPLAY));
+        assert!(!features.contains(r9842_session::Feature::DELTA));
+        assert!(!features.contains(r9842_session::Feature::DOWNLINK_ZSTD));
     }
 
     #[test]
@@ -713,18 +717,18 @@ mod tests {
         // enforceable form of that claim is "the same advertised feature bits
         // and the same request flags", because those are what go on the wire.
         let off = FeaturePolicy {
-            replay: FeatureSwitch::Off,
+            replay: Toggle::Off,
             ..FeaturePolicy::plain()
         };
         assert_eq!(client_features(&off), r9842_session::Feature::RESUME);
 
-        // And with `Auto` (the default) the only difference is the extra bit —
-        // no other feature changes state.
-        let auto = FeaturePolicy {
-            replay: FeatureSwitch::Auto,
+        // With `On` (the default) the only difference is the extra bit — no
+        // other feature changes state.
+        let on = FeaturePolicy {
+            replay: Toggle::On,
             ..FeaturePolicy::plain()
         };
-        let with_replay = client_features(&auto);
+        let with_replay = client_features(&on);
         assert_eq!(
             with_replay.difference(r9842_session::Feature::IDEMPOTENT_REPLAY),
             r9842_session::Feature::RESUME,

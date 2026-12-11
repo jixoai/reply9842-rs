@@ -60,14 +60,15 @@ feature compiled in but disabled for a route.
 | `bind-source` | yes | source-address binding + custom DNS | survive TUN fake-IP hijacking |
 | `server` | no | `r9842-server` | build the server; client-only embedders skip it |
 
-Runtime switches use the same names with `off | auto | on`:
+Runtime switches use the same names with `off | on`:
 
-- `auto` (default for AI-SSE layers): enable per request when the request looks
-  like AI/SSE traffic (`text/event-stream` response, JSON body with `stream:
-  true`, or a configured path prefix such as `/v1/messages`,
-  `/v1/chat/completions`, `/v1/responses`).
 - `on`: always enable the layer.
 - `off`: never enable it, regardless of traffic shape.
+
+Defaults are per layer: `replay` is on by default and `delta`/`downlink` are
+off; the CLI passes `-resume on` so its previous default is preserved. The old
+`auto` position and its never-shipped traffic classifier were removed in #18
+(`auto` meant off for downlink and on for replay, which was the ambiguity).
 
 The core proxy (framing, auth, routing, streaming) is always present and does
 not depend on any AI-SSE feature.

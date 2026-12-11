@@ -39,8 +39,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nsh_core::prelude::*;
 use r9842_client::{
-    ClientHandle, Event, EventSink, FeaturePolicy, FeatureSwitch, Record, RouteConfig, RouteFit,
-    RoutePolicy, RouteSnapshot,
+    ClientHandle, Event, EventSink, FeaturePolicy, Record, RouteConfig, RouteFit, RoutePolicy,
+    RouteSnapshot, Toggle,
 };
 
 /// Deadline for the one-shot probe's dial (DNS, TCP, TLS and `HELLO`).
@@ -1342,10 +1342,10 @@ impl Listener {
         // same key, and a stored response would measure a cache hit instead of
         // the path the probe exists to time.
         cfg.features = FeaturePolicy {
-            delta: FeatureSwitch::On,
-            downlink_zstd: FeatureSwitch::Off,
-            resume: FeatureSwitch::Off,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::On,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::Off,
+            replay: Toggle::Off,
         };
         cfg.history_dir = self.history_dir();
         cfg.history_bytes = self.history_bytes();
@@ -1796,29 +1796,27 @@ impl Listener {
             cfg.routes = routes.clone();
             // The delta layer on, which is what this panel exists to show.
             //
-            // Without it every request is `identity` — the kernel's default
-            // policy is `FeaturePolicy::default()` (all `Off`) — and the
-            // figure the Owner asked for ("how many bytes did the tunnel
-            // save") would be structurally impossible to produce: a panel
-            // that can only ever show `identity` is a panel about a
-            // passthrough socket. `dcz2` needs a history directory to pick a
-            // base from (`FeaturePolicy::validate` rejects `delta = On`
+            // Without it every request is `identity` — delta defaults to
+            // `Toggle::Off` — and the figure the Owner asked for ("how many
+            // bytes did the tunnel save") would be structurally impossible to
+            // produce: a panel that can only ever show `identity` is a panel
+            // about a passthrough socket. `dcz2` needs a history directory to
+            // pick a base from (`FeaturePolicy::validate` rejects `delta = On`
             // without one), so this sets both.
             //
             // Downlink zstd stays off: it changes `down_wire`, which this
             // screen does not headline, and leaving it on would make the
             // response half of a row differ for no gain the panel shows.
             //
-            // Replay is on by default (`Auto`), which is the Owner's
-            // requirement ("可选功能，在设置默认开启"). It is a plugin whose
-            // per-request flag is set only when the *server* offers the bit
-            // back, so a deployment without it costs nothing and never rejects
-            // the request.
+            // Replay is on, which is the Owner's requirement ("可选功能，在设置
+            // 默认开启"). It is a plugin whose per-request flag is set only
+            // when the *server* offers the bit back, so a deployment without it
+            // costs nothing and never rejects the request.
             cfg.features = FeaturePolicy {
-                delta: FeatureSwitch::On,
-                downlink_zstd: FeatureSwitch::Off,
-                resume: FeatureSwitch::Off,
-                replay: FeatureSwitch::Auto,
+                delta: Toggle::On,
+                downlink_zstd: Toggle::Off,
+                resume: Toggle::Off,
+                replay: Toggle::On,
             };
             cfg.history_dir = self.history_dir();
             cfg.history_bytes = history_bytes;
@@ -2984,10 +2982,10 @@ impl Listener {
         // same key, and a stored response would measure a cache hit instead of
         // the path the probe exists to time.
         cfg.features = FeaturePolicy {
-            delta: FeatureSwitch::On,
-            downlink_zstd: FeatureSwitch::Off,
-            resume: FeatureSwitch::Off,
-            replay: FeatureSwitch::Off,
+            delta: Toggle::On,
+            downlink_zstd: Toggle::Off,
+            resume: Toggle::Off,
+            replay: Toggle::Off,
         };
         cfg.history_dir = self.history_dir();
         cfg.history_bytes = self.history_bytes();

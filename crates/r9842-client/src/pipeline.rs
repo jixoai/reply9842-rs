@@ -46,8 +46,6 @@
 //! `RequestEncoding::Zstd` wire value, which the server decodes regardless of
 //! `DELTA`. A `DELTA_MISS` re-issues without that base and forgets it, so the
 //! same three-way choice applies to it.
-//! `Auto` is a Phase 1 no-op for the two data layers (the traffic classifier
-//! has not landed): it behaves like `Off`.
 //!
 //! # Blocking I/O
 //!
@@ -66,7 +64,7 @@ use r9842_history::{DiskHistory, PickedBase};
 use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, FeatureSwitch};
+use crate::config::{Config, Toggle};
 use crate::error::{
     ClientError, SessionError, SessionErrorExt, StreamError, retryable_before_head,
 };
@@ -747,7 +745,7 @@ impl Engine {
     }
 
     fn resume_enabled(&self) -> bool {
-        !matches!(self.config.features.resume, FeatureSwitch::Off)
+        matches!(self.config.features.resume, Toggle::On)
     }
 
     fn resume_flags(&self, features: r9842_session::Feature) -> ResumeFlags {

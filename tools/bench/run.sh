@@ -26,9 +26,12 @@ DOWN_EXPLICIT=0
 DOWN_KB=64
 CONC=10
 CONC_EXPLICIT=0
-BENCH_DELTA=auto
-BENCH_RESUME=auto
-BENCH_DOWNLINK=auto
+# Feature switches are two-state since #18 (`auto` is rejected by the CLI).
+# The defaults preserve the pre-collapse effective behaviour: delta auto was
+# off, resume auto was on, downlink auto was off.
+BENCH_DELTA=off
+BENCH_RESUME=on
+BENCH_DOWNLINK=off
 # Retention storage for the Rust server. `off` keeps the memory fallback that
 # every earlier cell measured (retention clamped to MEMORY_RETENTION_BYTES =
 # 8 MiB, body in RAM). `on` passes `-idem-dir` so the server spools retained

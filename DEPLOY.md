@@ -624,6 +624,22 @@ rolling upgrade of one side.
 The client side of that swap is `r9842` (the CLI) or the nsh GUI app in
 `apps/gui/`; both embed the same kernel.
 
+### Client feature switches
+
+The client's switches are two-state. The old `auto` value was removed in #18
+(it meant `off` for downlink and `on` for replay, which was the ambiguity) and
+is a hard error on the CLI:
+
+| flag | default | meaning |
+|---|---|---|
+| `-downlink off/on` | `off` | ask the server to zstd-compress responses; the measured TTFB cost is +388 ms |
+| `-replay off/on` | `on` | let the server answer a repeated request from its idempotency region |
+| `-no-replay` | — | alias for `-replay off`; combining it with an explicit `-replay on` is a conflict |
+
+`-delta` and `-resume` are likewise `off | on` (defaults `off` and `on`). Old
+configuration files may still say `"auto"`; it loads as the value it always
+actually produced (downlink `off`, replay `on`), while the CLI rejects it.
+
 ## Before production
 
 The list above is the honest one; here it is in one place.

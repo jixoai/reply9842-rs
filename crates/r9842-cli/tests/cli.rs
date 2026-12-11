@@ -147,7 +147,36 @@ fn invalid_delta_value_is_a_readable_usage_error() {
         stderr.contains("invalid value `maybe` for -delta"),
         "stderr: {stderr:?}"
     );
-    assert!(stderr.contains("off, auto or on"), "stderr: {stderr:?}");
+    assert!(stderr.contains("off or on"), "stderr: {stderr:?}");
+}
+
+#[test]
+fn auto_is_rejected_with_the_migration_hint() {
+    for flag in ["-delta", "-resume", "-downlink", "-replay"] {
+        let out = output(&["-server", "127.0.0.1:28443", flag, "auto"]);
+        assert!(!out.status.success(), "{flag} auto must not exit 0");
+        assert_eq!(out.status.code(), Some(2), "{flag} auto is a usage error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("auto 已移除"),
+            "{flag}: stderr must say auto was removed: {stderr:?}"
+        );
+        assert!(stderr.contains("on/off"), "{flag}: stderr: {stderr:?}");
+    }
+
+    let out = output(&["-server", "127.0.0.1:28443", "-downlink", "auto"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("下行默认 off"), "stderr: {stderr:?}");
+    assert!(stderr.contains("重放默认 on"), "stderr: {stderr:?}");
+}
+
+#[test]
+fn no_replay_conflicts_with_replay_on() {
+    let out = output(&["-server", "127.0.0.1:28443", "-replay", "on", "-no-replay"]);
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("conflict"), "stderr: {stderr:?}");
 }
 
 #[test]
@@ -629,9 +658,9 @@ mod e2e {
                 std::ffi::OsStr::new("-log"),
                 log_arg,
                 std::ffi::OsStr::new("-delta"),
-                std::ffi::OsStr::new("auto"),
+                std::ffi::OsStr::new("off"),
                 std::ffi::OsStr::new("-resume"),
-                std::ffi::OsStr::new("auto"),
+                std::ffi::OsStr::new("on"),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
