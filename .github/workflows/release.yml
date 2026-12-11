@@ -84,9 +84,31 @@ jobs:
           # 不是「文件存在」就算过：两个二进制都要能跑起 --help，且架构要对。
           # 改名后跑不起来是这条链路最典型的翻车方式（自引用路径 / 硬编码
           # 自身名字）。
+          #
+          # 判据是**输出内容**，不是退出码：CLI 用 clap，`--help` 正常退 0；
+          # server 是 Go 风格 flag 解析（flag.ErrHelp），`--help` 打印用法后
+          # 按约定退 2。退出码非零 ≠ 二进制坏了——若让 `set -e` 直接执行，
+          # server 的 2 会让整个步骤假失败（run 48793211661 即此，Checksums
+          # / Upload / Publish 全被跳过）。所以这里显式捕获输出并吞掉退出码
+          # （2>&1 || true），再断言输出里有各自的稳定标识；不匹配才 exit 1，
+          # 并把实际输出打出来方便定位。
           file dist/cli-darwin-arm64 dist/server-darwin-arm64
-          dist/cli-darwin-arm64 --help | head -1
-          dist/server-darwin-arm64 --help | head -1
+
+          cli_help="$(dist/cli-darwin-arm64 --help 2>&1 || true)"
+          printf '%s\n' "$cli_help" | head -1
+          if [[ "$cli_help" != *"r9842 - reply9842 streaming tunnel"* ]]; then
+            echo "::error::cli-darwin-arm64 --help 输出缺少稳定标识 'r9842 - reply9842 streaming tunnel'，实际输出："
+            printf '%s\n' "$cli_help"
+            exit 1
+          fi
+
+          server_help="$(dist/server-darwin-arm64 --help 2>&1 || true)"
+          printf '%s\n' "$server_help" | head -1
+          if [[ "$server_help" != *"usage: r9842-server"* ]]; then
+            echo "::error::server-darwin-arm64 --help 输出缺少稳定标识 'usage: r9842-server'，实际输出："
+            printf '%s\n' "$server_help"
+            exit 1
+          fi
 
       - name: Checksums
         if: startsWith(github.ref, 'refs/tags/v')
