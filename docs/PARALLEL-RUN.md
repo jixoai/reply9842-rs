@@ -88,7 +88,7 @@ lsof -nP -p "$(lsof -tiTCP:18899 -sTCP:LISTEN)" -iTCP | grep -E ':28443|:28444'
 ## 3. 已知差异（试用时要知道的）
 
 1. **下行压缩：Rust 默认不发。** 服务端 `HELLO_ACK` 会声明支持下行 zstd，但客户端 `-downlink` 只有在显式 `on` 时才会要求压缩；默认 `off`。Go 那边下行是常态压缩的（生产统计里 `zstd` 有 3913 条）。所以切到 Rust 以后，下行流量会变大，体感在短响应上差别不大、长响应明显。
-2. **开关只有 `off` / `on` 两态。** `-delta` / `-resume` / `-downlink` / `-replay` 的 `auto` 已在 #18 移除，CLI 传 `auto` 会直接报错；默认值分别是 `off`、`on`、`off`、`on`。旧配置文件里的 `"auto"` 仍可加载，并按旧行为迁移（下行 → `off`，重放 → `on`）。
+2. **开关只有 `off` / `on` 两态。** `-delta` / `-resume` / `-downlink` / `-replay` 的 `auto` 已在 #18 移除，CLI 传 `auto` 会直接报错；默认值分别是 `off`、`on`、`off`、`on`。旧配置文件里的 `"auto"` 仍可加载，并按旧行为迁移：`delta` → `off`、`downlink_zstd` → `off`、`replay` → `on`、`resume` → `on`。
 3. **没有 `IDEMPOTENT_REPLAY`。** Go 有一个「按 idem_key 重放同一次请求」的机制，Rust 的服务端不声明这个 feature，客户端的重试只能靠 `RESUME`（从已写出的位置续传），不能重放整个请求。
 4. **统计口径窄一点。** Rust 的 `server-stats.json` 只有请求数、成功/失败、delta 命中、字节数和 uptime；**没有 p50/p90、没有状态码分布**。Go 的统计里那些字段 Rust 现在不产出，要对齐得自己从 `server.jsonl` 聚合。
 5. **delta 字典是空的、独立的。** Rust 的 `dicts/` 目录是空的，客户端第一次发 dcz2 会拿到 `DELTA_MISS` 然后改发全量。切过去之后头几分钟上传字节会明显高于 Go（Go 的 `base_hits` 已经 5 万多、`up_ratio 0.043`）。字典会随着请求自己长起来，但它和 Go 的字典**不共享**。

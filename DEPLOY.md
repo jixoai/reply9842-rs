@@ -637,8 +637,9 @@ is a hard error on the CLI:
 | `-no-replay` | — | alias for `-replay off`; combining it with an explicit `-replay on` is a conflict |
 
 `-delta` and `-resume` are likewise `off | on` (defaults `off` and `on`). Old
-configuration files may still say `"auto"`; it loads as the value it always
-actually produced (downlink `off`, replay `on`), while the CLI rejects it.
+configuration files may still say `"auto"`, which loads as the value it always
+actually produced: `delta` → `off`, `downlink_zstd` → `off`, `replay` → `on`,
+`resume` → `on`. The CLI rejects `auto` everywhere.
 
 ## Before production
 
