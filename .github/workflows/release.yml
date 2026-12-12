@@ -211,5 +211,11 @@ jobs:
             npx reply9842@next --rs cli      # 无界面
             npx reply9842@next --rs server   # 服务端
             ```
+          # 本仓库的 Rust 版是金丝雀，所有 tag 一律按 prerelease 发布；
+          # 标题与手工创建的 v0.2.0 / v0.2.1 保持一致。不加这两行时，
+          # action 会按正式版（isPrerelease: false）创建，标题默认取 tag 名。
+          # `name` 支持 ${{ }} 表达式，github.ref_name 即触发这次运行的 tag。
+          prerelease: true
+          name: 🤖 reply9842-rs ${{ github.ref_name }} (canary, darwin-arm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
