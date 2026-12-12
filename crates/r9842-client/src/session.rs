@@ -48,10 +48,6 @@ pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Encoded frame header length (`docs/wire-v3.md` §3).
 const FRAME_HEADER_LEN: u64 = 10;
-/// `RESPONSE_CHUNK` fixed prefix: request id.
-const CHUNK_PREFIX_LEN: u64 = 8;
-/// `RESPONSE_END` payload: request id + body_written.
-const END_PAYLOAD_LEN: u64 = 16;
 
 /// Feature bits the client advertises for a feature policy.
 ///
@@ -192,7 +188,6 @@ where
                 Arc::clone(&self.health),
                 reader,
                 up_wire,
-                0,
                 false,
             )),
             Err(error) => Err(error),
@@ -231,14 +226,7 @@ where
                     reader,
                 } = outcome;
                 let headed = status.is_some();
-                let info_wire = resume_info_wire(&headers, &upstream_error);
-                let reader = ResponseReader::new(
-                    Arc::clone(&self.health),
-                    reader,
-                    up_wire,
-                    info_wire,
-                    headed,
-                );
+                let reader = ResponseReader::new(Arc::clone(&self.health), reader, up_wire, headed);
                 Ok(ResumeOutcome::Info {
                     request_id,
                     status,
@@ -418,10 +406,6 @@ pub struct ResponseReader<'a, S> {
     inner: r9842_session::ResponseReader<'a, S>,
     /// Wire bytes written for the request (or resume) that started this stream.
     up_wire: u64,
-    /// Wire bytes consumed for this response so far.
-    down_wire: u64,
-    /// Head frame accounted for in `down_wire`.
-    head_accounted: bool,
     /// The response head is available (fresh request, or a resumed head).
     headed: bool,
     /// The stream ended normally or with a reported error.
@@ -438,16 +422,13 @@ where
         health: Arc<Health>,
         inner: r9842_session::ResponseReader<'a, S>,
         up_wire: u64,
-        initial_down_wire: u64,
-        head_accounted: bool,
+        headed: bool,
     ) -> Self {
         Self {
             health,
             inner,
             up_wire,
-            down_wire: initial_down_wire,
-            head_accounted,
-            headed: head_accounted,
+            headed,
             terminal: false,
             head: None,
         }
@@ -461,15 +442,14 @@ where
     /// protocol violation or a transport failure.
     pub async fn head(&mut self) -> Result<&ResponseHead, SessionError> {
         if self.head.is_none() {
-            let (head, wire) = match self.inner.head().await {
-                Ok(head) => (head.clone(), head_wire(head)),
+            let head = match self.inner.head().await {
+                Ok(head) => head.clone(),
                 Err(error) => {
                     self.fail(&error);
                     return Err(error);
                 }
             };
             self.head = Some(head);
-            self.account_head(wire);
             self.headed = true;
         }
         match self.head.as_ref() {
@@ -532,24 +512,12 @@ where
         if !self.headed {
             // The head is implicitly consumed by the first chunk read; the
             // session reader returns it with the response it belongs to.
-            self.account_head_if_needed();
             self.headed = true;
         }
         let result = self.inner.next_chunk().await;
         match result {
-            Ok(Some(chunk)) => {
-                self.down_wire = self
-                    .down_wire
-                    .saturating_add(FRAME_HEADER_LEN)
-                    .saturating_add(CHUNK_PREFIX_LEN)
-                    .saturating_add(chunk.len() as u64);
-                Ok(Some(chunk))
-            }
+            Ok(Some(chunk)) => Ok(Some(chunk)),
             Ok(None) => {
-                self.down_wire = self
-                    .down_wire
-                    .saturating_add(FRAME_HEADER_LEN)
-                    .saturating_add(END_PAYLOAD_LEN);
                 self.terminal = true;
                 // The exchange ended at RESPONSE_END: the only state in which
                 // the session may be pooled again.
@@ -581,31 +549,16 @@ where
         self.up_wire
     }
 
-    /// Wire bytes consumed for this response so far.
+    /// Response payload bytes consumed so far.
     ///
-    /// Compressed responses are accounted by their plaintext chunk sizes; the
-    /// session layer decodes them and does not expose the compressed byte
-    /// count, so this is a lower bound for `encoding=zstd`.
+    /// This is the sum of `RESPONSE_CHUNK` payload lengths: the compressed
+    /// zstd stream for `encoding=zstd`, plaintext otherwise. Frame headers,
+    /// the per-chunk request id and the `RESPONSE_HEAD`/`RESPONSE_END` frames
+    /// are excluded, which makes it the same quantity the server records as
+    /// `down_wire`.
     #[must_use]
     pub fn down_wire(&self) -> u64 {
-        self.down_wire
-    }
-
-    fn account_head_if_needed(&mut self) {
-        if self.head_accounted {
-            return;
-        }
-        if let Some(head) = self.head.clone() {
-            self.account_head(head_wire(&head));
-        }
-        self.head_accounted = true;
-    }
-
-    fn account_head(&mut self, wire: u64) {
-        if !self.head_accounted {
-            self.down_wire = self.down_wire.saturating_add(wire);
-            self.head_accounted = true;
-        }
+        self.inner.wire_payload()
     }
 
     fn fail(&mut self, _error: &r9842_session::SessionError) {
@@ -624,31 +577,6 @@ impl<S> Drop for ResponseReader<'_, S> {
             self.health.mark_dirty();
         }
     }
-}
-
-/// Wire length of a `RESPONSE_HEAD` frame.
-fn head_wire(head: &ResponseHead) -> u64 {
-    let payload = 8u64
-        .saturating_add(2)
-        .saturating_add(4)
-        .saturating_add(1)
-        .saturating_add(8)
-        .saturating_add(4)
-        .saturating_add(head.headers.encoded_len() as u64);
-    FRAME_HEADER_LEN.saturating_add(payload)
-}
-
-/// Wire length of a `RESUME_INFO` frame.
-fn resume_info_wire(headers: &Headers, upstream_error: &str) -> u64 {
-    let payload = 8u64
-        .saturating_add(2)
-        .saturating_add(4)
-        .saturating_add(8)
-        .saturating_add(4)
-        .saturating_add(headers.encoded_len() as u64)
-        .saturating_add(2)
-        .saturating_add(upstream_error.len() as u64);
-    FRAME_HEADER_LEN.saturating_add(payload)
 }
 
 #[cfg(test)]

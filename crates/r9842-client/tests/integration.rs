@@ -150,13 +150,13 @@ async fn identity_stream_and_resume_over_the_real_session() {
     );
     let record = record_of(&events).expect("terminal record");
     assert_eq!(record.down_raw, 12);
-    // HEAD(10+44 allocated above) + two CHUNK frames (10 + 8 + payload) +
-    // END (10 + 16). The reader reports the first request's head and its own
-    // chunks; the resumed attempt re-accounts its head only when the server
-    // sends one.
-    assert!(
-        record.down_wire >= 12 + 3 * 10 + 8,
-        "down_wire must cover the response frames: {record:?}"
+    // `down_wire` is the sum of `RESPONSE_CHUNK` payload lengths, the same
+    // quantity the server logs. Both legs count: six bytes in the severed
+    // first response plus six in the resumed one. Frame headers, the head and
+    // `RESPONSE_END` are deliberately excluded.
+    assert_eq!(
+        record.down_wire, 12,
+        "down_wire counts chunk payload bytes: {record:?}"
     );
 
     let addr = handle.local_addr();

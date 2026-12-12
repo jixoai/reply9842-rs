@@ -173,6 +173,11 @@ async fn identity_response_streams_chunks_until_end() {
     }
     assert_eq!(collected, body);
     assert_eq!(reader.plaintext_written(), body.len() as u64);
+    assert_eq!(
+        reader.wire_payload(),
+        body.len() as u64,
+        "identity payload bytes are the plaintext chunk lengths"
+    );
     drop(reader);
 
     // The session returns to idle and can carry another request. The fake
@@ -193,6 +198,7 @@ async fn zstd_response_is_decoded_across_chunk_boundaries() {
     // points so the decoder sees many small chunks.
     let plaintext = b"data: {\"delta\":\"compressed bytes are not normative\"}\n\n".repeat(40);
     let compressed = zstd_compress(&plaintext);
+    let compressed_len = compressed.len();
     let plaintext_len = plaintext.len() as i64;
 
     let server = FakeServer::start(move |conn| async move {
@@ -228,10 +234,15 @@ async fn zstd_response_is_decoded_across_chunk_boundaries() {
     }
     assert_eq!(collected, plaintext);
     assert_eq!(reader.plaintext_written(), plaintext.len() as u64);
+    assert_eq!(
+        reader.wire_payload(),
+        compressed_len as u64,
+        "compressed responses count the zstd payload, not the decoded plaintext"
+    );
     // The compressed stream spanned several RESPONSE_CHUNK frames (13 bytes
     // each); the decoder must reassemble them before yielding plaintext.
     assert!(
-        zstd_compress(&plaintext).len() > 13 * 4,
+        compressed_len > 13 * 4,
         "test needs a multi-frame compressed stream"
     );
     assert!(chunks_seen >= 1);

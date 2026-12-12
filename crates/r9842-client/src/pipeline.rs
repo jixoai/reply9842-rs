@@ -972,6 +972,11 @@ impl Engine {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
+        // `down_raw` already aggregates every leg, so `down_wire` must too:
+        // the reader's counter restarts with the resumed stream, and adding
+        // it to the bytes earlier legs consumed keeps the two columns on the
+        // same logical request.
+        let wire_before = record.down_wire;
         loop {
             let next = tokio::select! {
                 _closed = body.closed() => {
@@ -987,7 +992,7 @@ impl Engine {
                     }
                     let total = down_raw.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
                     record.down_raw = total;
-                    record.down_wire = reader.down_wire();
+                    record.down_wire = wire_before.saturating_add(reader.down_wire());
                     record.up_wire = reader.up_wire();
                     *offset = total;
                     self.sink.emit(Event::Bytes {
@@ -997,12 +1002,12 @@ impl Engine {
                     });
                 }
                 Ok(None) => {
-                    record.down_wire = reader.down_wire();
+                    record.down_wire = wire_before.saturating_add(reader.down_wire());
                     record.up_wire = reader.up_wire();
                     return ResumeStep::Completed;
                 }
                 Err(error) => {
-                    record.down_wire = reader.down_wire();
+                    record.down_wire = wire_before.saturating_add(reader.down_wire());
                     record.up_wire = reader.up_wire();
                     return ResumeStep::Failed {
                         event_id: reader.last_event_id().to_owned(),

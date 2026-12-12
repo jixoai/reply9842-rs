@@ -56,6 +56,12 @@ pub struct ResponseReader<'a, S> {
     headers: Headers,
     encoding: ResponseEncoding,
     written: u64,
+    /// Sum of `RESPONSE_CHUNK` payload lengths consumed on this stream.
+    ///
+    /// These are the bytes the server counted as `down_wire`: the compressed
+    /// zstd stream when the head declared `Zstd`, the plaintext otherwise.
+    /// Frame headers and the per-chunk `request_id` prefix are excluded.
+    wire_payload: u64,
     /// `RESPONSE_END` was received.
     finished: bool,
     /// `RESPONSE_END.body_written` awaiting the final plaintext check (zstd).
@@ -112,6 +118,7 @@ where
             headers,
             encoding,
             written,
+            wire_payload: 0,
             finished: false,
             declared_end: None,
             stream_complete: false,
@@ -181,6 +188,17 @@ where
         self.written
     }
 
+    /// Sum of `RESPONSE_CHUNK` payload lengths consumed so far.
+    ///
+    /// This is the `down_wire` counterpart of [`Self::plaintext_written`]:
+    /// compressed bytes for `encoding=zstd`, plaintext otherwise. It counts
+    /// every chunk frame the reader consumed, including a chunk that carries
+    /// only the zstd frame footer and therefore produces no plaintext.
+    #[must_use]
+    pub fn wire_payload(&self) -> u64 {
+        self.wire_payload
+    }
+
     /// Last SSE `id:` value seen; empty when none.
     #[must_use]
     pub fn last_event_id(&self) -> &str {
@@ -232,6 +250,7 @@ where
                     if chunk.request_id != self.request_id {
                         return Err(self.foreign_id("RESPONSE_CHUNK", chunk.request_id));
                     }
+                    self.wire_payload = self.wire_payload.saturating_add(chunk.data.len() as u64);
                     if chunk.data.is_empty() {
                         continue;
                     }
@@ -317,6 +336,7 @@ where
                     if chunk.request_id != self.request_id {
                         return Err(self.foreign_id("RESPONSE_CHUNK", chunk.request_id));
                     }
+                    self.wire_payload = self.wire_payload.saturating_add(chunk.data.len() as u64);
                     if chunk.data.is_empty() {
                         continue;
                     }
