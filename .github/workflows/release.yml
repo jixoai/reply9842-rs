@@ -24,6 +24,15 @@ on:
         type: boolean
         default: true
 
+# 仓库默认的 GITHUB_TOKEN 是只读（Settings → Actions → General →
+# "Read repository contents and packages permissions"），而 workflow 未声明
+# `permissions` 时会继承这个默认值。于是 `softprops/action-gh-release` 在
+# "Publish GitHub Release" 一步直接 403：`Resource not accessible by
+# integration`（run 48950466672），Build / Self-check / Checksums 全部白跑。
+# Go 仓库的 release.yml 一直显式声明 contents: write，这里补齐同一行。
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
 
