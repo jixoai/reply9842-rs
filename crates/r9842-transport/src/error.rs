@@ -71,16 +71,20 @@ pub enum TransportError {
         source: io::Error,
     },
 
-    /// The proxy acknowledged `CONNECT`, but the TLS handshake over the tunnel
-    /// it opened did not complete.
+    /// The proxy accepted `CONNECT`, but no TLS handshake followed over the
+    /// tunnel it opened.
     ///
-    /// This is deliberately not [`Self::Timeout`], [`Self::Tls`] or
-    /// [`Self::Io`]: once the proxy has answered `CONNECT`, a handshake that
-    /// receives no bytes is evidence about the path the proxy chose — a
-    /// rule-based router that sends the flow into a node which cannot reach
-    /// the target port — not about the target's deadline or certificate. The
-    /// same timeout on a direct dial stays [`Self::Timeout`].
-    #[error("{message}")]
+    /// `CONNECT 200` does **not** prove the proxy reached the target: a
+    /// rule-based router (Clash, mihomo, sing-box, ...) may answer `CONNECT`
+    /// before it has connected upstream, and the same symptom also comes from
+    /// a closed/resetting target port, a handshake that outlives the deadline
+    /// because the proxy adds a hop, or a reset injected on the path. So this
+    /// variant names the phase and the underlying failure, lists those causes
+    /// without picking one, and carries a verification order (direct dial
+    /// first). It is deliberately distinct from [`Self::Timeout`], [`Self::Tls`]
+    /// and [`Self::Io`], which stay in use for direct dials and for failures
+    /// where the server demonstrably answered TLS.
+    #[error("{message}\n{hint}")]
     ProxyTunnel {
         /// Authority sent in the `CONNECT` request.
         target: String,
@@ -88,10 +92,10 @@ pub enum TransportError {
         phase: &'static str,
         /// Deadline when the failure was a timeout.
         timeout: Option<Duration>,
-        /// Full diagnostic: what happened, why it is the proxy path, and what
-        /// the operator can do. Built by the TLS connector's proxy entry
-        /// points.
+        /// One-line summary of what was observed.
         message: String,
+        /// Multi-cause explanation and the order to verify them in.
+        hint: String,
         /// Underlying failure when the phase failed rather than timed out.
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,

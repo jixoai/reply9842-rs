@@ -41,6 +41,7 @@ import {
   savedBytes,
   savedShare,
   savingsHeadline,
+  shortError,
   shortPath,
   slotSpanText,
   sumRecords,
@@ -131,6 +132,7 @@ function asRecord(index: number, overrides: Partial<RecordView> = {}): Record<st
     route: "Rust 28444",
     transport: "tcp",
     err: "",
+    errHint: "",
     ...overrides,
   };
 }
@@ -155,6 +157,7 @@ function view(overrides: Partial<RecordView> = {}): RecordView {
     route: "Rust 28444",
     transport: "tcp",
     err: "",
+    errHint: "",
     ...overrides,
   };
 }
@@ -315,6 +318,27 @@ test("a time and a path are formatted for a row", () => {
   expect(formatMs(0)).toBe("0 ms");
   expect(formatMs(412)).toBe("412 ms");
   expect(formatMs(1_511)).toBe("1.5s");
+});
+
+/// `shortError` is what the 56-point column can hold, and nothing more.
+///
+/// The kernel's proxy errors are 100+ characters; printed whole they showed
+/// `proxy CO…` with no tooltip behind it (#22). A proxy failure becomes a
+/// label that fits, every error that already fits is untouched, and a long
+/// non-proxy error is cut rather than silently clipped by the layout.
+test("shortError fits the column without rewriting short errors", () => {
+  // The two proxy shapes: a label that names the layer, not a fragment.
+  expect(shortError(PROXY_TUNNEL_ERR)).toBe("代理握手失败");
+  expect(shortError("proxy error: CONNECT to h:1 through p:2 timed out")).toBe("代理未应答");
+  // Errors the column already holds are returned verbatim.
+  expect(shortError("tls handshake eof")).toBe("tls handshake eof");
+  expect(shortError("connection closed by peer")).toBe("connection closed by peer");
+  expect(shortError("")).toBe("");
+  // Anything longer than the column is cut, with an ellipsis, never left to
+  // the layout.
+  const long = "remote error 1009: the upstream did not produce a response head in time";
+  expect(shortError(long).length).toBe(28);
+  expect(shortError(long).endsWith("…")).toBe(true);
 });
 
 // ---------------------------------------------------------------------------
@@ -765,6 +789,62 @@ test("the charts keep their captions, clocks and latency scale", async () => {
   expect(app.shows("id:axis-traffic")).toBe(true);
   expect(screen).toContain("延迟（毫秒，右侧刻度）");
   expect(screen).toContain("延迟峰值");
+});
+
+/// The GUI's own fixture for a proxy failure: the short line the kernel writes
+/// plus the long explanation, kept next to the tests that split them.
+const PROXY_SHORT_ERR =
+  "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
+  "followed (TLS handshake timed out after 5s)";
+const PROXY_HINT =
+  "CONNECT 200 only says the proxy accepted the request; it does not prove " +
+  "the flow reached the target. Check in this order: (1) dial the same target " +
+  "with a direct route; (2) put the exact rule ahead of MATCH; (3) try another " +
+  "node.";
+
+/// A proxy failure's explanation is never cut into the row.
+///
+/// The error column is 56 points and one line: printing the paragraph there
+/// showed `proxy CO…`. The row prints the short observation only; its tooltip
+/// carries both parts, and 诊断 prints the long one where there is room.
+///
+/// The assertion is per text node, not over the whole screen: 诊断 legitimately
+/// prints the paragraph, so "the screen does not contain it" would be a false
+/// test. What matters is that the row's own node is the short line, that the
+/// long line is a separate node in 诊断, and that no node glues them together.
+test("a long failure explanation stays out of the row and shows in 诊断 and on hover", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.press("设置");
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(2, { ok: false, upWire: 0, err: PROXY_SHORT_ERR, errHint: PROXY_HINT }),
+  ]);
+  await app.wait(1200);
+
+  const texts = app.texts();
+  // The request row's own error cell is the short label that fits the column.
+  expect(texts).toContain("代理握手失败");
+  // 诊断 has the observation and the paragraph, as its own lines (`最近失败：`
+  // prefixes the route and the short text; the hint is a separate line).
+  expect(app.shows("id:last-failure-hint")).toBe(true);
+  expect(texts).toContain(`最近失败：Rust 28444: ${PROXY_SHORT_ERR}`);
+  expect(texts).toContain(PROXY_HINT);
+  // The row's accessible description carries the whole diagnosis (the short
+  // text and its explanation), even though the visible cell cannot.
+  const descriptions: string[] = [];
+  const collect = (node: { description?: string | null; children: unknown[] }): void => {
+    if (node.description) descriptions.push(node.description);
+    for (const child of node.children) collect(child as typeof node);
+  };
+  const tree = app.accessibility();
+  expect(tree).not.toBeNull();
+  if (tree) collect(tree);
+  expect(descriptions).toContain(`${PROXY_SHORT_ERR}\n${PROXY_HINT}`);
+  // A hover opens both parts, verbatim.
+  await app.hover("text:代理握手失败");
+  await app.wait(900);
+  expect(app.shows("id:error-hint-line")).toBe(true);
+  expect(app.shows("id:error-hint-long")).toBe(true);
+  expect(app.texts()).toContain(PROXY_HINT);
 });
 
 /// A failed request is a row in 设置 and an attempt in the panel's totals —
@@ -2371,13 +2451,16 @@ test("every route field carries a hint saying what to type", async () => {
   expect(screen).toContain("不支持用户名密码");
   // The Clash route's label carries the routing trap from #22: a rule-based
   // router can send this flow into a node through GEOIP/`MATCH`, and the
-  // symptom (`CONNECT 200` then a dead handshake) is not the server's fault.
-  // The label names the exact rule to add, because that is the fix.
+  // symptom (`CONNECT 200` then a dead handshake) proves nothing about the
+  // target. The label names the exact rule to add (DIRECT — the same rule the
+  // kernel's error suggests), not "a node", which is the fault being
+  // demonstrated.
   expect(screen).toContain("Clash 按 GEOIP 分流");
   expect(screen).toContain("GEOIP,CN,DIRECT 不匹配");
-  expect(screen).toContain("IP-CIDR,118.26.39.57/32,节点名");
-  expect(screen).toContain("节点到非标端口 28444 可能不通");
-  expect(screen).toContain("CONNECT 200 后握手超时");
+  expect(screen).toContain("IP-CIDR,118.26.39.57/32,DIRECT");
+  expect(screen).toContain("这条路可能到不了 28444");
+  expect(screen).toContain("CONNECT 200 后握手失败");
+  expect(screen).toContain("换一个能到达 28444 的节点");
 });
 
 /// 类型 is a real choice, and choosing 代理 reveals the proxy field.
@@ -2524,6 +2607,24 @@ test("the 更新 group names what this build cannot do, and checks for real", as
 // 下面先钉纯函数的规则（用内核真会产出的 `Record::err` 字符串，不用猜的），
 // 再钉卡面真的把这些字符串渲染进了屏上。
 
+/// The two proxy-path strings, **derived from the real kernel** rather than
+/// hand-copied: `cargo test -p r9842-client` prints them in
+/// `tunnel.rs::transport_errors_keep_the_proxy_and_direct_attributions_apart`'s
+/// fixtures, and this file's bucket rule must agree with the exact prefix.
+///
+/// The source of truth is `SessionError::ProxyTunnel.message`'s first clause
+/// and `TransportError::Proxy`'s text; copying the whole paragraph here would
+/// rot on every wording change and test the copy instead of the rule. What the
+/// bucketing depends on is only that both begin with `proxy …` and contain no
+/// TLS/timeout vocabulary that a later branch could match by accident.
+const PROXY_TUNNEL_ERR =
+  "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
+  "followed (TLS handshake timed out after 5s)";
+const PROXY_CONNECT_TIMEOUT_ERR =
+  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "did not complete within 10s (the proxy never answered the CONNECT " +
+  "exchange; no TLS was attempted)";
+
 /// Every `Record::err` the client kernel can produce, with the bucket it lands
 /// in — each string cited from the crate that writes it, so a change there
 /// breaks this test instead of silently re-bucketing a failure:
@@ -2562,17 +2663,16 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   // would have swallowed both into one bucket.
   { err: "route pool is closed", cause: "transport" },
   { err: "authentication failed", cause: "route" },
-  // A proxy that answered `CONNECT` and then stopped carrying the flow is a
-  // transport failure of the chosen path, never a configuration refusal: no
-  // field the user typed is wrong, the fix is a direct route or a router rule
-  // (#22). The wording is `TransportError::ProxyTunnel`'s own.
+  // A proxy that answered `CONNECT` and then failed to carry a TLS handshake
+  // is a transport failure of the chosen path, never a configuration refusal:
+  // no field the user typed is wrong, and the verification order starts with
+  // a direct dial (#22). Both shapes the kernel writes — the post-CONNECT one
+  // and the pre-TLS CONNECT timeout — are covered.
   {
-    err:
-      "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
-      "followed (TLS handshake timed out after 5s). The proxy answered CONNECT " +
-      "and then did not carry the flow to the target",
+    err: PROXY_TUNNEL_ERR,
     cause: "transport",
   },
+  { err: PROXY_CONNECT_TIMEOUT_ERR, cause: "transport" },
 ];
 
 /// The coarse bucket is decided by the kernel's own text, and every string the
@@ -2596,6 +2696,11 @@ test("a client failure is bucketed by the kernel's own error text", () => {
   for (const cause of FAILURE_CAUSES) {
     expect(typeof FAILURE_CAUSE_LABELS[cause]).toBe("string");
   }
+  // The proxy rule is explicit, not accidental: it matches the prefix alone,
+  // so a message that contains no `tls`/`timed out after` vocabulary still
+  // lands in 连接. These two would be 其它 under the old substring rules.
+  expect(failureCause("proxy CONNECT refused: bad gateway")).toBe("transport");
+  expect(failureCause("proxy error: dial failed")).toBe("transport");
 });
 
 /// A run with no request reads as *not started yet*, never as `0%` success.

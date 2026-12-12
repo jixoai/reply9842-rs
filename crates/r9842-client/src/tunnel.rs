@@ -751,16 +751,29 @@ fn authority(address: std::net::SocketAddr) -> String {
     }
 }
 
+/// Direct dials keep their original wording; proxy failures do not.
+///
+/// `TransportError::Timeout` maps to `SessionError::Protocol`, whose Display
+/// adds `protocol violation:` — on a direct dial that text is a phase
+/// deadline, which is the only evidence there is. For a proxy dial the same
+/// symptom is pre-TLS (`Proxy`, the CONNECT exchange failed) or post-CONNECT
+/// with several possible causes (`ProxyTunnel`); neither is a session
+/// protocol event, and neither message claims a cause it cannot prove.
 fn transport_error(source: r9842_transport::TransportError) -> SessionError {
     use r9842_transport::TransportError;
     match source {
         TransportError::Timeout { phase, timeout } => {
             SessionError::Protocol(format!("{phase} timed out after {timeout:?}"))
         }
-        // The proxy accepted CONNECT and then dropped the flow: that is not a
-        // protocol violation, and the text already names the fix, so it gets
-        // its own variant instead of the generic `protocol violation:` prefix.
-        TransportError::ProxyTunnel { message, .. } => SessionError::ProxyTunnel(message),
+        // A proxy failure is not a session protocol event in either shape: the
+        // `CONNECT` exchange (or the proxy itself) failed before TLS, or the
+        // tunnel carried no handshake. Neither deserves the
+        // `protocol violation:` prefix, and the long explanation travels
+        // separately (`SessionErrorExt::hint`).
+        TransportError::Proxy { message, .. } => SessionError::Proxy(message),
+        TransportError::ProxyTunnel { message, hint, .. } => {
+            SessionError::ProxyTunnel { message, hint }
+        }
         TransportError::Connect { source, .. } | TransportError::Bind { source, .. } => {
             SessionError::Io(source)
         }
@@ -772,6 +785,7 @@ fn transport_error(source: r9842_transport::TransportError) -> SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::SessionErrorExt;
 
     #[test]
     fn authority_formats_ipv6_with_brackets() {
@@ -834,7 +848,9 @@ mod tests {
     /// The two inputs differ by route only: a timeout from a direct dial and a
     /// `ProxyTunnel` from a proxied dial. The assertions pin that the proxy
     /// failure never gains the `protocol violation:` prefix a reader would
-    /// interpret as a server/certificate fault (#22).
+    /// interpret as a server/certificate fault (#22), that its short
+    /// `summary()` is the observation alone, and that the long explanation
+    /// survives in `hint()` (`Record::err_hint`'s source).
     #[test]
     fn transport_errors_keep_the_proxy_and_direct_attributions_apart() {
         use r9842_transport::TransportError;
@@ -851,23 +867,52 @@ mod tests {
             direct.to_string(),
             "protocol violation: TLS handshake timed out after 5s"
         );
+        assert_eq!(direct.hint(), None);
 
         let message = "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
-                       followed (TLS handshake timed out after 5s). Fix: use the direct route; \
-                       or put `IP-CIDR,118.26.39.57/32,DIRECT` ahead of `MATCH`; or try \
-                       another node.";
+                       followed (TLS handshake timed out after 5s)";
+        let hint = "CONNECT 200 only says the proxy accepted the request; it does not prove the \
+                    flow reached the target. Check in this order: (1) dial the same target with \
+                    a direct route; (2) put `IP-CIDR,118.26.39.57/32,DIRECT` ahead of `MATCH`; \
+                    (3) try another node.";
         let proxied = transport_error(TransportError::ProxyTunnel {
             target: "118.26.39.57:28444".to_owned(),
             phase: "TLS handshake",
             timeout: Some(Duration::from_secs(5)),
             message: message.to_owned(),
+            hint: hint.to_owned(),
             source: None,
         });
-        let SessionError::ProxyTunnel(text) = &proxied else {
+        let SessionError::ProxyTunnel {
+            message: kept,
+            hint: kept_hint,
+        } = &proxied
+        else {
             panic!("expected ProxyTunnel, got {proxied:?}");
         };
-        assert_eq!(text, message);
-        assert_eq!(proxied.to_string(), message);
+        assert_eq!(kept, message);
+        assert_eq!(kept_hint, hint);
+        assert_eq!(proxied.summary(), message);
+        assert_eq!(proxied.hint().as_deref(), Some(hint));
+        assert_eq!(proxied.to_string(), format!("{message}\n{hint}"));
         assert!(!proxied.to_string().contains("protocol violation"));
+
+        // A `CONNECT`-phase failure is a proxy error, not a session protocol
+        // event: nothing the target does has been observed yet.
+        let connect = transport_error(TransportError::Proxy {
+            message: "CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 did not complete \
+                      within 10s"
+                .to_owned(),
+            source: None,
+        });
+        assert!(matches!(connect, SessionError::Proxy(_)), "{connect:?}");
+        assert_eq!(connect.hint(), None);
+        // The record text keeps the `proxy error:` prefix the panel's bucket
+        // rule matches, and never claims a protocol violation.
+        assert_eq!(
+            connect.summary(),
+            "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 did not complete within 10s"
+        );
+        assert!(!connect.summary().contains("protocol violation"));
     }
 }

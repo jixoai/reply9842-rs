@@ -69,6 +69,10 @@ export type RecordView = {
   route: string;
   transport: string;
   err: string;
+  /// The long explanation behind `err` (a proxy path's possible causes and
+  /// the order to verify them); empty when there is none. The row's tooltip
+  /// and the 诊断 pane read it; the row's own text stays `err`.
+  errHint: string;
 };
 
 /// Bytes as a person reads them, in the units the screen's headline uses.
@@ -225,6 +229,30 @@ export function clockOf(timeMs: number): string {
 export function shortPath(path: string): string {
   const cut = path.split("?")[0];
   return cut.length <= 28 ? cut : `${cut.slice(0, 27)}…`;
+}
+
+/// The failure as the request row's error column shows it.
+///
+/// The column is narrow (one line) and a kernel error can be 100+ characters:
+/// printing it whole showed `proxy CO…`, which names neither the line nor the
+/// fault (#22). A proxy failure therefore becomes a **label** — the same fact
+/// the kernel's error states, in a phrase that fits — and the full text stays
+/// in the row's tooltip (`ErrorHint`) and in 诊断.
+///
+/// Every other error is already short (`tls handshake eof`, `connection closed
+/// by peer`), so it is returned unchanged; nothing is rewritten that the
+/// column can hold. The function is pure, so a test pins the three shapes
+/// without opening a window.
+export function shortError(err: string): string {
+  const text = err.trim();
+  if (text === "") return "";
+  // `proxy CONNECT to <authority> succeeded, but no TLS handshake followed…`
+  if (/^proxy CONNECT (?:to|for) /.test(text)) return "代理握手失败";
+  // `proxy error: CONNECT … did not complete …` (the CONNECT exchange itself)
+  if (/^proxy error: /.test(text)) return "代理未应答";
+  // Anything this column cannot hold in one piece: cut it rather than let the
+  // layout cut it mid-word with no tooltip behind the remainder.
+  return text.length <= 28 ? text : `${text.slice(0, 27)}…`;
 }
 
 /// Sums the records a caller holds, using only completed requests.
@@ -2017,6 +2045,14 @@ export function failureCause(err: string): FailureCause {
   const text = err.trim().toLowerCase();
   if (text === "") return "other";
   if (text === "downstream gone") return "downstream";
+  // Every proxy-path failure, told by its own prefix. It is a transport
+  // failure of the chosen path, never a configuration refusal and never 其它:
+  // the rule is explicit because a proxy message contains no `tls`/`timeout`
+  // word (CONNECT happens before TLS), so the later branches only matched it
+  // by accident (`timed out after`, if at all).
+  if (text.startsWith("proxy connect") || text.startsWith("proxy error")) {
+    return "transport";
+  }
   // Configuration refusals. Each is a whole phrase the policy or the handshake
   // writes; none of them is a substring of a transport message. (Before this,
   // `route pool` alone matched `session is unusable: route pool has no dial

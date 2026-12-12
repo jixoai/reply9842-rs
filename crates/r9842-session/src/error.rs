@@ -30,16 +30,35 @@ pub enum SessionError {
     #[error("protocol violation: {0}")]
     Protocol(String),
 
-    /// The proxy acknowledged `CONNECT`, but the TLS handshake over the tunnel
-    /// it opened never completed.
+    /// The proxy accepted `CONNECT`, but no TLS handshake followed — a
+    /// multi-cause proxy-path failure, not a session protocol event.
     ///
-    /// Deliberately separate from [`Self::Protocol`]: no session frame was
-    /// exchanged, so calling it a protocol violation would point the reader at
-    /// the server or its certificate. The message names the target and the
-    /// phase and then the actionable fixes; it is produced by the transport
-    /// layer's proxy-tunnel attribution and forwarded verbatim.
-    #[error("{0}")]
-    ProxyTunnel(String),
+    /// `Display` prints the short observation and then the long explanation
+    /// (possible causes and the order to verify them). The client kernel
+    /// reads the two fields separately (`SessionErrorExt::summary` /
+    /// `SessionErrorExt::hint`), so a narrow record column gets only the
+    /// observation. Deliberately separate from [`Self::Protocol`]: no session
+    /// frame was exchanged, and `CONNECT 200` does not prove the proxy reached
+    /// the target, so calling any of this a protocol violation would be false.
+    #[error("{message}\n{hint}")]
+    ProxyTunnel {
+        /// One-line observation (`proxy CONNECT to …: no TLS handshake …`).
+        message: String,
+        /// Possible causes and the verification order.
+        hint: String,
+    },
+
+    /// A proxy failure before the tunnel was established: the `CONNECT`
+    /// exchange timed out, the proxy refused it, or the proxy could not be
+    /// reached.
+    ///
+    /// Not a protocol violation: nothing was parsed off the wire, and the
+    /// proxy answered (or did not) before this client spoke TLS. The
+    /// `proxy error:` prefix is part of the text (it is not re-added by a
+    /// wrapper), so the panel's failure buckets can recognise a proxy fault
+    /// by its prefix alone.
+    #[error("proxy error: {0}")]
+    Proxy(String),
 
     /// A request- or connection-level `ERROR` frame.
     ///

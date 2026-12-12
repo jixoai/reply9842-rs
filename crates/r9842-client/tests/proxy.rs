@@ -103,24 +103,42 @@ async fn a_proxy_that_acknowledges_connect_and_closes_is_a_proxy_tunnel_error() 
         "unexpected CONNECT request: {head:?}"
     );
 
-    let SessionError::ProxyTunnel(message) = &error else {
+    let SessionError::ProxyTunnel { message, hint } = &error else {
         panic!("expected ProxyTunnel, got {error:?}");
     };
+    // The short line: what was observed. It fits a narrow row and never calls
+    // itself a protocol violation.
+    assert!(
+        message.contains("proxy CONNECT to 127.0.0.1:28444"),
+        "{message}"
+    );
+    assert!(message.contains("no TLS handshake followed"), "{message}");
+    assert!(!message.contains("protocol violation"), "{message}");
+    assert!(
+        !message.contains("not a server or certificate failure"),
+        "CONNECT 200 does not prove the target was reached: {message}"
+    );
+    // The long explanation: several causes and a verification order, not one
+    // asserted cause. It is the hint (diagnostics), never the record column.
+    assert!(
+        hint.contains("does not prove the flow reached the target"),
+        "{hint}"
+    );
+    assert!(hint.contains("target port is closed"), "{hint}");
+    assert!(hint.contains("extra hop"), "{hint}");
+    assert!(hint.contains("something on the path resets"), "{hint}");
+    assert!(
+        hint.contains("Check in this order: (1) dial the same target with a direct route"),
+        "the direct dial must be the first verification step: {hint}"
+    );
+    assert!(
+        hint.contains("IP-CIDR,127.0.0.1/32,DIRECT"),
+        "an IP target gets an IP-CIDR rule: {hint}"
+    );
+    // The error's Display keeps both paragraphs, so a non-record consumer
+    // (the CLI probe, a log) still sees the explanation.
     let text = error.to_string();
-    assert!(text.contains("CONNECT"), "{text}");
-    assert!(text.contains("did not carry the flow"), "{text}");
-    assert!(
-        text.contains("IP-CIDR,127.0.0.1/32,DIRECT"),
-        "an IP target gets an IP-CIDR rule: {text}"
-    );
-    assert!(text.contains("direct route"), "{text}");
-    assert!(text.contains("another node"), "{text}");
-    assert!(
-        !text.contains("protocol violation"),
-        "the proxy path is not a protocol violation: {text}"
-    );
-    // The stored field is the same actionable text the display prints.
-    assert_eq!(&text, message);
+    assert_eq!(text, format!("{message}\n{hint}"));
 }
 
 /// The direct path must never acquire the proxy attribution: a server that
@@ -153,7 +171,7 @@ async fn a_direct_handshake_timeout_is_never_a_proxy_tunnel_error() {
         .err()
         .expect("a silent server cannot complete a session");
     assert!(
-        !matches!(error, SessionError::ProxyTunnel(_)),
+        !matches!(error, SessionError::ProxyTunnel { .. }),
         "a direct dial has no proxy to blame: {error:?}"
     );
     assert!(

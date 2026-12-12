@@ -69,8 +69,16 @@ pub trait SessionErrorExt {
     fn is_resumable(&self) -> bool;
 
     /// A short diagnostic string suitable for a failed
-    /// [`Record`](crate::Record).
+    /// [`Record`](crate::Record) column.
     fn summary(&self) -> String;
+
+    /// The long explanation, when this error has one.
+    ///
+    /// Only [`SessionError::ProxyTunnel`] carries a second paragraph (the
+    /// possible causes and the verification order). A short record
+    /// (`.summary()`) goes in a narrow column; the full text goes to
+    /// `Record::err_hint` and to the diagnostics pane.
+    fn hint(&self) -> Option<String>;
 }
 
 impl SessionErrorExt for SessionError {
@@ -108,7 +116,20 @@ impl SessionErrorExt for SessionError {
     }
 
     fn summary(&self) -> String {
-        self.to_string()
+        match self {
+            // A proxy failure's `Display` is two paragraphs; a record column
+            // has one row to spend, so it gets the observation only. The
+            // explanation travels in `hint()`/`Record::err_hint`.
+            Self::ProxyTunnel { message, .. } => message.clone(),
+            _ => self.to_string(),
+        }
+    }
+
+    fn hint(&self) -> Option<String> {
+        match self {
+            Self::ProxyTunnel { hint, .. } => Some(hint.clone()),
+            _ => None,
+        }
     }
 }
 

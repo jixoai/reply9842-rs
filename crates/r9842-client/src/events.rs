@@ -153,7 +153,19 @@ pub struct Record {
     /// Transport actually used (`tcp`/`quic`).
     pub transport: &'static str,
     /// Failure description; empty on success.
+    ///
+    /// Short by design: a request row and the tray footer each have one line
+    /// to spend. A failure that carries a long explanation puts it in
+    /// [`Record::err_hint`], so the narrow column shows the observation and a
+    /// diagnostics pane can show the rest.
     pub err: String,
+    /// The long explanation behind [`Record::err`], empty when there is none.
+    ///
+    /// Today only a proxy-path failure sets it (the possible causes and the
+    /// order to verify them). The error's `Display` prints both paragraphs;
+    /// the record splits them so a 56-point column is not truncated to a few
+    /// characters while the full text stays available on hover and in 诊断.
+    pub err_hint: String,
 }
 
 /// Receives [`Event`]s without blocking the request path.

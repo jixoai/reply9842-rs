@@ -267,17 +267,36 @@ pub async fn dial_via_proxy(
 /// IP literal. On success the returned stream is the raw tunnel to `target`.
 /// The deadline covers proxy DNS resolution, every proxy TCP connect attempt
 /// and the CONNECT response.
+///
+/// A deadline hit is [`TransportError::Proxy`], not [`TransportError::Timeout`]:
+/// the proxy (not the target) failed to answer the exchange, and calling it a
+/// timeout of the tunnel would put a proxy fault in the same bucket as a
+/// server that stopped answering TLS.
 pub async fn dial_via_proxy_with_timeout(
     proxy: &ProxySpec,
     target: SocketAddr,
     deadline: Duration,
 ) -> Result<TcpStream, TransportError> {
+    proxy_connect(proxy, &target.to_string(), deadline).await
+}
+
+/// Runs the `CONNECT` exchange under one deadline, with proxy-path errors.
+async fn proxy_connect(
+    proxy: &ProxySpec,
+    authority: &str,
+    deadline: Duration,
+) -> Result<TcpStream, TransportError> {
     match proxy.protocol {
-        ProxyProtocol::HttpConnect => timeout(deadline, http_connect(proxy, &target.to_string()))
+        ProxyProtocol::HttpConnect => timeout(deadline, http_connect(proxy, authority))
             .await
-            .map_err(|_| TransportError::Timeout {
-                phase: "proxy CONNECT",
-                timeout: deadline,
+            .map_err(|_| {
+                // `TransportError::Proxy`'s Display already prefixes `proxy error:`,
+                // so the message starts at `CONNECT`.
+                TransportError::proxy(format!(
+                    "CONNECT to {authority} through {} did not complete within {deadline:?} \
+                 (the proxy never answered the CONNECT exchange; no TLS was attempted)",
+                    proxy.authority()
+                ))
             })?,
         ProxyProtocol::Socks5 => Err(TransportError::Unsupported {
             what: "SOCKS5 proxy dialing",
@@ -342,12 +361,14 @@ pub async fn dial_via_proxy_host_with_timeout(
                     ),
                 }))
             };
-            timeout(deadline, exchange)
-                .await
-                .map_err(|_| TransportError::Timeout {
-                    phase: "proxy CONNECT",
-                    timeout: deadline,
-                })?
+            timeout(deadline, exchange).await.map_err(|_| {
+                TransportError::proxy(format!(
+                    "CONNECT for {host}:{port} through {} did not complete within \
+                         {deadline:?} (the proxy never answered the CONNECT exchange; no TLS \
+                         was attempted)",
+                    proxy.authority()
+                ))
+            })?
         }
         ProxyProtocol::Socks5 => Err(TransportError::Unsupported {
             what: "SOCKS5 proxy dialing",
@@ -378,17 +399,7 @@ pub async fn dial_via_proxy_authority_with_timeout(
     deadline: Duration,
 ) -> Result<TcpStream, TransportError> {
     validate_authority(authority)?;
-    match proxy.protocol {
-        ProxyProtocol::HttpConnect => timeout(deadline, http_connect(proxy, authority))
-            .await
-            .map_err(|_| TransportError::Timeout {
-                phase: "proxy CONNECT",
-                timeout: deadline,
-            })?,
-        ProxyProtocol::Socks5 => Err(TransportError::Unsupported {
-            what: "SOCKS5 proxy dialing",
-        }),
-    }
+    proxy_connect(proxy, authority, deadline).await
 }
 
 async fn http_connect(proxy: &ProxySpec, authority: &str) -> Result<TcpStream, TransportError> {
@@ -437,8 +448,17 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<(), TransportEr
             continue;
         }
         if !(200..300).contains(&status) {
+            // The proxy's own answer, not anything the target sent. A 407 is
+            // the conventional case (the client offers no credentials, and
+            // proxy authentication is not implemented), so it gets the
+            // specific reason rather than a bare status number.
+            let reason = if status == 407 {
+                "the proxy requires authentication, which this client does not send"
+            } else {
+                "the proxy refused the CONNECT request, so the connection never reached TLS"
+            };
             return Err(TransportError::proxy(format!(
-                "proxy CONNECT rejected with status {status}"
+                "CONNECT to the target answered status {status}: {reason}"
             )));
         }
         return Ok(());

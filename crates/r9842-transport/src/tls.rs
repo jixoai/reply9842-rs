@@ -159,15 +159,15 @@ fn authority_host(authority: &str) -> &str {
 
 /// The exact-rule example for the proxy's routing table.
 ///
-/// A target written as an IP literal gets an `IP-CIDR` rule; a host name gets
-/// a `DOMAIN` rule. Clash (and mihomo/sing-box) accepts both forms, and a rule
-/// placed before `MATCH` overrides whatever broad rule pulled the flow into a
-/// node.
+/// A target written as an IP literal gets an `IP-CIDR` rule (`IP-CIDR6` for an
+/// IPv6 literal — mihomo parses the rule by address family and rejects a v6
+/// prefix under `IP-CIDR`); a host name gets a `DOMAIN` rule. A rule placed
+/// before `MATCH` overrides whatever broad rule selected a node.
 #[cfg(feature = "proxy-dial")]
 fn exact_rule(authority: &str) -> String {
     let host = authority_host(authority);
     match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(_)) => format!("IP-CIDR,{host}/128,DIRECT"),
+        Ok(std::net::IpAddr::V6(_)) => format!("IP-CIDR6,{host}/128,DIRECT"),
         Ok(std::net::IpAddr::V4(_)) => format!("IP-CIDR,{host}/32,DIRECT"),
         Err(_) => format!("DOMAIN,{host},DIRECT"),
     }
@@ -175,22 +175,27 @@ fn exact_rule(authority: &str) -> String {
 
 /// Attributes a post-`CONNECT` handshake failure to the proxy path.
 ///
-/// Re-attributed: a timeout or an I/O failure (no TLS response ever arrived),
-/// and a rustls `InvalidMessage` failure (the tunnel carried something that
-/// was not a TLS handshake — a node's HTML error page, for instance). All
-/// three mean the flow the proxy accepted did not become a handshake with
-/// this server. Everything else keeps its own attribution: a certificate
-/// verdict or a TLS alert proves the server answered over TLS (so the proxy
-/// did carry the flow), and a `Config` error is local misuse. The same timeout
-/// on a direct dial stays [`TransportError::Timeout`] — there it really is the
-/// server or the path.
+/// `CONNECT 200` proves only that the proxy accepted the request — a
+/// rule-based router may answer before it has connected upstream. The failure
+/// is therefore attributed to the **proxy path** without claiming which cause
+/// it was: a node that cannot reach the target, a closed/resetting target
+/// port, a handshake that outlasts the deadline because the proxy adds a hop,
+/// or an intermediary resetting the flow. The hint lists those causes and the
+/// order to verify them (direct dial first).
+///
+/// Re-attributed: a timeout, an I/O close, and a rustls `InvalidContentType`
+/// (the tunnel carried something that is not TLS — an HTML error page). A TLS
+/// alert, certificate verdict or any other rustls error proves the peer
+/// answered with TLS, so those keep [`TransportError::Tls`]; a `Config` error
+/// is local misuse. The same timeout on a direct dial stays
+/// [`TransportError::Timeout`].
 #[cfg(feature = "proxy-dial")]
 fn proxy_tunnel_error(authority: &str, error: TransportError) -> TransportError {
-    let (phase, timeout, reason, source) = match error {
+    let (phase, timeout, detail, source) = match error {
         TransportError::Timeout { phase, timeout } => (
             phase,
             Some(timeout),
-            format!("no TLS handshake followed ({phase} timed out after {timeout:?})"),
+            format!("{phase} timed out after {timeout:?}"),
             None,
         ),
         TransportError::Io(source) => (
@@ -199,20 +204,24 @@ fn proxy_tunnel_error(authority: &str, error: TransportError) -> TransportError 
             format!("the connection closed before any TLS response ({source})"),
             Some(Box::new(source) as Box<dyn std::error::Error + Send + Sync>),
         ),
-        TransportError::Tls { source } => {
-            let not_tls = matches!(
+        // Only a wrong record content type means "this is not TLS at all".
+        // Every other `InvalidMessage` (unknown version, missing key exchange,
+        // unexpected handshake message, ...) is a fault of a TLS peer, so it
+        // stays `Tls`: attributing it to the proxy would be unfounded.
+        TransportError::Tls { source }
+            if matches!(
                 source
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
-                Some(rustls::Error::InvalidMessage(_))
-            );
-            if !not_tls {
-                return TransportError::Tls { source };
-            }
+                Some(rustls::Error::InvalidMessage(
+                    rustls::InvalidMessage::InvalidContentType
+                ))
+            ) =>
+        {
             (
                 "TLS handshake",
                 None,
-                format!("the bytes over the tunnel were not a TLS handshake ({source})"),
+                format!("the bytes over the tunnel were not TLS ({source})"),
                 Some(Box::new(source) as Box<dyn std::error::Error + Send + Sync>),
             )
         }
@@ -224,13 +233,20 @@ fn proxy_tunnel_error(authority: &str, error: TransportError) -> TransportError 
         phase,
         timeout,
         message: format!(
-            "proxy CONNECT to {authority} succeeded, but {reason}. The proxy answered CONNECT \
-             and then did not carry the flow to the target: a rule-based router (Clash, mihomo, \
-             sing-box, ...) can send it into a node through a broad rule (`GEOIP,CN,DIRECT` does \
-             not match a target outside mainland China, so the flow falls through to `MATCH`), \
-             and that node may not reach a non-standard port. This is not a server or \
-             certificate failure. Fix: use the direct route; or put `{rule}` ahead of `MATCH` \
-             in the router's rules; or try another node."
+            "proxy CONNECT to {authority} succeeded, but no TLS handshake followed ({detail})"
+        ),
+        hint: format!(
+            "CONNECT 200 only says the proxy accepted the request; it does not prove the flow \
+             reached the target. Possible causes: the proxy selected a node or path that cannot \
+             reach {authority}; the target port is closed or resets connections; the target is \
+             slow enough that the proxy's extra hop pushed the handshake past the deadline; or \
+             something on the path resets or blocks TLS. Check in this order: (1) dial the same \
+             target with a direct route — if that completes, the failure is on the proxy path; \
+             (2) look at the router's rule for this target — a broad rule (for example \
+             `GEOIP,CN,DIRECT` does not match a target outside mainland China) can fall through \
+             to `MATCH` and select a node; put `{rule}` ahead of `MATCH`, or switch to a node \
+             that can reach the port; (3) repeat with another node, and compare a direct \
+             `openssl s_client` against the same target."
         ),
         source,
     }
@@ -426,9 +442,10 @@ impl TlsConnector {
     /// the handshake then uses this connector's handshake deadline.
     ///
     /// A handshake that fails after the proxy accepted `CONNECT` is reported
-    /// as [`TransportError::ProxyTunnel`], not as a TLS or timeout error: it
-    /// says the proxy did not carry the flow to the target, not that the
-    /// target refused it.
+    /// as [`TransportError::ProxyTunnel`] with a multi-cause explanation;
+    /// failures of the `CONNECT` exchange itself are [`TransportError::Proxy`].
+    /// Neither is reported as a TLS or timeout error of the target, because
+    /// `CONNECT 200` does not prove the proxy reached it.
     #[cfg(feature = "proxy-dial")]
     pub async fn connect_via_proxy(
         &self,
@@ -756,5 +773,66 @@ mod tests {
             TlsConnector::from_config(config),
             Err(TransportError::Config { .. })
         ));
+    }
+
+    /// The classifier's boundary, pinned without a socket.
+    ///
+    /// Two mutations that used to leave the suite green now fail:
+    ///
+    ///  * widening `InvalidContentType` back to `InvalidMessage` re-attributes
+    ///    a server's *TLS* fault (`UnknownProtocolVersion`, …) to the proxy;
+    ///  * forcing the not-TLS check off keeps a 403 interception page as a
+    ///    `Tls` error, which reads as a certificate problem.
+    #[cfg(feature = "proxy-dial")]
+    #[test]
+    fn only_non_tls_bytes_are_re_attributed_from_a_tls_error() {
+        fn shape(rustls_error: rustls::Error) -> &'static str {
+            let source = io::Error::other(rustls_error);
+            match proxy_tunnel_error("127.0.0.1:443", TransportError::Tls { source }) {
+                TransportError::ProxyTunnel { .. } => "proxy",
+                TransportError::Tls { .. } => "tls",
+                _ => "other",
+            }
+        }
+
+        // A record whose content type is not TLS at all: an HTML error page.
+        assert_eq!(
+            shape(rustls::Error::InvalidMessage(
+                rustls::InvalidMessage::InvalidContentType
+            )),
+            "proxy"
+        );
+
+        // Every other rustls error proves a TLS peer answered.
+        for error in [
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::UnknownProtocolVersion),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidServerName),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::MissingKeyExchange),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::NoSignatureSchemes),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::UnexpectedMessage("x")),
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+        ] {
+            assert_eq!(
+                shape(error.clone()),
+                "tls",
+                "{error:?} came from a TLS peer, so it is not the proxy's fault"
+            );
+        }
+    }
+
+    /// The advice's rule form follows the authority's address family.
+    #[cfg(feature = "proxy-dial")]
+    #[test]
+    fn the_advice_rule_matches_the_authority_family() {
+        assert_eq!(
+            exact_rule("118.26.39.57:28444"),
+            "IP-CIDR,118.26.39.57/32,DIRECT"
+        );
+        assert_eq!(exact_rule("[::1]:28444"), "IP-CIDR6,::1/128,DIRECT");
+        assert_eq!(
+            exact_rule("magpie.aiweb.xin:28444"),
+            "DOMAIN,magpie.aiweb.xin,DIRECT"
+        );
     }
 }

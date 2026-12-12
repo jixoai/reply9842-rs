@@ -216,6 +216,7 @@ const UNKNOWN_AT_START: &[&str] = &[
     "ms_total",
     "ms_upstream",
     "err",
+    "err_hint",
 ];
 
 /// Fields still unknown when the response head arrives.
@@ -230,6 +231,7 @@ const UNKNOWN_AT_HEAD: &[&str] = &[
     "ms_upstream",
     "route",
     "err",
+    "err_hint",
 ];
 
 /// Fields still unknown while the body streams (or after a route switch).
@@ -243,6 +245,7 @@ const UNKNOWN_AT_CHUNK: &[&str] = &[
     "ms_upstream",
     "route",
     "err",
+    "err_hint",
 ];
 
 /// Fields still unknown at a resume/miss bookkeeping event.
@@ -257,6 +260,7 @@ const UNKNOWN_AT_RESUME: &[&str] = &[
     "ms_total",
     "ms_upstream",
     "err",
+    "err_hint",
 ];
 
 /// Fields still unknown at a `DELTA_MISS` event (it names no route).
@@ -272,6 +276,7 @@ const UNKNOWN_AT_DELTA_MISS: &[&str] = &[
     "ms_upstream",
     "route",
     "err",
+    "err_hint",
 ];
 
 /// Fields still unknown when only the route identity changes.
@@ -287,6 +292,7 @@ const UNKNOWN_AT_ROUTE_CHANGE: &[&str] = &[
     "ms_upstream",
     "route",
     "err",
+    "err_hint",
 ];
 
 /// Writes `"name":null` for each absent accounting key.
@@ -326,7 +332,8 @@ fn write_record(out: &mut impl Write, record: &Record) -> io::Result<()> {
     write!(out, ",\"ms_upstream\":{}", record.ms_upstream)?;
     write!(out, ",\"route\":{}", json_string(&record.route))?;
     write!(out, ",\"transport\":{}", json_string(record.transport))?;
-    write!(out, ",\"err\":{}", json_string(&record.err))
+    write!(out, ",\"err\":{}", json_string(&record.err))?;
+    write!(out, ",\"err_hint\":{}", json_string(&record.err_hint))
 }
 
 /// Quotes `value` as a JSON string.
@@ -386,6 +393,7 @@ mod tests {
             route: "default".to_owned(),
             transport: "tcp",
             err: String::new(),
+            err_hint: String::new(),
         }
     }
 
@@ -428,6 +436,10 @@ mod tests {
             "ms_upstream",
             "route",
             "err",
+            // The long explanation a failure can carry (a proxy path's
+            // multi-cause hint). A consumer that reads only `err` gets the
+            // observation; the diagnostics that need the rest read this.
+            "err_hint",
         ];
         let mut lines = Vec::new();
         let mut record = record();

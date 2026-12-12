@@ -186,7 +186,7 @@ async fn oversized_response_head_is_rejected() {
 }
 
 #[tokio::test]
-async fn connect_response_timeout_is_reported() {
+async fn connect_response_timeout_is_a_proxy_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -201,16 +201,20 @@ async fn connect_response_timeout_is_reported() {
     let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(100))
         .await
         .unwrap_err();
+    // The proxy did not answer the CONNECT exchange: this is a proxy fault
+    // before TLS, not a timeout of the target's handshake. It must not name
+    // itself a protocol violation either.
     assert!(
-        matches!(
-            error,
-            TransportError::Timeout {
-                phase: "proxy CONNECT",
-                ..
-            }
-        ),
-        "expected a proxy CONNECT timeout, got {error:?}"
+        matches!(error, TransportError::Proxy { .. }),
+        "expected a proxy error, got {error:?}"
     );
+    let text = error.to_string();
+    assert!(text.contains("did not complete within 100ms"), "{text}");
+    assert!(
+        text.contains("never answered the CONNECT exchange"),
+        "{text}"
+    );
+    assert!(!text.contains("protocol violation"), "{text}");
     common::join(server).await;
 }
 
@@ -361,6 +365,54 @@ async fn tls_handshake_over_proxy_tunnel() {
     common::join(proxy_server).await;
 }
 
+/// A proxy/portal that answers `CONNECT 200` and then sends an HTTP block
+/// page instead of a TLS handshake.
+///
+/// The first record's content type is `H` (`GET / HTTP/1.1`), not a TLS type,
+/// so rustls reports `InvalidContentType`. The bytes prove the target never
+/// received the ClientHello, so this is the proxy path — and the same check
+/// must not swallow a TLS alert or a certificate error (they are pinned in
+/// `tls.rs`'s classifier test).
+#[tokio::test]
+async fn an_http_block_page_over_the_tunnel_is_a_proxy_tunnel_error() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut client, _peer) = proxy_listener.accept().await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(&format!("CONNECT {target} ")));
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        // Plaintext HTTP, the shape of an interception page. `GET ` starts
+        // with `0x47`, which is not a valid TLS content type.
+        client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let connector = TlsConnector::insecure().unwrap();
+    let error = connector
+        .connect_via_proxy(&proxy, target, "localhost")
+        .await
+        .unwrap_err();
+    let TransportError::ProxyTunnel { message, hint, .. } = &error else {
+        panic!("an HTTP block page must be a proxy-path failure, got {error:?}");
+    };
+    assert!(message.contains("were not TLS"), "{message}");
+    assert!(
+        hint.contains("does not prove the flow reached the target"),
+        "{hint}"
+    );
+    common::join(server).await;
+}
+
 /// A proxy that answers `CONNECT 200` and then forwards nothing, like Clash
 /// sending the flow into a node that cannot reach the target port.
 ///
@@ -394,33 +446,56 @@ async fn proxy_connect_200_without_forwarding_is_a_proxy_tunnel_error() {
         .connect_via_proxy(&proxy, target, "localhost")
         .await
         .unwrap_err();
-    let TransportError::ProxyTunnel { phase, timeout, .. } = &error else {
+    let TransportError::ProxyTunnel {
+        message,
+        hint,
+        phase,
+        timeout,
+        ..
+    } = &error
+    else {
         panic!("expected ProxyTunnel, got {error:?}");
     };
     assert_eq!(*phase, "TLS handshake");
     assert_eq!(*timeout, Some(Duration::from_millis(200)));
+    // The short line states the observation, with the technical phase and
+    // deadline, and asserts no cause.
+    assert!(
+        message.contains("proxy CONNECT to 127.0.0.1:443"),
+        "{message}"
+    );
+    assert!(message.contains("succeeded"), "{message}");
+    assert!(message.contains("no TLS handshake followed"), "{message}");
+    assert!(
+        message.contains("TLS handshake timed out after 200ms"),
+        "{message}"
+    );
+    assert!(!message.contains("protocol violation"), "{message}");
+    assert!(
+        !message.contains("not a server or certificate failure"),
+        "CONNECT 200 does not prove the target was reached: {message}"
+    );
+    // The hint lists several causes and the order to verify them: the direct
+    // dial is the step, not a conclusion.
+    assert!(
+        hint.contains("does not prove the flow reached the target"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("Check in this order: (1) dial the same target with a direct route"),
+        "{hint}"
+    );
+    assert!(hint.contains("target port is closed"), "{hint}");
+    assert!(hint.contains("IP-CIDR,127.0.0.1/32,DIRECT"), "{hint}");
+    assert!(hint.contains("another node"), "{hint}");
     let text = error.to_string();
-    // The message says the proxy answered and then failed to carry the flow,
-    // keeps the technical phase/deadline, and gives the actionable fixes.
-    assert!(text.contains("CONNECT"), "{text}");
-    assert!(text.contains("succeeded"), "{text}");
-    assert!(text.contains("did not carry the flow"), "{text}");
-    assert!(
-        text.contains("TLS handshake timed out after 200ms"),
-        "{text}"
-    );
-    assert!(text.contains("direct route"), "{text}");
-    assert!(text.contains("IP-CIDR,127.0.0.1/32,DIRECT"), "{text}");
-    assert!(text.contains("another node"), "{text}");
-    assert!(
-        !text.contains("protocol violation"),
-        "a proxy path failure is not a protocol violation: {text}"
-    );
+    assert_eq!(text, format!("{message}\n{hint}"));
     common::join(server).await;
 }
 
-/// A host-name authority gets a `DOMAIN` rule in the advice, an IP literal an
-/// `IP-CIDR` one: the two forms Clash accepts are different.
+/// A host-name authority gets a `DOMAIN` rule in the advice, an IPv4 literal
+/// an `IP-CIDR` one, an IPv6 literal an `IP-CIDR6` one: mihomo parses the rule
+/// by address family, so `IP-CIDR` with a v6 prefix is rejected.
 #[tokio::test]
 async fn proxy_tunnel_advice_matches_the_authority_form() {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

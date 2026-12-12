@@ -468,7 +468,16 @@ pub struct RecordView {
     /// Transport actually used (`tcp`/`quic`).
     transport: String,
     /// Failure description; empty on success.
+    ///
+    /// Short: a row has one line and the error column is 56 points wide. A
+    /// failure with a long explanation (a proxy path's possible causes) keeps
+    /// it in `err_hint`.
     err: String,
+    /// The long explanation behind `err`, empty when there is none.
+    ///
+    /// The row's tooltip and the 诊断 pane read it; the row's own text stays
+    /// `err`, so a 600-character hint is never cut to `proxy CO…`.
+    err_hint: String,
 }
 
 impl RecordView {
@@ -493,6 +502,7 @@ impl RecordView {
             route: record.route.clone(),
             transport: record.transport.to_owned(),
             err: record.err.clone(),
+            err_hint: record.err_hint.clone(),
         }
     }
 }
@@ -530,14 +540,16 @@ struct Counters {
     /// not from the 50-entry ring, whose span is a bounded sample rather than
     /// the socket's own clock.
     down_wire: u64,
-    /// The last failed request, as the kernel described it: its route and its
-    /// `Record::err`. This is the only thing on the panel that can explain a
-    /// request that came back as a 502 — the counters say *that* it failed,
-    /// this says *why* (`tls handshake eof`, `no route could reach …`).
+    /// The last failed request, as the kernel described it: `(route, err,
+    /// err_hint)` — its route, its short line, and the long explanation when
+    /// the error has one.
     ///
-    /// Empty when no request has failed yet, which is distinct from "failed
-    /// with no message".
-    last_failure: Option<(String, String)>,
+    /// This is the only thing on the panel that can explain a request that
+    /// came back as a 502 — the counters say *that* it failed, this says
+    /// *why* (`tls handshake eof`, `no route could reach …`). Empty when no
+    /// request has failed yet, which is distinct from "failed with no
+    /// message".
+    last_failure: Option<(String, String, String)>,
     routes: HashMap<String, RouteCounters>,
     /// The last [`RECENT_CAPACITY`] completed or failed requests, newest
     /// first. A ring: the panel's stream reads it, and the hour window sums
@@ -622,7 +634,11 @@ impl Accumulator {
             }
             Event::Failed { record } => {
                 state.failed = state.failed.saturating_add(1);
-                state.last_failure = Some((record.route.clone(), record.err.clone()));
+                state.last_failure = Some((
+                    record.route.clone(),
+                    record.err.clone(),
+                    record.err_hint.clone(),
+                ));
                 let row = state.routes.entry(record.route.clone()).or_default();
                 row.failed = row.failed.saturating_add(1);
                 // A failed request is part of the stream — a reader must see
@@ -865,6 +881,7 @@ impl nsh_core::fake::Fake for Recorder {
                 route,
                 transport: leak(&text("transport")),
                 err: text("err"),
+                err_hint: text("errHint"),
                 ..Record::default()
             };
             let ok = object
@@ -1482,7 +1499,7 @@ impl Listener {
             .state()
             .last_failure
             .as_ref()
-            .map(|(route, _)| route.clone())
+            .map(|(route, _, _)| route.clone())
             .unwrap_or_default()
     }
 
@@ -1490,24 +1507,46 @@ impl Listener {
     /// (`tls handshake eof`, `all routes failed: …`), empty when none failed.
     ///
     /// This is what turns a bare `502` back into a diagnosis: the status code
-    /// tells a caller the request did not get through, and this says why.
+    /// tells a caller the request did not get through, and this says why. The
+    /// short observation only; the long explanation of a proxy-path failure is
+    /// [`Self::last_failure_hint`].
     #[getter]
     pub fn last_failure(&self) -> String {
         self.stats
             .state()
             .last_failure
             .as_ref()
-            .map(|(route, err)| {
-                // The route is part of the message because with several
-                // routes "handshake failed" does not say which one was
-                // tried, and the answer that matters is which row to fix.
-                if route.is_empty() {
-                    err.clone()
-                } else {
-                    format!("{route}: {err}")
-                }
-            })
+            .map(|failure| self.failure_line(failure))
             .unwrap_or_default()
+    }
+
+    /// The long explanation behind [`Self::last_failure`], empty when it has
+    /// none.
+    ///
+    /// 诊断 prints it under the short line: a proxy path's possible causes
+    /// and the order to verify them do not fit (and would not be honest) in a
+    /// one-line column.
+    #[getter]
+    pub fn last_failure_hint(&self) -> String {
+        self.stats
+            .state()
+            .last_failure
+            .as_ref()
+            .map(|(_, _, hint)| hint.clone())
+            .unwrap_or_default()
+    }
+
+    /// `route: observation`, the panel's one-line failure.
+    fn failure_line(&self, failure: &(String, String, String)) -> String {
+        let (route, err, _) = failure;
+        // The route is part of the message because with several routes
+        // "handshake failed" does not say which one was tried, and the answer
+        // that matters is which row to fix.
+        if route.is_empty() {
+            err.clone()
+        } else {
+            format!("{route}: {err}")
+        }
     }
 
     /// The route ids the kernel was configured with, in order.
@@ -2477,6 +2516,41 @@ mod tests {
             "x: tls handshake eof",
             "the message must name the route, and must be the kernel's words"
         );
+        // No long explanation for an ordinary dial error.
+        assert_eq!(listener.last_failure_hint(), "");
+        listener.stop();
+    }
+
+    /// A proxy-path failure's long explanation reaches 诊断 without the
+    /// 56-point row ever printing it.
+    ///
+    /// `Record::err` is the short observation, `Record::err_hint` is the
+    /// multi-cause paragraph; the panel's two getters must hand each to the
+    /// place that can show it.
+    #[test]
+    fn a_proxy_failures_long_hint_is_reported_apart_from_its_short_line() {
+        let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
+        listener.stats.emit(&Event::Failed {
+            record: Record {
+                route: "x".to_owned(),
+                err: "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+                      followed (TLS handshake timed out after 5s)"
+                    .to_owned(),
+                err_hint: "CONNECT 200 only says the proxy accepted the request; it does not \
+                           prove the flow reached the target. Check in this order: (1) dial the \
+                           same target with a direct route; ..."
+                    .to_owned(),
+                ..Record::default()
+            },
+        });
+        let short = listener.last_failure();
+        assert!(short.starts_with("x: proxy CONNECT to 118.26.39.57:28444"), "{short}");
+        assert!(
+            !short.contains("Check in this order"),
+            "the row's line must not carry the long paragraph: {short}"
+        );
+        let hint = listener.last_failure_hint();
+        assert!(hint.contains("Check in this order: (1) dial the same target"), "{hint}");
         listener.stop();
     }
 

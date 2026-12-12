@@ -46,6 +46,7 @@ import {
   rateLabel,
   routeMixChips,
   rowVerdict,
+  shortError,
   shortPath,
   slotLabel,
   slotWidthOf,
@@ -149,9 +150,11 @@ type Route = {
 ///    app cannot promise is running. Its label also warns about the routing
 ///    trap in #22: a rule-based router can send this flow into a node through a
 ///    broad rule (`GEOIP,CN,DIRECT` does not match a target outside mainland
-///    China, so it falls through to `MATCH`), and that node may not reach the
-///    non-standard port — the symptom is `CONNECT 200` followed by a dead TLS
-///    handshake.
+///    China, so it falls through to `MATCH`), and that path may not reach the
+///    port — the symptom is `CONNECT 200` followed by a dead TLS handshake.
+///    `CONNECT 200` alone proves nothing (a router may answer before it
+///    connects upstream), so the label's first step is the same one the
+///    kernel's error names: an exact rule sending the flow `DIRECT`.
 ///
 /// `RoutePolicy::new` keeps only enabled routes, and `Config::normalize`
 /// rejects a list with none, so exactly one enabled route is both valid and
@@ -199,8 +202,9 @@ function defaultRoutes(): Route[] {
       disabledWhy:
         "经本机 HTTP 代理连同一台服务器；需要 Clash 在 17890 上运行时才启用。" +
         "注意 Clash 按 GEOIP 分流：目标 118.26.39.57 在香港，GEOIP,CN,DIRECT 不匹配，" +
-        "会落到 MATCH 走代理节点，节点到非标端口 28444 可能不通（CONNECT 200 后握手超时）；" +
-        "可加 IP-CIDR,118.26.39.57/32,节点名 放在 MATCH 之前，或改用直连线路。",
+        "会落到 MATCH 走代理节点，这条路可能到不了 28444（CONNECT 200 后握手失败）；" +
+        "可把 IP-CIDR,118.26.39.57/32,DIRECT 放在 MATCH 之前先走直连验证，" +
+        "或换一个能到达 28444 的节点。",
     },
   ];
 }
@@ -337,8 +341,13 @@ const failures = signal(0);
 const lastError = signal("");
 /// The kernel's own words for the last **request** that failed, empty while
 /// none has. Separate from `lastError`, which is start failures only: a dial
-/// failure is not "the socket was never bound".
+/// failure is not "the socket was never bound". Short by design; the long
+/// explanation of a proxy path is `lastFailureHint`.
 const lastFailure = signal("");
+/// The long explanation behind `lastFailure`, empty when the error has none.
+/// Printed by 诊断 (a paragraph) and by the failed row's tooltip; never by
+/// the 56-point error column.
+const lastFailureHint = signal("");
 /// Whether the running listener is on an ephemeral port because `18901` was
 /// taken. The status line says so; a client pointed at `18901` would reach
 /// the other instance.
@@ -426,6 +435,8 @@ function refresh(): void {
   if (lastError() !== nextError) lastError.set(nextError);
   const nextFailure = listener.lastFailure;
   if (lastFailure() !== nextFailure) lastFailure.set(nextFailure);
+  const nextFailureHint = listener.lastFailureHint;
+  if (lastFailureHint() !== nextFailureHint) lastFailureHint.set(nextFailureHint);
   const nextFallback = listener.portFallback;
   if (portFallback() !== nextFallback) portFallback.set(nextFallback);
 
@@ -2004,6 +2015,7 @@ function RequestRow(props: { record: RecordView }) {
         {verdict}
       </Text>
       <Text
+        testID={`record-error-${record.requestId}`}
         class="text-muted-foreground"
         style={{
           width: 56,
@@ -2012,8 +2024,24 @@ function RequestRow(props: { record: RecordView }) {
           fontVariant: ["tabular-nums"],
           numberOfLines: 1,
         }}
+        // The row's own text must fit 56 points: a kernel error can be 100+
+        // characters, and printing it whole showed `proxy CO…` — a fragment
+        // that names neither the line nor the fault (#22). `shortError` maps a
+        // proxy failure to a label that fits; the full observation and its
+        // long explanation are the tooltip, and the same text is the row's
+        // accessible description.
+        accessibilityDescription={
+          record.ok ? "" : [record.err, record.errHint].filter((part) => part !== "").join("\n")
+        }
+        // A failed row's error cell is itself an accessible element, so screen
+        // readers get the whole diagnosis (`accessibilityDescription`) even
+        // though the visible cell can only hold a label. A completed row's
+        // cell is a plain figure and stays out of the tree.
+        accessible={!record.ok}
+        role={record.ok ? undefined : "text"}
+        tooltip={record.ok ? undefined : <ErrorHint record={record} />}
       >
-        {record.ok ? formatMs(record.msTotal) : record.err || "失败"}
+        {record.ok ? formatMs(record.msTotal) : shortError(record.err) || "失败"}
       </Text>
       <EncodingBadge encoding={record.requestEncoding} />
       {/* The response encoding is a second fact, shown only when it is not
@@ -3327,6 +3355,19 @@ function SettingsPane(props: {
             最近失败：{lastFailure()}
           </Text>
         ) : null}
+        {lastFailureHint() ? (
+          // The long explanation a failure can carry: possible causes and the
+          // order to verify them. 诊断 is the pane that has room for it, and
+          // hiding it here was how a 600-character proxy message became
+          // invisible (#22).
+          <Text
+            testID="last-failure-hint"
+            class="text-muted-foreground"
+            style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 3 }}
+          >
+            {lastFailureHint()}
+          </Text>
+        ) : null}
         <Text
           class="text-muted-foreground"
           style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], lineHeight: 14 }}
@@ -3541,11 +3582,50 @@ function HealthTooltip() {
   );
 }
 
+/// The full diagnosis behind a failed row's short text, shown on hover.
+///
+/// The row's error column is 56 points wide and one line high, so it prints
+/// the observation only (`proxy CONNECT to … succeeded, but no TLS handshake
+/// followed`). The paragraph that lists the possible causes and the order to
+/// verify them is `RecordView.errHint`; a tooltip is where a reader asks for
+/// it, and a tooltip that rewrote the text would be a second diagnosis. This
+/// prints both parts verbatim.
+function ErrorHint(props: { record: RecordView }) {
+  return (
+    <Tooltip
+      placement="top"
+      class="rounded-(--radius-control) border bg-popover px-3 py-2"
+      style={{
+        borderColor: token("popover-edge"),
+        boxShadow: [{ x: 0, y: 10, blur: 26, color: token("glass-shade") }],
+        maxWidth: 360,
+      }}
+    >
+      <View style={{ gap: 3 }}>
+        <Text
+          testID="error-hint-line"
+          class="text-popover-foreground"
+          style={{ fontSize: 10.5, lineHeight: 15, numberOfLines: 3 }}
+        >
+          {props.record.err}
+        </Text>
+        {props.record.errHint ? (
+          <Text
+            testID="error-hint-long"
+            class="text-popover-foreground"
+            style={{ fontSize: 10.5, lineHeight: 15, numberOfLines: 14 }}
+          >
+            {props.record.errHint}
+          </Text>
+        ) : null}
+      </View>
+    </Tooltip>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 面板：Go 版 `panelPane` 的五行（`cmd/gui/view.go:338`）
-// ---------------------------------------------------------------------------
-
-/// The panel, in the Go `panelPane` order and with its height contract:
+// ---------------------------------------------------------------------------/// The panel, in the Go `panelPane` order and with its height contract:
 ///
 /// ```text
 /// failureLine      启动失败一句话            （仅失败时出现）

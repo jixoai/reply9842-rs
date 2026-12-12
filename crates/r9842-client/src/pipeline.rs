@@ -338,6 +338,7 @@ impl Engine {
                 Ok(choice) => choice,
                 Err(error) => {
                     record.err = error.to_string();
+                    record.err_hint = String::new();
                     return self.fail(record, head, &body).await;
                 }
             };
@@ -369,11 +370,13 @@ impl Engine {
                 Some(route) => route.clone(),
                 None => {
                     record.err = format!("route `{}` is not configured", choice.route_id);
+                    record.err_hint = String::new();
                     return self.fail(record, head, &body).await;
                 }
             };
             let Some(pool) = self.pools.get(choice.index) else {
                 record.err = "route pool index out of range".to_owned();
+                record.err_hint = String::new();
                 return self.fail(record, head, &body).await;
             };
 
@@ -381,6 +384,7 @@ impl Engine {
                 Ok(lease) => lease,
                 Err(error) => {
                     record.err = error.summary();
+                    record.err_hint = error.hint().unwrap_or_default();
                     // A *local* shortage (`EADDRNOTAVAIL`/`EADDRINUSE`, or a
                     // `pool wait` timeout from slot saturation) says nothing
                     // about the route: `RoutePool::take` already retried the
@@ -430,6 +434,7 @@ impl Engine {
                     // A successful attempt clears the failure text of earlier
                     // route attempts: the request as a whole completed.
                     record.err = String::new();
+                    record.err_hint = String::new();
                     self.policy.observe_success(
                         choice.index,
                         record.up_wire.saturating_add(record.down_wire),
@@ -468,6 +473,7 @@ impl Engine {
                         self.policy.observe_failure(choice.index);
                     }
                     record.err = error.summary();
+                    record.err_hint = error.hint().unwrap_or_default();
                     lease.release(false);
 
                     // A retry or a full re-issue is only honest while the
@@ -520,6 +526,7 @@ impl Engine {
                         .await;
                     lease.release(false);
                     record.err = "downstream gone".to_owned();
+                    record.err_hint = String::new();
                     record.ms_total = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                     self.sink.emit(Event::Failed {
                         record: record.clone(),
@@ -1145,6 +1152,7 @@ impl Engine {
     ) -> Outcome {
         if record.err.is_empty() {
             record.err = "no route could complete the request".to_owned();
+            record.err_hint = String::new();
         }
         record.status = 502;
         match head {
@@ -1176,6 +1184,7 @@ impl Engine {
     async fn abort(&self, mut record: Record, body: &BodySender) -> Outcome {
         if record.err.is_empty() {
             record.err = "tunnel exchange failed".to_owned();
+            record.err_hint = String::new();
         }
         let _ = body.send(Err(StreamError::new(record.err.clone()))).await;
         self.sink.emit(Event::Failed {
