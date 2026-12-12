@@ -19,6 +19,17 @@ const DEFAULT_HISTORY_SUBDIR: &str = ".r9842-rs/history";
 /// Default listener address.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:18899";
 
+/// Default tunnel server authority: the public Rust canary.
+///
+/// Kept in one place so the parser defaults and [`help`] cannot drift.
+pub const DEFAULT_SERVER: &str = "118.26.39.57:28444";
+
+/// TLS SNI presented to [`DEFAULT_SERVER`].
+///
+/// The canary is dialled by IP, so the host part of the authority cannot be
+/// used as SNI. Its Let's Encrypt certificate is issued for this name.
+pub const DEFAULT_SERVER_NAME: &str = "magpie.aiweb.xin";
+
 /// Default history budget in MiB.
 pub const DEFAULT_HISTORY_MB: u64 = 64;
 
@@ -29,16 +40,26 @@ pub const DEFAULT_ROUTE_ID: &str = "default";
 const MIB: u64 = 1024 * 1024;
 
 /// Usage text printed by `-h` and `--help`.
-pub const HELP: &str = "\
+///
+/// Built from the `DEFAULT_*` constants so the documented defaults always
+/// match the parser's.
+#[must_use]
+pub fn help() -> String {
+    format!(
+        "\
 r9842 - reply9842 streaming tunnel client
 
 Usage:
-  r9842 -server HOST:PORT [flags]
+  r9842 [flags]
+
+  With no flags, r9842 connects to the public canary server {DEFAULT_SERVER}
+  (TLS SNI {DEFAULT_SERVER_NAME}) and listens on {DEFAULT_LISTEN}.
 
 Flags:
-  -listen ADDR         local HTTP listener (default 127.0.0.1:18899)
-  -server HOST:PORT    tunnel server authority (required)
-  -server-name NAME    TLS SNI override (default: host part of -server)
+  -listen ADDR         local HTTP listener (default {DEFAULT_LISTEN})
+  -server HOST:PORT    tunnel server authority (default {DEFAULT_SERVER})
+  -server-name NAME    TLS SNI override (default: {DEFAULT_SERVER_NAME} when
+                       -server is the default authority, else the host part)
   -insecure[=BOOL]     disable TLS certificate verification (default false)
   -transport KIND      auto | tcp | quic (default tcp)
   -local-addr IP       bind outbound source address for direct routes
@@ -66,16 +87,22 @@ Signals:
 Events:
   One JSON object per line. Fields include request_id, method, path, status,
   up_raw, up_wire, down_raw, down_wire, ms_total, ms_upstream, route and err.
-  Request and response headers are never logged.";
+  Request and response headers are never logged."
+    )
+}
 
 /// Everything a run needs, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     /// Local HTTP/1.1 listener address.
     pub listen: SocketAddr,
-    /// Tunnel server authority (`host:port`); required.
+    /// Tunnel server authority (`host:port`); defaults to [`DEFAULT_SERVER`].
     pub server: String,
     /// TLS SNI override; an empty value falls back to the server host.
+    ///
+    /// When `-server-name` is absent the parser fills [`DEFAULT_SERVER_NAME`]
+    /// for [`DEFAULT_SERVER`] and leaves this `None` for any other authority,
+    /// which lets the client derive the SNI from the host part.
     pub server_name: Option<String>,
     /// Disable TLS certificate verification.
     pub insecure: bool,
@@ -120,8 +147,8 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 18899)),
-            server: String::new(),
-            server_name: None,
+            server: DEFAULT_SERVER.to_owned(),
+            server_name: Some(DEFAULT_SERVER_NAME.to_owned()),
             insecure: false,
             transport: TransportKind::Tcp,
             local_addr: String::new(),
@@ -180,7 +207,7 @@ impl Args {
 pub enum Parsed {
     /// Run the client with these arguments.
     Run(Args),
-    /// Print [`HELP`] and exit successfully.
+    /// Print [`help`] and exit successfully.
     Help,
     /// Print the version and exit successfully.
     Version,
@@ -221,8 +248,9 @@ impl std::error::Error for ArgError {}
 ///
 /// # Errors
 ///
-/// Returns an [`ArgError`] for a missing `-server`, an unknown flag, a stray
-/// positional argument, or an unparsable value.
+/// Returns an [`ArgError`] for an empty or invalid `-server`, an unknown flag,
+/// a stray positional argument, or an unparsable value. An explicit empty
+/// `-server` is an error, not a request for [`DEFAULT_SERVER`].
 pub fn parse<I>(argv: I) -> Result<Parsed, ArgError>
 where
     I: IntoIterator<Item = String>,
@@ -241,6 +269,10 @@ where
     // the default when checking it against the `-no-replay` alias.
     let mut replay_explicit: Option<Toggle> = None;
     let mut no_replay = false;
+    // The SNI default depends on the final `-server`, so it is resolved after
+    // the loop; this flag keeps an explicit (even empty) `-server-name` from
+    // being overwritten.
+    let mut server_name_explicit = false;
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].clone();
@@ -270,6 +302,7 @@ where
             }
             "server-name" => {
                 args.server_name = Some(take_value(name, inline, &tokens, &mut index)?);
+                server_name_explicit = true;
             }
             "insecure" => args.insecure = bool_value(name, inline)?,
             "transport" => {
@@ -330,10 +363,23 @@ where
             "-replay on conflicts with -no-replay: -no-replay is an alias for -replay off",
         ));
     }
-    if args.server.is_empty() {
-        return Err(ArgError::new("missing required flag -server host:port"));
+    if !server_name_explicit {
+        args.server_name = default_server_name(&args.server);
     }
     Ok(Parsed::Run(args))
+}
+
+/// SNI used when `-server-name` is absent.
+///
+/// The default authority is an IP, so its certificate name cannot be derived
+/// from the host part; it is pinned to [`DEFAULT_SERVER_NAME`]. Every other
+/// authority returns `None`, meaning "derive it from the host part" (the
+/// client does that in `RouteConfig::sni`).
+///
+/// An empty `server` also returns `None`; the parser rejects it before this
+/// point, so an explicit empty value can never be mistaken for the default.
+fn default_server_name(server: &str) -> Option<String> {
+    (server == DEFAULT_SERVER).then(|| DEFAULT_SERVER_NAME.to_owned())
 }
 
 /// Consumes the inline value or the next token.
@@ -506,6 +552,7 @@ mod tests {
     fn defaults_are_applied() {
         let args = run_args(&["-server", "127.0.0.1:28443"]);
         assert_eq!(args.listen, SocketAddr::from(([127, 0, 0, 1], 18899)));
+        assert_eq!(args.server, "127.0.0.1:28443");
         assert_eq!(args.transport, TransportKind::Tcp);
         assert_eq!(args.delta, Toggle::Off);
         assert_eq!(args.resume, Toggle::On);
@@ -516,6 +563,100 @@ mod tests {
         assert!(args.server_name.is_none());
         assert!(args.log.is_none());
         assert_eq!(args.history_dir.file_name(), Some(OsStr::new("history")));
+    }
+
+    /// No flags is the public canary invocation: the authority is the default
+    /// server and the SNI is its certificate name, not the IP.
+    #[test]
+    fn no_flags_select_the_canary_and_its_certificate_name() {
+        let args = run_args(&[]);
+        assert_eq!(args.server, DEFAULT_SERVER);
+        assert_eq!(args.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
+        assert_eq!(args.listen, SocketAddr::from(([127, 0, 0, 1], 18899)));
+        let config = args.config();
+        assert_eq!(config.server, DEFAULT_SERVER);
+        assert_eq!(config.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
+        assert_eq!(
+            config.routes[0].server_name.as_deref(),
+            Some(DEFAULT_SERVER_NAME)
+        );
+    }
+
+    /// `Args::default()` is the same invocation as an empty command line.
+    #[test]
+    fn default_args_are_the_canary_invocation() {
+        let args = Args::default();
+        assert_eq!(args.server, DEFAULT_SERVER);
+        assert_eq!(args.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
+    }
+
+    /// Passing the default authority explicitly still gets the pinned SNI.
+    #[test]
+    fn explicit_default_server_keeps_the_pinned_sni() {
+        let args = run_args(&["-server", DEFAULT_SERVER]);
+        assert_eq!(args.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
+    }
+
+    /// Any other authority keeps the old rule: no explicit name means the
+    /// client derives the SNI from the host part.
+    #[test]
+    fn explicit_other_server_derives_the_sni_from_the_host() {
+        let args = run_args(&["-server", "tunnel.example.com:28443"]);
+        assert_eq!(args.server, "tunnel.example.com:28443");
+        assert!(args.server_name.is_none());
+        let config = args.config();
+        assert!(config.server_name.is_none());
+        assert!(config.routes[0].server_name.is_none());
+    }
+
+    #[test]
+    fn explicit_server_name_wins_in_either_order() {
+        for args in [
+            [
+                "-server-name",
+                "edge.example.com",
+                "-server",
+                DEFAULT_SERVER,
+            ],
+            [
+                "-server",
+                DEFAULT_SERVER,
+                "-server-name",
+                "edge.example.com",
+            ],
+            [
+                "-server-name",
+                "edge.example.com",
+                "-server",
+                "other.example.com:1",
+            ],
+        ] {
+            let args = run_args(&args);
+            assert_eq!(args.server_name.as_deref(), Some("edge.example.com"));
+        }
+    }
+
+    #[test]
+    fn default_server_name_only_applies_to_the_default_authority() {
+        assert_eq!(
+            default_server_name(DEFAULT_SERVER).as_deref(),
+            Some(DEFAULT_SERVER_NAME)
+        );
+        assert_eq!(default_server_name("tunnel.example.com:28443"), None);
+        assert_eq!(default_server_name(""), None);
+        // Exact match: an authority that merely looks similar is not the
+        // canary and must fall back to host-derived SNI.
+        assert_eq!(default_server_name("118.26.39.57:28444 "), None);
+    }
+
+    #[test]
+    fn help_shares_the_defaults_with_the_parser() {
+        let text = help();
+        assert!(text.contains(&format!("(default {DEFAULT_SERVER})")));
+        assert!(text.contains(DEFAULT_SERVER_NAME));
+        assert!(text.contains("public canary server"));
+        assert!(text.contains("With no flags"));
+        assert!(text.contains("127.0.0.1:18899"));
     }
 
     #[test]
@@ -620,10 +761,23 @@ mod tests {
         assert_eq!(args.replay, Toggle::Off);
     }
 
+    /// An explicit empty `-server` is a usage error, never a request to use
+    /// [`DEFAULT_SERVER`]; both spellings must behave the same.
     #[test]
-    fn missing_server_is_an_error() {
-        let error = parse_vec(&["-listen", "127.0.0.1:0"]).expect_err("missing -server");
-        assert!(error.message().contains("missing required flag -server"));
+    fn empty_server_is_an_error_not_a_default() {
+        for argv in [&["-server", ""][..], &["-server="][..]] {
+            let error = parse_vec(argv).expect_err("an explicit empty -server must fail");
+            assert!(
+                error.message().contains("invalid value `` for -server"),
+                "message: {}",
+                error.message()
+            );
+            assert!(
+                error.message().contains("expected host:port"),
+                "message: {}",
+                error.message()
+            );
+        }
     }
 
     #[test]

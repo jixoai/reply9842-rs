@@ -4,14 +4,14 @@
 //! file only maps the outcome to exit codes:
 //!
 //! - `0` — help, version, or a clean signal-driven shutdown;
-//! - `2` — usage error (bad or missing flags);
+//! - `2` — usage error (bad flags);
 //! - `1` — a runtime failure (invalid config, unreachable tunnel, bind failure,
 //!   unwritable log).
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
-use r9842_cli::args::{ArgError, Args, HELP, Parsed, parse};
+use r9842_cli::args::{ArgError, Args, Parsed, help, parse};
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -48,7 +48,7 @@ impl Failure {
 fn run(argv: Vec<String>) -> Result<ExitCode, Failure> {
     match parse(argv) {
         Ok(Parsed::Help) => {
-            println!("{HELP}");
+            println!("{}", help());
             Ok(ExitCode::SUCCESS)
         }
         Ok(Parsed::Version) => {

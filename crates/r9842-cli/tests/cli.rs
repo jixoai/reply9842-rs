@@ -14,6 +14,8 @@
 
 use std::process::Command;
 
+use r9842_cli::args::{DEFAULT_SERVER, DEFAULT_SERVER_NAME};
+
 /// Path of the binary built by this crate's test profile.
 fn binary() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_r9842"))
@@ -54,19 +56,38 @@ fn help_prints_usage_and_exits_zero() {
                 "{flag} usage should document {expected}"
             );
         }
+        // The documented defaults are the parser's constants, not a second
+        // copy: this is the regression that lets `--rs` run bare.
+        assert!(
+            stdout.contains(&format!("(default {DEFAULT_SERVER})")),
+            "{flag} should document the -server default: {stdout:?}"
+        );
+        assert!(
+            stdout.contains(DEFAULT_SERVER_NAME),
+            "{flag} should document the default SNI: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("With no flags"),
+            "{flag} should document the bare invocation: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("127.0.0.1:18899"),
+            "{flag} should document the default listener: {stdout:?}"
+        );
     }
 }
 
 #[test]
-fn missing_server_is_a_readable_usage_error() {
-    let out = output(&["-listen", "127.0.0.1:0"]);
+fn empty_server_is_a_readable_usage_error() {
+    let out = output(&["-server", ""]);
     assert!(!out.status.success(), "must not exit 0");
     assert_eq!(out.status.code(), Some(2), "usage errors use exit code 2");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("missing required flag -server"),
+        stderr.contains("invalid value `` for -server"),
         "stderr: {stderr:?}"
     );
+    assert!(stderr.contains("expected host:port"), "stderr: {stderr:?}");
     assert!(
         stderr.contains("r9842 -h"),
         "stderr should point at -h: {stderr:?}"
