@@ -71,6 +71,32 @@ pub enum TransportError {
         source: io::Error,
     },
 
+    /// The proxy acknowledged `CONNECT`, but the TLS handshake over the tunnel
+    /// it opened did not complete.
+    ///
+    /// This is deliberately not [`Self::Timeout`], [`Self::Tls`] or
+    /// [`Self::Io`]: once the proxy has answered `CONNECT`, a handshake that
+    /// receives no bytes is evidence about the path the proxy chose — a
+    /// rule-based router that sends the flow into a node which cannot reach
+    /// the target port — not about the target's deadline or certificate. The
+    /// same timeout on a direct dial stays [`Self::Timeout`].
+    #[error("{message}")]
+    ProxyTunnel {
+        /// Authority sent in the `CONNECT` request.
+        target: String,
+        /// Phase that failed, e.g. `"TLS handshake"`.
+        phase: &'static str,
+        /// Deadline when the failure was a timeout.
+        timeout: Option<Duration>,
+        /// Full diagnostic: what happened, why it is the proxy path, and what
+        /// the operator can do. Built by the TLS connector's proxy entry
+        /// points.
+        message: String,
+        /// Underlying failure when the phase failed rather than timed out.
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
+    },
+
     /// ALPN negotiation did not select [`ALPN`](crate::ALPN).
     #[error("ALPN negotiation failed: got {negotiated:?}, expected {expected}")]
     Alpn {

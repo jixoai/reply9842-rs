@@ -361,6 +361,99 @@ async fn tls_handshake_over_proxy_tunnel() {
     common::join(proxy_server).await;
 }
 
+/// A proxy that answers `CONNECT 200` and then forwards nothing, like Clash
+/// sending the flow into a node that cannot reach the target port.
+///
+/// The TLS handshake generates no bytes, so the client's handshake deadline
+/// expires. Over a proxy that failure must be attributed to the proxy path
+/// (`ProxyTunnel`), not reported as a bare `TLS handshake timed out`.
+#[tokio::test]
+async fn proxy_connect_200_without_forwarding_is_a_proxy_tunnel_error() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut client, _peer) = proxy_listener.accept().await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(&format!("CONNECT {target} ")));
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        // Keep the socket open but never forward a byte: the ClientHello is
+        // swallowed, exactly what a node that cannot reach the port does.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let connector = TlsConnector::insecure()
+        .unwrap()
+        .with_handshake_timeout(Duration::from_millis(200));
+    let error = connector
+        .connect_via_proxy(&proxy, target, "localhost")
+        .await
+        .unwrap_err();
+    let TransportError::ProxyTunnel { phase, timeout, .. } = &error else {
+        panic!("expected ProxyTunnel, got {error:?}");
+    };
+    assert_eq!(*phase, "TLS handshake");
+    assert_eq!(*timeout, Some(Duration::from_millis(200)));
+    let text = error.to_string();
+    // The message says the proxy answered and then failed to carry the flow,
+    // keeps the technical phase/deadline, and gives the actionable fixes.
+    assert!(text.contains("CONNECT"), "{text}");
+    assert!(text.contains("succeeded"), "{text}");
+    assert!(text.contains("did not carry the flow"), "{text}");
+    assert!(
+        text.contains("TLS handshake timed out after 200ms"),
+        "{text}"
+    );
+    assert!(text.contains("direct route"), "{text}");
+    assert!(text.contains("IP-CIDR,127.0.0.1/32,DIRECT"), "{text}");
+    assert!(text.contains("another node"), "{text}");
+    assert!(
+        !text.contains("protocol violation"),
+        "a proxy path failure is not a protocol violation: {text}"
+    );
+    common::join(server).await;
+}
+
+/// A host-name authority gets a `DOMAIN` rule in the advice, an IP literal an
+/// `IP-CIDR` one: the two forms Clash accepts are different.
+#[tokio::test]
+async fn proxy_tunnel_advice_matches_the_authority_form() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut client, _peer) = proxy_listener.accept().await.unwrap();
+        let _head = read_head(&mut client).await;
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let connector = TlsConnector::insecure()
+        .unwrap()
+        .with_handshake_timeout(Duration::from_millis(100));
+    let error = connector
+        .connect_via_proxy_authority(&proxy, "tunnel.example.test:28444", "tunnel.example.test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TransportError::ProxyTunnel { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("DOMAIN,tunnel.example.test,DIRECT"), "{text}");
+    assert!(!text.contains("IP-CIDR"), "{text}");
+    common::join(server).await;
+}
+
 #[test]
 fn proxy_spec_parse_accepts_common_forms() {
     let spec = ProxySpec::parse("http://127.0.0.1:8080/").unwrap();

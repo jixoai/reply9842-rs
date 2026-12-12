@@ -2369,6 +2369,15 @@ test("every route field carries a hint saying what to type", async () => {
   expect(screen).toContain("本版只实现了 HTTP CONNECT");
   expect(screen).toContain("socks5:// 能保存，但拨号时会被拒绝");
   expect(screen).toContain("不支持用户名密码");
+  // The Clash route's label carries the routing trap from #22: a rule-based
+  // router can send this flow into a node through GEOIP/`MATCH`, and the
+  // symptom (`CONNECT 200` then a dead handshake) is not the server's fault.
+  // The label names the exact rule to add, because that is the fix.
+  expect(screen).toContain("Clash 按 GEOIP 分流");
+  expect(screen).toContain("GEOIP,CN,DIRECT 不匹配");
+  expect(screen).toContain("IP-CIDR,118.26.39.57/32,节点名");
+  expect(screen).toContain("节点到非标端口 28444 可能不通");
+  expect(screen).toContain("CONNECT 200 后握手超时");
 });
 
 /// 类型 is a real choice, and choosing 代理 reveals the proxy field.
@@ -2533,6 +2542,7 @@ test("the 更新 group names what this build cannot do, and checks for real", as
 /// | `every route was excluded for this request` | `RoutePolicy::pick` |
 /// | `route pool is closed` | `SessionError::Unusable` in `tunnel.rs` — a stopped kernel, so `transport` |
 /// | `authentication failed` | `SessionError::AuthFailed` |
+/// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `SessionError::ProxyTunnel` (#22) |
 const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "tls handshake eof", cause: "transport" },
   { err: "timeout while waiting for dial", cause: "transport" },
@@ -2552,6 +2562,17 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   // would have swallowed both into one bucket.
   { err: "route pool is closed", cause: "transport" },
   { err: "authentication failed", cause: "route" },
+  // A proxy that answered `CONNECT` and then stopped carrying the flow is a
+  // transport failure of the chosen path, never a configuration refusal: no
+  // field the user typed is wrong, the fix is a direct route or a router rule
+  // (#22). The wording is `TransportError::ProxyTunnel`'s own.
+  {
+    err:
+      "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
+      "followed (TLS handshake timed out after 5s). The proxy answered CONNECT " +
+      "and then did not carry the flow to the target",
+    cause: "transport",
+  },
 ];
 
 /// The coarse bucket is decided by the kernel's own text, and every string the

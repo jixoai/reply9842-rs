@@ -146,7 +146,12 @@ type Route = {
 ///  * `Go 28443` — the Go server negotiates `reply9842/1`,`/2` and this client
 ///    uses `/3`; measured: `No ALPN negotiated`.
 ///  * `Clash` — reaches the same server through an HTTP `CONNECT` proxy the
-///    app cannot promise is running.
+///    app cannot promise is running. Its label also warns about the routing
+///    trap in #22: a rule-based router can send this flow into a node through a
+///    broad rule (`GEOIP,CN,DIRECT` does not match a target outside mainland
+///    China, so it falls through to `MATCH`), and that node may not reach the
+///    non-standard port — the symptom is `CONNECT 200` followed by a dead TLS
+///    handshake.
 ///
 /// `RoutePolicy::new` keeps only enabled routes, and `Config::normalize`
 /// rejects a list with none, so exactly one enabled route is both valid and
@@ -191,7 +196,11 @@ function defaultRoutes(): Route[] {
       serverName: "magpie.aiweb.xin",
       proxy: "http://127.0.0.1:17890",
       enabled: false,
-      disabledWhy: "经本机 HTTP 代理连同一台服务器；需要 Clash 在 17890 上运行时才启用",
+      disabledWhy:
+        "经本机 HTTP 代理连同一台服务器；需要 Clash 在 17890 上运行时才启用。" +
+        "注意 Clash 按 GEOIP 分流：目标 118.26.39.57 在香港，GEOIP,CN,DIRECT 不匹配，" +
+        "会落到 MATCH 走代理节点，节点到非标端口 28444 可能不通（CONNECT 200 后握手超时）；" +
+        "可加 IP-CIDR,118.26.39.57/32,节点名 放在 MATCH 之前，或改用直连线路。",
     },
   ];
 }

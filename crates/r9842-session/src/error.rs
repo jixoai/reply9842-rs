@@ -30,6 +30,17 @@ pub enum SessionError {
     #[error("protocol violation: {0}")]
     Protocol(String),
 
+    /// The proxy acknowledged `CONNECT`, but the TLS handshake over the tunnel
+    /// it opened never completed.
+    ///
+    /// Deliberately separate from [`Self::Protocol`]: no session frame was
+    /// exchanged, so calling it a protocol violation would point the reader at
+    /// the server or its certificate. The message names the target and the
+    /// phase and then the actionable fixes; it is produced by the transport
+    /// layer's proxy-tunnel attribution and forwarded verbatim.
+    #[error("{0}")]
+    ProxyTunnel(String),
+
     /// A request- or connection-level `ERROR` frame.
     ///
     /// The frame is kept intact: the wire `retryable` byte is authoritative

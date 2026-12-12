@@ -757,6 +757,10 @@ fn transport_error(source: r9842_transport::TransportError) -> SessionError {
         TransportError::Timeout { phase, timeout } => {
             SessionError::Protocol(format!("{phase} timed out after {timeout:?}"))
         }
+        // The proxy accepted CONNECT and then dropped the flow: that is not a
+        // protocol violation, and the text already names the fix, so it gets
+        // its own variant instead of the generic `protocol violation:` prefix.
+        TransportError::ProxyTunnel { message, .. } => SessionError::ProxyTunnel(message),
         TransportError::Connect { source, .. } | TransportError::Bind { source, .. } => {
             SessionError::Io(source)
         }
@@ -822,5 +826,48 @@ mod tests {
             RoutePool::new().max_connections(),
             DEFAULT_MAX_CONNECTIONS_PER_ROUTE
         );
+    }
+
+    /// The transport's proxy-path attribution must survive the conversion, and
+    /// the direct path's timeout must keep both its variant and its text.
+    ///
+    /// The two inputs differ by route only: a timeout from a direct dial and a
+    /// `ProxyTunnel` from a proxied dial. The assertions pin that the proxy
+    /// failure never gains the `protocol violation:` prefix a reader would
+    /// interpret as a server/certificate fault (#22).
+    #[test]
+    fn transport_errors_keep_the_proxy_and_direct_attributions_apart() {
+        use r9842_transport::TransportError;
+
+        let direct = transport_error(TransportError::Timeout {
+            phase: "TLS handshake",
+            timeout: Duration::from_secs(5),
+        });
+        assert!(
+            matches!(&direct, SessionError::Protocol(message) if message == "TLS handshake timed out after 5s"),
+            "{direct:?}"
+        );
+        assert_eq!(
+            direct.to_string(),
+            "protocol violation: TLS handshake timed out after 5s"
+        );
+
+        let message = "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+                       followed (TLS handshake timed out after 5s). Fix: use the direct route; \
+                       or put `IP-CIDR,118.26.39.57/32,DIRECT` ahead of `MATCH`; or try \
+                       another node.";
+        let proxied = transport_error(TransportError::ProxyTunnel {
+            target: "118.26.39.57:28444".to_owned(),
+            phase: "TLS handshake",
+            timeout: Some(Duration::from_secs(5)),
+            message: message.to_owned(),
+            source: None,
+        });
+        let SessionError::ProxyTunnel(text) = &proxied else {
+            panic!("expected ProxyTunnel, got {proxied:?}");
+        };
+        assert_eq!(text, message);
+        assert_eq!(proxied.to_string(), message);
+        assert!(!proxied.to_string().contains("protocol violation"));
     }
 }

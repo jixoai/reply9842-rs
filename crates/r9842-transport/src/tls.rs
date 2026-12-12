@@ -144,6 +144,98 @@ fn handshake_error(err: io::Error) -> TransportError {
     }
 }
 
+/// Host part of a `host:port` authority, brackets removed for IPv6.
+#[cfg(feature = "proxy-dial")]
+fn authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map(|(host, _)| host).unwrap_or(rest)
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    }
+}
+
+/// The exact-rule example for the proxy's routing table.
+///
+/// A target written as an IP literal gets an `IP-CIDR` rule; a host name gets
+/// a `DOMAIN` rule. Clash (and mihomo/sing-box) accepts both forms, and a rule
+/// placed before `MATCH` overrides whatever broad rule pulled the flow into a
+/// node.
+#[cfg(feature = "proxy-dial")]
+fn exact_rule(authority: &str) -> String {
+    let host = authority_host(authority);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(_)) => format!("IP-CIDR,{host}/128,DIRECT"),
+        Ok(std::net::IpAddr::V4(_)) => format!("IP-CIDR,{host}/32,DIRECT"),
+        Err(_) => format!("DOMAIN,{host},DIRECT"),
+    }
+}
+
+/// Attributes a post-`CONNECT` handshake failure to the proxy path.
+///
+/// Re-attributed: a timeout or an I/O failure (no TLS response ever arrived),
+/// and a rustls `InvalidMessage` failure (the tunnel carried something that
+/// was not a TLS handshake — a node's HTML error page, for instance). All
+/// three mean the flow the proxy accepted did not become a handshake with
+/// this server. Everything else keeps its own attribution: a certificate
+/// verdict or a TLS alert proves the server answered over TLS (so the proxy
+/// did carry the flow), and a `Config` error is local misuse. The same timeout
+/// on a direct dial stays [`TransportError::Timeout`] — there it really is the
+/// server or the path.
+#[cfg(feature = "proxy-dial")]
+fn proxy_tunnel_error(authority: &str, error: TransportError) -> TransportError {
+    let (phase, timeout, reason, source) = match error {
+        TransportError::Timeout { phase, timeout } => (
+            phase,
+            Some(timeout),
+            format!("no TLS handshake followed ({phase} timed out after {timeout:?})"),
+            None,
+        ),
+        TransportError::Io(source) => (
+            "TLS handshake",
+            None,
+            format!("the connection closed before any TLS response ({source})"),
+            Some(Box::new(source) as Box<dyn std::error::Error + Send + Sync>),
+        ),
+        TransportError::Tls { source } => {
+            let not_tls = matches!(
+                source
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidMessage(_))
+            );
+            if !not_tls {
+                return TransportError::Tls { source };
+            }
+            (
+                "TLS handshake",
+                None,
+                format!("the bytes over the tunnel were not a TLS handshake ({source})"),
+                Some(Box::new(source) as Box<dyn std::error::Error + Send + Sync>),
+            )
+        }
+        other => return other,
+    };
+    let rule = exact_rule(authority);
+    TransportError::ProxyTunnel {
+        target: authority.to_owned(),
+        phase,
+        timeout,
+        message: format!(
+            "proxy CONNECT to {authority} succeeded, but {reason}. The proxy answered CONNECT \
+             and then did not carry the flow to the target: a rule-based router (Clash, mihomo, \
+             sing-box, ...) can send it into a node through a broad rule (`GEOIP,CN,DIRECT` does \
+             not match a target outside mainland China, so the flow falls through to `MATCH`), \
+             and that node may not reach a non-standard port. This is not a server or \
+             certificate failure. Fix: use the direct route; or put `{rule}` ahead of `MATCH` \
+             in the router's rules; or try another node."
+        ),
+        source,
+    }
+}
+
 /// Client-side TLS connector.
 pub struct TlsConnector {
     config: Arc<ClientConfig>,
@@ -332,6 +424,11 @@ impl TlsConnector {
     ///
     /// The proxy dial uses [`DEFAULT_PROXY_DIAL_TIMEOUT`](crate::proxy::DEFAULT_PROXY_DIAL_TIMEOUT);
     /// the handshake then uses this connector's handshake deadline.
+    ///
+    /// A handshake that fails after the proxy accepted `CONNECT` is reported
+    /// as [`TransportError::ProxyTunnel`], not as a TLS or timeout error: it
+    /// says the proxy did not carry the flow to the target, not that the
+    /// target refused it.
     #[cfg(feature = "proxy-dial")]
     pub async fn connect_via_proxy(
         &self,
@@ -339,15 +436,20 @@ impl TlsConnector {
         target: SocketAddr,
         server_name: &str,
     ) -> Result<ClientTlsStream, TransportError> {
+        let authority = target.to_string();
         let tcp = crate::proxy::dial_via_proxy(proxy, target).await?;
-        self.connect_over(tcp, server_name).await
+        self.connect_over(tcp, server_name)
+            .await
+            .map_err(|error| proxy_tunnel_error(&authority, error))
     }
 
     /// Dials a `host:port` authority through `proxy` (remote DNS) and completes
     /// a TLS handshake.
     ///
     /// The authority is sent to the proxy verbatim after strict validation; no
-    /// local DNS resolution happens for the target.
+    /// local DNS resolution happens for the target. A handshake that fails
+    /// after the proxy accepted `CONNECT` is reported as
+    /// [`TransportError::ProxyTunnel`]; see [`Self::connect_via_proxy`].
     #[cfg(feature = "proxy-dial")]
     pub async fn connect_via_proxy_authority(
         &self,
@@ -361,7 +463,9 @@ impl TlsConnector {
             crate::proxy::DEFAULT_PROXY_DIAL_TIMEOUT,
         )
         .await?;
-        self.connect_over(tcp, server_name).await
+        self.connect_over(tcp, server_name)
+            .await
+            .map_err(|error| proxy_tunnel_error(authority, error))
     }
 
     /// Connects to `remote` through a source-bound socket and completes a TLS

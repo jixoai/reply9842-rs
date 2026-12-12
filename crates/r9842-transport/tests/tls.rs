@@ -204,10 +204,22 @@ async fn tls_handshake_timeout_is_reported() {
         .unwrap()
         .with_handshake_timeout(Duration::from_millis(200));
     let error = connector.connect(addr, "localhost").await.unwrap_err();
+    // A direct dial's timeout stays the plain `Timeout` (and its text stays
+    // `TLS handshake timed out after …`): there really is nothing between this
+    // process and the server, so the deadline is all the evidence there is.
+    // Only a dial through a proxy re-attributes the same symptom to
+    // `ProxyTunnel` (see `tests/proxy.rs`).
     assert!(
-        matches!(error, TransportError::Timeout { .. }),
-        "expected a timeout, got {error:?}"
+        matches!(
+            error,
+            TransportError::Timeout {
+                phase: "TLS handshake",
+                ..
+            }
+        ),
+        "expected a plain TLS handshake timeout, got {error:?}"
     );
+    assert_eq!(error.to_string(), "TLS handshake timed out after 200ms");
     common::join(server).await;
 }
 
