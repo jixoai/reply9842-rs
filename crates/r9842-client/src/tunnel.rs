@@ -549,9 +549,22 @@ async fn dial_within(
         ..SessionConfig::default()
     };
 
-    let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
-        SessionError::Protocol(format!("DNS lookup for {host}:{port} failed: {source}"))
-    })?;
+    // A proxy route resolves the **target** locally (the authority form the
+    // transport then sends to the proxy), so this lookup is a proxy-route
+    // dial step. A failure here must not print `protocol violation:` (#23);
+    // `Proxy` keeps the proxy attribution and the resolver's own words.
+    let proxied = matches!(route.target, RouteTarget::Proxy { .. });
+    let dns_error = |message: String| {
+        if proxied {
+            // `SessionError::Proxy`'s Display adds the `proxy error:` prefix.
+            SessionError::Proxy(message)
+        } else {
+            SessionError::Protocol(message)
+        }
+    };
+    let mut addresses = lookup_host((host.as_str(), port))
+        .await
+        .map_err(|source| dns_error(format!("DNS lookup for {host}:{port} failed: {source}")))?;
     let mut last_error = None;
     for address in addresses.by_ref() {
         let attempt = match transport {
@@ -564,7 +577,7 @@ async fn dial_within(
         }
     }
     Err(last_error.unwrap_or_else(|| {
-        SessionError::Protocol(format!(
+        dns_error(format!(
             "DNS lookup for {host}:{port} returned no addresses"
         ))
     }))
@@ -614,7 +627,7 @@ async fn dial_tcp(
                     connector
                         .connect(address, sni)
                         .await
-                        .map_err(transport_error)?,
+                        .map_err(|source| transport_error_on(source, RouteAttribution::Direct))?,
                 ),
             },
         },
@@ -625,7 +638,7 @@ async fn dial_tcp(
                 connector
                     .connect_via_proxy_authority(&spec, &authority(address), sni)
                     .await
-                    .map_err(transport_error)?,
+                    .map_err(|source| transport_error_on(source, RouteAttribution::Proxy))?,
             )
         }
     };
@@ -759,7 +772,56 @@ fn authority(address: std::net::SocketAddr) -> String {
 /// symptom is pre-TLS (`Proxy`, the CONNECT exchange failed) or post-CONNECT
 /// with several possible causes (`ProxyTunnel`); neither is a session
 /// protocol event, and neither message claims a cause it cannot prove.
+///
+/// `Dns`, `Unsupported` and `Alpn` are not protocol violations either, and
+/// this is decided by what they mean rather than by the route kind:
+///
+///  * `Dns` — a resolver failure before any frame was exchanged.
+///  * `Unsupported` — a local capability refusal (SOCKS5 in a build with only
+///    HTTP `CONNECT`); nothing parsed anything off the wire.
+///  * `Alpn` — the peer **did** complete TLS and selected another protocol.
+///    That is a routing/configuration mismatch (a proxy or portal answered,
+///    or the address is not this tunnel), so it keeps its own wording and
+///    gains no `protocol violation:` prefix. It is deliberately kept apart
+///    from the proxy bucket: a peer that answers TLS with another ALPN is a
+///    protocol mismatch in the colloquial sense, but not a frame violation.
+///
+/// The **attribution** of those three follows the route that produced them
+/// (#23). A proxy route reports them as [`SessionError::Proxy`], whose Display
+/// prefixes `proxy error:` — and the transport normally wraps them itself (a
+/// refused proxy socket, a proxy DNS miss, a SOCKS5 route), so they arrive
+/// with the proxy's own `host:port` in the message. A **direct** route keeps a
+/// plain diagnostic without inventing a proxy: an `IO` error for a resolver
+/// failure, and the transport's own sentence for an ALPN mismatch. Calling the
+/// shipped `Go 28443` route's `No ALPN negotiated` a *proxy* failure would be
+/// the same false attribution #23 is about, in the other direction.
+///
+/// Neither shape says `protocol violation:` — a distinction by outcome, not by
+/// route kind: nothing parsed a session frame in either case.
 fn transport_error(source: r9842_transport::TransportError) -> SessionError {
+    transport_error_on(source, RouteAttribution::Direct)
+}
+
+/// What the dial was talking to, so a dial fault is attributed to the right
+/// side.
+///
+/// A route dials either the server itself or a proxy that relays to it, and
+/// `TransportError` cannot say which: the same `Dns` variant covers "the
+/// client could not resolve the proxy" and "the client could not resolve the
+/// server". The caller knows, so it passes it in (#23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteAttribution {
+    /// The route dials the server itself; a dial fault is the target's.
+    Direct,
+    /// The route dials through a proxy; a pre-TLS fault is the proxy path's.
+    Proxy,
+}
+
+/// [`transport_error`], with the route that produced the failure.
+fn transport_error_on(
+    source: r9842_transport::TransportError,
+    attribution: RouteAttribution,
+) -> SessionError {
     use r9842_transport::TransportError;
     match source {
         TransportError::Timeout { phase, timeout } => {
@@ -778,6 +840,25 @@ fn transport_error(source: r9842_transport::TransportError) -> SessionError {
             SessionError::Io(source)
         }
         TransportError::Io(io_error) => SessionError::Io(io_error),
+        // Dial faults and TLS negotiation results, none of which is a
+        // frame-layer violation. The original wording is kept either way
+        // (`DNS lookup for … failed`, `… is not implemented yet`, `ALPN
+        // negotiation failed: got …`); only the bucket differs.
+        TransportError::Dns { .. }
+        | TransportError::Alpn { .. }
+        | TransportError::Unsupported { .. } => {
+            match attribution {
+                RouteAttribution::Proxy => SessionError::Proxy(source.to_string()),
+                // A resolver failure, an ALPN mismatch or a capability refusal
+                // on a direct route is a fault of this dial: `SessionError::Io`'s
+                // Display is transparent, so the text stays the transport's own
+                // words with no prefix invented. The shipped `Go 28443` route is
+                // exactly this case (`No ALPN negotiated`).
+                RouteAttribution::Direct => {
+                    SessionError::Io(std::io::Error::other(source.to_string()))
+                }
+            }
+        }
         other => SessionError::Protocol(other.to_string()),
     }
 }
@@ -914,5 +995,113 @@ mod tests {
             "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 did not complete within 10s"
         );
         assert!(!connect.summary().contains("protocol violation"));
+    }
+
+    /// `Dns`, `Unsupported` and `Alpn` are dial/negotiation results, not frame
+    /// violations, and must not be printed as `protocol violation:` (#23).
+    ///
+    /// The mutation this pins: routing these back through
+    /// `other => Protocol(...)` makes every assertion below fail — the
+    /// reported symptom was `protocol violation: DNS lookup for … failed` and
+    /// `protocol violation: SOCKS5 proxy dialing is not implemented yet`.
+    ///
+    /// The attribution follows the route (#23): the same `Dns`/`Alpn` value on
+    /// a proxy route reads `proxy error:` (it is the proxy path that failed),
+    /// and on a direct route keeps the transport's own words without inventing
+    /// a proxy. The shipped `Go 28443` route is a **direct** dial whose
+    /// `No ALPN negotiated` must not be filed as a proxy fault.
+    #[test]
+    fn dial_faults_and_alpn_mismatches_are_not_protocol_violations() {
+        use r9842_transport::TransportError;
+
+        let dns = || TransportError::Dns {
+            host: "no-such-host.example.invalid".to_owned(),
+            port: 17890,
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        };
+        let unsupported = || TransportError::Unsupported {
+            what: "SOCKS5 proxy dialing",
+        };
+        let alpn = || TransportError::Alpn {
+            negotiated: Some("h2".to_owned()),
+            expected: r9842_transport::ALPN_STR,
+        };
+
+        // Proxy route: the proxy path is what failed, and the text says so.
+        let proxied = transport_error_on(dns(), RouteAttribution::Proxy);
+        assert!(matches!(proxied, SessionError::Proxy(_)), "{proxied:?}");
+        let text = proxied.summary();
+        assert!(text.starts_with("proxy error: DNS lookup for "), "{text}");
+        assert!(
+            text.contains("no-such-host.example.invalid:17890"),
+            "{text}"
+        );
+        assert!(!text.contains("protocol violation"), "{text}");
+
+        // Direct route: a resolver failure is this dial's IO error. It must
+        // not gain a `proxy error:` it cannot support — that is the same
+        // false attribution #23 is about, in the other direction.
+        let direct = transport_error_on(dns(), RouteAttribution::Direct);
+        assert!(matches!(direct, SessionError::Io(_)), "{direct:?}");
+        let text = direct.summary();
+        assert!(!text.contains("protocol violation"), "{text}");
+        assert!(!text.contains("proxy error"), "{text}");
+        assert!(!text.contains("proxy"), "no proxy was involved: {text}");
+
+        let proxied = transport_error_on(unsupported(), RouteAttribution::Proxy);
+        assert!(matches!(proxied, SessionError::Proxy(_)), "{proxied:?}");
+        let text = proxied.summary();
+        assert!(!text.contains("protocol violation"), "{text}");
+        assert!(text.contains("SOCKS5 proxy dialing"), "{text}");
+        // A capability refusal on a direct route is not a proxy event either.
+        let direct = transport_error_on(unsupported(), RouteAttribution::Direct);
+        assert!(!matches!(direct, SessionError::Proxy(_)), "{direct:?}");
+        assert!(
+            !direct.summary().contains("protocol violation"),
+            "{direct:?}"
+        );
+
+        // The direct route is the shipped `Go 28443` case: the address
+        // answered TLS with another protocol.
+        let direct = transport_error_on(alpn(), RouteAttribution::Direct);
+        assert!(!matches!(direct, SessionError::Proxy(_)), "{direct:?}");
+        let text = direct.summary();
+        assert!(!text.contains("protocol violation"), "{text}");
+        assert!(text.contains("h2"), "{text}");
+        // The ALPN result states what the peer chose; a reader needs the name
+        // to know the address is not this tunnel.
+        assert!(text.contains("ALPN"), "{text}");
+        // On a proxy route the same result belongs to the proxy path.
+        let proxied = transport_error_on(alpn(), RouteAttribution::Proxy);
+        assert!(matches!(proxied, SessionError::Proxy(_)), "{proxied:?}");
+        assert!(
+            !proxied.summary().contains("protocol violation"),
+            "{proxied:?}"
+        );
+    }
+
+    /// A proxy that is not running must still be attributed to the proxy, and
+    /// its text must say 「代理」-equivalent words (`the proxy`) so neither the
+    /// user nor the failure buckets can mistake it for an unrelated IO fault.
+    ///
+    /// `TransportError::Proxy` carries the proxy's `host:port` because the
+    /// transport wraps every proxy-side connect/DNS failure (#23 item 1).
+    #[test]
+    fn a_refused_proxy_is_a_proxy_error_with_the_address_in_the_text() {
+        use r9842_transport::TransportError;
+
+        let refused = transport_error(TransportError::Proxy {
+            message: "TCP connect to the proxy 127.0.0.1:17890 failed: Connection refused \
+                      (os error 61) (is the proxy running?)"
+                .to_owned(),
+            source: None,
+        });
+        assert!(matches!(refused, SessionError::Proxy(_)), "{refused:?}");
+        let text = refused.summary();
+        assert!(text.starts_with("proxy error: "), "{text}");
+        assert!(text.contains("127.0.0.1:17890"), "{text}");
+        assert!(text.contains("the proxy"), "{text}");
+        assert!(text.contains("proxy running"), "{text}");
+        assert!(!text.contains("protocol violation"), "{text}");
     }
 }

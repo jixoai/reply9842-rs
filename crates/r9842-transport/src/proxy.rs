@@ -17,7 +17,6 @@
 //!   the proxy, which performs remote DNS (the `socks5h`-style behavior, also
 //!   valid for HTTP CONNECT).
 
-use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -298,10 +297,27 @@ async fn proxy_connect(
                     proxy.authority()
                 ))
             })?,
-        ProxyProtocol::Socks5 => Err(TransportError::Unsupported {
-            what: "SOCKS5 proxy dialing",
-        }),
+        ProxyProtocol::Socks5 => Err(socks5_not_implemented(proxy, authority)),
     }
+}
+
+/// A SOCKS5 proxy route is a **proxy-path** refusal, not a protocol event.
+///
+/// `socks5://` parses (its URL is valid) but the transport dials only HTTP
+/// `CONNECT` today. The refusal therefore belongs to the proxy route the user
+/// configured: it names the proxy and the target, and it carries the
+/// `proxy error:` prefix so the failure buckets file it under the proxy path.
+/// Before #23 it was a bare [`TransportError::Unsupported`] (`SOCKS5 proxy
+/// dialing is not implemented yet`), which the client mapped to
+/// `SessionError::Protocol` and the panel printed as
+/// `protocol violation: SOCKS5 proxy dialing is not implemented yet` — a
+/// protocol violation claimed for something no wire ever carried.
+fn socks5_not_implemented(proxy: &ProxySpec, authority: &str) -> TransportError {
+    TransportError::proxy(format!(
+        "CONNECT to {authority} through {} uses SOCKS5, which this build does not dial \
+         (HTTP CONNECT works; leave this route disabled or switch its proxy to http://)",
+        proxy.authority()
+    ))
 }
 
 /// Resolves `host` locally and dials the resulting addresses through `proxy`
@@ -339,10 +355,19 @@ pub async fn dial_via_proxy_host_with_timeout(
             let exchange = async {
                 let addresses: Vec<SocketAddr> = lookup_host((host, port))
                     .await
-                    .map_err(|source| TransportError::Dns {
-                        host: host.to_owned(),
-                        port,
-                        source,
+                    .map_err(|source| {
+                        // The target could not be resolved locally, but the
+                        // failure belongs to this proxy route: the target has
+                        // nothing to do with the tunnel, and a bare `Dns` would
+                        // be filed as a transport fault with no proxy named.
+                        TransportError::proxy_with_source(
+                            format!(
+                                "DNS lookup for the target {host}:{port} failed before the \
+                                 proxy {} was asked: {source}",
+                                proxy.authority()
+                            ),
+                            source,
+                        )
                     })?
                     .collect();
                 let mut last_error = None;
@@ -352,13 +377,12 @@ pub async fn dial_via_proxy_host_with_timeout(
                         Err(error) => last_error = Some(error),
                     }
                 }
-                Err(last_error.unwrap_or_else(|| TransportError::Dns {
-                    host: host.to_owned(),
-                    port,
-                    source: io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "host resolved to no addresses",
-                    ),
+                Err(last_error.unwrap_or_else(|| {
+                    TransportError::proxy(format!(
+                        "DNS lookup for the target {host}:{port} returned no addresses, so the \
+                         proxy {} was never asked",
+                        proxy.authority()
+                    ))
                 }))
             };
             timeout(deadline, exchange).await.map_err(|_| {
@@ -370,9 +394,7 @@ pub async fn dial_via_proxy_host_with_timeout(
                 ))
             })?
         }
-        ProxyProtocol::Socks5 => Err(TransportError::Unsupported {
-            what: "SOCKS5 proxy dialing",
-        }),
+        ProxyProtocol::Socks5 => Err(socks5_not_implemented(proxy, &format!("{host}:{port}"))),
     }
 }
 
@@ -406,40 +428,78 @@ async fn http_connect(proxy: &ProxySpec, authority: &str) -> Result<TcpStream, T
     let mut stream = connect_proxy(proxy).await?;
     let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
-    read_connect_response(&mut stream).await?;
+    read_connect_response(proxy, authority, &mut stream).await?;
     Ok(stream)
 }
 
+/// Dials the **proxy itself**. Every failure here is a proxy-path failure, so
+/// each is wrapped as [`TransportError::Proxy`] carrying the proxy's own
+/// `host:port` — the target never enters this function.
+///
+/// Before #23 a refused proxy (`Clash` not running on `127.0.0.1:17890`) came
+/// back as a bare [`TransportError::Connect`], which the client mapped to
+/// `SessionError::Io`. Its text read `TCP connect to 127.0.0.1:17890 failed:
+/// connection refused` — no mention of a proxy, so the GUI's failure buckets
+/// filed the most common real-world failure (the proxy is not started) under
+/// 「其它」. Wrapping it keeps the proxy attribution that the rest of this
+/// module already has.
 async fn connect_proxy(proxy: &ProxySpec) -> Result<TcpStream, TransportError> {
+    let proxy_authority = proxy.authority();
     let addresses: Vec<SocketAddr> = lookup_host((proxy.host.as_str(), proxy.port))
         .await
-        .map_err(|source| TransportError::Dns {
-            host: proxy.host.clone(),
-            port: proxy.port,
-            source,
+        .map_err(|source| {
+            // A proxy host name that does not resolve is the proxy's fault,
+            // not the target's: the target has not been named yet.
+            TransportError::proxy_with_source(
+                format!("DNS lookup for the proxy {proxy_authority} failed: {source}"),
+                source,
+            )
         })?
         .collect();
     let mut last_error = None;
     for addr in addresses {
         match TcpStream::connect(addr).await {
             Ok(stream) => {
-                stream.set_nodelay(true)?;
+                stream.set_nodelay(true).map_err(|source| {
+                    TransportError::proxy_with_source(
+                        format!("the proxy socket {addr} could not be configured: {source}"),
+                        source,
+                    )
+                })?;
                 return Ok(stream);
             }
-            Err(source) => last_error = Some(TransportError::Connect { addr, source }),
+            Err(source) => {
+                last_error = Some(TransportError::proxy_with_source(
+                    format!(
+                        "TCP connect to the proxy {addr} failed: {source} (is the proxy running?)"
+                    ),
+                    source,
+                ));
+            }
         }
     }
-    Err(last_error.unwrap_or_else(|| TransportError::Dns {
-        host: proxy.host.clone(),
-        port: proxy.port,
-        source: io::Error::new(
-            io::ErrorKind::NotFound,
-            "proxy host resolved to no addresses",
-        ),
+    Err(last_error.unwrap_or_else(|| {
+        TransportError::proxy(format!(
+            "DNS lookup for the proxy {proxy_authority} returned no addresses"
+        ))
     }))
 }
 
-async fn read_connect_response(stream: &mut TcpStream) -> Result<(), TransportError> {
+/// Reads the `CONNECT` answer, attributing the proxy's **own** status to the
+/// proxy path.
+///
+/// `authority` is the target the `CONNECT` named, so a failure names both
+/// ends: the target (which the proxy could not reach) and the proxy (which
+/// answered). Before #23 only the status number and the generic target
+/// appeared, and a `407` read `proxy error: CONNECT to the target answered
+/// status 407: the proxy requires authentication…` — no target address, no
+/// proxy address, so two proxy routes failing at once were indistinguishable
+/// in a one-line UI.
+async fn read_connect_response(
+    proxy: &ProxySpec,
+    authority: &str,
+    stream: &mut TcpStream,
+) -> Result<(), TransportError> {
     loop {
         let head = read_response_head(stream).await?;
         let status = parse_status_line(&head)?;
@@ -448,20 +508,34 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<(), TransportEr
             continue;
         }
         if !(200..300).contains(&status) {
-            // The proxy's own answer, not anything the target sent. A 407 is
-            // the conventional case (the client offers no credentials, and
-            // proxy authentication is not implemented), so it gets the
-            // specific reason rather than a bare status number.
-            let reason = if status == 407 {
-                "the proxy requires authentication, which this client does not send"
-            } else {
-                "the proxy refused the CONNECT request, so the connection never reached TLS"
-            };
+            // The proxy's own answer, not anything the target sent. The proxy
+            // **did** answer, which is why the wording says so: a 407 is
+            // "authentication required", not "no answer". The reason text is a
+            // function of the status so a future status cannot silently reuse
+            // the 407 sentence (a mutation that flattens this to a constant
+            // must fail `proxy_status_reason_is_a_function_of_the_status`).
             return Err(TransportError::proxy(format!(
-                "CONNECT to the target answered status {status}: {reason}"
+                "CONNECT to {authority} through {} answered status {status}: {}",
+                proxy.authority(),
+                connect_refusal_reason(status)
             )));
         }
         return Ok(());
+    }
+}
+
+/// Why the proxy refused a `CONNECT`, in the proxy's own terms.
+///
+/// `407` and `403` are the two the field reports (`407` = credentials
+/// required, `403` = a policy refusal), and they are **different** facts: the
+/// proxy answered in both cases, so neither may be described as "no answer".
+/// Everything else gets the status-specific fallback, which still says the
+/// proxy answered.
+fn connect_refusal_reason(status: u16) -> &'static str {
+    match status {
+        407 => "the proxy requires authentication, and this client sends no credentials",
+        403 => "the proxy's policy refused this target (no credentials were required)",
+        _ => "the proxy refused the CONNECT request, so the connection never reached TLS",
     }
 }
 
@@ -511,4 +585,61 @@ fn parse_status_line(head: &[u8]) -> Result<u16, TransportError> {
         .ok_or_else(|| {
             TransportError::proxy(format!("malformed proxy status line: {status_line:?}"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `CONNECT` refusal reason is a **function of the status**, so the
+    /// two statuses the field reports cannot collapse into one sentence.
+    ///
+    /// The mutation this pins: replacing `connect_refusal_reason` with a
+    /// constant (`|_| "the proxy refused the CONNECT request"`) leaves the
+    /// whole suite green before this test exists, and makes a 407 read as a
+    /// policy refusal. A 407 is credentials; a 403 is policy — both are the
+    /// proxy **answering**, never "no answer".
+    #[test]
+    fn proxy_status_reason_is_a_function_of_the_status() {
+        let auth = connect_refusal_reason(407);
+        let policy = connect_refusal_reason(403);
+        let other = connect_refusal_reason(500);
+        assert!(
+            auth.contains("authentication"),
+            "407 must say credentials are required: {auth}"
+        );
+        assert!(
+            policy.contains("policy"),
+            "403 must say the policy refused: {policy}"
+        );
+        assert_ne!(auth, policy, "407 and 403 are different facts");
+        assert_ne!(auth, other, "407 must not reuse the generic status text");
+        assert_ne!(policy, other);
+        // Every reason says the proxy answered, because the status arrived.
+        // "No answer" is the timeout arm's sentence, not this one.
+        for reason in [auth, policy, other] {
+            assert!(
+                !reason.contains("no answer") && !reason.contains("never answered"),
+                "{reason}"
+            );
+        }
+    }
+
+    /// The SOCKS5 refusal names both ends and carries no "unimplemented"
+    /// wording, so the client cannot print it as a protocol violation.
+    #[test]
+    fn the_socks5_refusal_names_both_ends() {
+        let proxy = ProxySpec::parse("socks5://127.0.0.1:1080").unwrap();
+        let error = socks5_not_implemented(&proxy, "10.0.0.1:443");
+        let TransportError::Proxy { message, .. } = &error else {
+            panic!("a SOCKS5 refusal must be a proxy error, got {error:?}");
+        };
+        assert!(message.contains("10.0.0.1:443"), "{message}");
+        assert!(message.contains("127.0.0.1:1080"), "{message}");
+        assert!(message.contains("SOCKS5"), "{message}");
+        assert!(!message.contains("not implemented yet"), "{message}");
+        let text = error.to_string();
+        assert!(text.starts_with("proxy error: "), "{text}");
+        assert!(!text.contains("protocol violation"), "{text}");
+    }
 }

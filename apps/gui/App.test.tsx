@@ -31,6 +31,7 @@ import {
   peakVolumeBucket,
   perMinute,
   probeLine,
+  probeNoteFullText,
   plotFrame,
   plotY,
   ratioText,
@@ -333,10 +334,90 @@ test("a time and a path are formatted for a row", () => {
 /// `proxy CO…` with no tooltip behind it (#22). A proxy failure becomes a
 /// label that fits, every error that already fits is untouched, and a long
 /// non-proxy error is cut rather than silently clipped by the layout.
+///
+/// # Measured widths, not character counts
+///
+/// The column is 56 pt of text at 10.5 pt (`App.tsx`'s error cell:
+/// `width: 56, fontSize: 10.5, numberOfLines: 1`). The theme's stack
+/// (`theme.json` `font-sans`) resolves CJK to PingFang SC (10.5 pt/glyph) and
+/// Latin/digits to SF tabular figures (6.7 pt/digit, `/` 3.3 pt). The table
+/// in `ledger.ts` is those numbers, so this test asserts the **arithmetic**
+/// the label choice rests on, in the units the column uses:
+///
+/// ```text
+/// 代理握手     42.0 pt   代理407    41.1 pt   代理/7890   51.1 pt
+/// 代理未启     42.0 pt   代理403    42.4 pt   代理/17890  57.8 pt  (over)
+/// 代理握手失败 63.0 pt   (the old label: over, so the column clipped it)
+/// ```
+///
+/// `columnFits` recomputes those widths from the glyph classes, so a label
+/// that grows past the column fails here instead of being clipped on screen.
 test("shortError fits the column without rewriting short errors", () => {
-  // The two proxy shapes: a label that names the layer, not a fragment.
-  expect(shortError(PROXY_TUNNEL_ERR)).toBe("代理握手失败");
-  expect(shortError("proxy error: CONNECT to h:1 through p:2 timed out")).toBe("代理未应答");
+  // One CJK glyph and one tabular digit, at 10.5 pt, from the theme's fonts.
+  const GLYPH = 10.5;
+  const DIGIT = 6.7;
+  const SLASH = 3.3;
+  const COLUMN = 56;
+  /// The width of a label, in points, as the column lays it out.
+  const widthOf = (label: string): number => {
+    let total = 0;
+    for (const char of label) {
+      if (char === "/") total += SLASH;
+      else if (char >= "0" && char <= "9") total += DIGIT;
+      else total += GLYPH;
+    }
+    return total;
+  };
+
+  // The proxy shapes the kernel writes, each label deciding which fact the
+  // column spends its two glyphs on (#23).
+  expect(shortError(PROXY_TUNNEL_ERR)).toBe("代理握手");
+  // A `407` is an **answer**: the proxy replied and asked for credentials. The
+  // old label said 代理未应答 ("no answer"), which is the opposite fact.
+  expect(shortError(PROXY_407_ERR)).toBe("代理407");
+  // A `403` is a different answer (policy, no credentials involved) — a
+  // collapsed label would erase that, so the status itself is the label.
+  expect(shortError(PROXY_403_ERR)).toBe("代理403");
+  expect(shortError(PROXY_407_ERR)).not.toBe(shortError(PROXY_403_ERR));
+  // A proxy that is not running: the most common failure on the shipped
+  // `Clash` route, and the one the old truncation left as a bare TCP error.
+  expect(shortError(PROXY_REFUSED_ERR)).toBe("代理未启");
+  expect(shortError(PROXY_REFUSED_ERR)).not.toMatch(/Connection refused/);
+  // A resolver miss on the proxy path (the proxy's or the target's name).
+  expect(shortError(PROXY_DNS_ERR)).toBe("代理域名");
+  // A capability refusal of this build.
+  expect(shortError(PROXY_SOCKS5_ERR)).toBe("代理S5");
+  // The `CONNECT` deadline: accepted, then silent.
+  expect(shortError(PROXY_CONNECT_TIMEOUT_ERR)).toBe("代理超时");
+  // No cause to state → the proxy's port, so two lines stay apart inline.
+  // The two shapes the kernel writes (`… through <proxy>` for the CONNECT
+  // exchange, `the proxy <addr>` for a socket/resolve fault) both reach it.
+  expect(shortError("proxy error: something this kernel has never written")).toBe("代理拒绝");
+  expect(
+    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:17890 refused by a rule this build cannot name"),
+  ).toBe("代理/7890");
+  expect(shortError("proxy error: the proxy 10.0.0.9:1080 did something new")).toBe("代理/1080");
+
+  // Every label above fits the column. `代理握手失败` (the #22 label) is the
+  // counter-example: it measured 63.0 pt, which is why the column clipped it.
+  for (const err of [
+    PROXY_TUNNEL_ERR,
+    PROXY_407_ERR,
+    PROXY_403_ERR,
+    PROXY_REFUSED_ERR,
+    PROXY_DNS_ERR,
+    PROXY_SOCKS5_ERR,
+    PROXY_CONNECT_TIMEOUT_ERR,
+  ]) {
+    const label = shortError(err);
+    expect(widthOf(label)).toBeLessThanOrEqual(COLUMN);
+  }
+  expect(widthOf("代理握手失败")).toBeGreaterThan(COLUMN);
+  // The fallback's four digits are the widest shape, and still fit; a fifth
+  // digit would not, which is why `portCode` keeps four.
+  expect(widthOf("代理/7890")).toBeLessThanOrEqual(COLUMN);
+  expect(widthOf("代理/17890")).toBeGreaterThan(COLUMN);
+
   // Errors the column already holds are returned verbatim.
   expect(shortError("tls handshake eof")).toBe("tls handshake eof");
   expect(shortError("connection closed by peer")).toBe("connection closed by peer");
@@ -814,6 +895,12 @@ test("the charts keep their captions, clocks and latency scale", async () => {
 
 /// The GUI's own fixture for a proxy failure: the short line the kernel writes
 /// plus the long explanation, kept next to the tests that split them.
+///
+/// The short line is the same text as the `#23` fixture `PROXY_TUNNEL_ERR`
+/// further down; it is written out here as well because a module-level
+/// `const x = laterConst` reads that constant before its declaration (a TDZ
+/// error at load, not at test time). The two strings are the same sentence,
+/// and `shortError`'s test pins that label.
 const PROXY_SHORT_ERR =
   "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
   "followed (TLS handshake timed out after 5s)";
@@ -843,7 +930,7 @@ test("a long failure explanation stays out of the row and shows in 诊断 and on
 
   const texts = app.texts();
   // The request row's own error cell is the short label that fits the column.
-  expect(texts).toContain("代理握手失败");
+  expect(texts).toContain("代理握手");
   // 诊断 has the observation and the paragraph, as its own lines (`最近失败：`
   // prefixes the route and the short text; the hint is a separate line).
   expect(app.shows("id:last-failure-hint")).toBe(true);
@@ -861,7 +948,7 @@ test("a long failure explanation stays out of the row and shows in 诊断 and on
   if (tree) collect(tree);
   expect(descriptions).toContain(`${PROXY_SHORT_ERR}\n${PROXY_HINT}`);
   // A hover opens both parts, verbatim.
-  await app.hover("text:代理握手失败");
+  await app.hover("text:代理握手");
   await app.wait(900);
   expect(app.shows("id:error-hint-line")).toBe(true);
   expect(app.shows("id:error-hint-long")).toBe(true);
@@ -2316,6 +2403,52 @@ test("probeLine states a dial's three outcomes in the Go panel's words", () => {
   ).toBe("通了 · h2 · 握手 120 ms · 往返 40 ms · tcp");
 });
 
+/// `SessionError::ProxyTunnel`'s `Display` is `message\nhint`, and 测试连接 has
+/// one line's worth of height (#23).
+///
+/// The kernel writes ~600 characters after the first newline (the possible
+/// causes and the order to verify them). Printed whole, the note pushed the
+/// 启用/测试连接 row off its place; a row note is one line, and the long
+/// explanation belongs to a request's tooltip and 诊断 where there is room.
+///
+/// The assertion is on the **rendered row**: its height stays one line's worth
+/// (14 pt line height) even when the kernel's message is two paragraphs.
+test("a two-paragraph probe failure stays one line on the probe row", async () => {
+  const twoParagraphs = `${PROXY_TUNNEL_ERR}\nThe long explanation that the hint field carries, about causes and the order to verify them.`;
+  // The pure rule first: one paragraph on screen, both in the accessible text.
+  expect(probeLine({ phase: "failed", message: twoParagraphs })).toBe(PROXY_TUNNEL_ERR);
+  expect(probeLine({ phase: "failed", message: "tls handshake eof" })).toBe("tls handshake eof");
+  // A Windows newline must not leak a second line either.
+  expect(probeLine({ phase: "failed", message: "a\r\nb" })).toBe("a");
+  expect(probeNoteFullText({ phase: "failed", message: twoParagraphs })).toBe(twoParagraphs);
+
+  // Then on the real screen: the row's note is one line high in every state
+  // a probe can be in. Idle first…
+  const app = await openSettings();
+  const note = app.layout("id:probe-note-0");
+  expect(note).not.toBeNull();
+  if (note) {
+    // `lineHeight: 14`, one line: 14 pt (headless layout rounds to whole
+    // points). A second line would make it ≥ 28.
+    expect(note.height).toBeLessThanOrEqual(15);
+  }
+
+  // …then failed, through a real dial: a closed port answers nothing, and the
+  // kernel's rejection is what the note prints. The row must not grow to
+  // make room for a diagnostics paragraph.
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:1");
+  await app.press("id:probe-route-0");
+  await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
+    timeout: 10_000,
+  });
+  const failed = app.layout("id:probe-note-0");
+  expect(failed).not.toBeNull();
+  if (failed) {
+    expect(failed.height).toBeLessThanOrEqual(15);
+  }
+});
+
 /// A 测试连接 press runs on the **draft's** fields and its outcome is the
 /// kernel's.
 ///
@@ -2638,6 +2771,29 @@ test("the 更新 group names what this build cannot do, and checks for real", as
 /// rot on every wording change and test the copy instead of the rule. What the
 /// bucketing depends on is only that both begin with `proxy …` and contain no
 /// TLS/timeout vocabulary that a later branch could match by accident.
+///
+/// The `#23` fixtures below are verbatim from the transport, because the
+/// **short labels** key on the words the kernel writes: `answered status 407`,
+/// `TCP connect to the proxy …`, `DNS lookup for …`, `SOCKS5`. A wording change
+/// there must break `shortError`'s test rather than silently re-label a row.
+const PROXY_REFUSED_ERR =
+  "proxy error: TCP connect to the proxy 127.0.0.1:17890 failed: Connection " +
+  "refused (os error 61) (is the proxy running?)";
+const PROXY_407_ERR =
+  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "answered status 407: the proxy requires authentication, and this client " +
+  "sends no credentials";
+const PROXY_403_ERR =
+  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "answered status 403: the proxy's policy refused this target (no " +
+  "credentials were required)";
+const PROXY_DNS_ERR =
+  "proxy error: DNS lookup for the proxy 127.0.0.1:17890 failed: " +
+  "no such host is known";
+const PROXY_SOCKS5_ERR =
+  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:1080 uses " +
+  "SOCKS5, which this build does not dial (HTTP CONNECT works; leave this " +
+  "route disabled or switch its proxy to http://)";
 const PROXY_TUNNEL_ERR =
   "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
   "followed (TLS handshake timed out after 5s)";
@@ -2665,6 +2821,12 @@ const PROXY_CONNECT_TIMEOUT_ERR =
 /// | `route pool is closed` | `SessionError::Unusable` in `tunnel.rs` — a stopped kernel, so `transport` |
 /// | `authentication failed` | `SessionError::AuthFailed` |
 /// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `SessionError::ProxyTunnel` (#22) |
+/// | `TCP connect to the proxy 127.0.0.1:17890 failed …` | `TransportError::Proxy` in `transport/src/proxy.rs` (#23 item 1) |
+/// | `… answered status 407 …` / `403 …` | `TransportError::Proxy`, `read_connect_response` (#23 item 3) |
+/// | `DNS lookup for the proxy …` | `TransportError::Proxy` in `connect_proxy` (#23 item 2) |
+/// | `… uses SOCKS5 …` | `TransportError::Proxy`, `socks5_not_implemented` (#23 item 2) |
+/// | `ALPN negotiation failed: got …` | `TransportError::Alpn` → `SessionError::Io` on a direct route (#23 item 2) |
+/// | `invalid transport configuration: proxy URL …` | `TransportError::Config` via `ProxySpec::parse` |
 const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "tls handshake eof", cause: "transport" },
   { err: "timeout while waiting for dial", cause: "transport" },
@@ -2694,6 +2856,31 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
     cause: "transport",
   },
   { err: PROXY_CONNECT_TIMEOUT_ERR, cause: "transport" },
+  // #23's three shapes, each of which landed in 其它 before this fix:
+  //  * a proxy that is not running (the most common real failure on the
+  //    shipped `Clash` route) came back as a bare TCP error;
+  //  * the proxy's own `407`/`403` answer named no proxy path;
+  //  * a resolver miss or a SOCKS5 refusal printed `protocol violation:` and
+  //    matched no transport rule at all.
+  { err: PROXY_REFUSED_ERR, cause: "transport" },
+  { err: PROXY_407_ERR, cause: "transport" },
+  { err: PROXY_403_ERR, cause: "transport" },
+  { err: PROXY_DNS_ERR, cause: "transport" },
+  { err: PROXY_SOCKS5_ERR, cause: "transport" },
+  // The direct route's ALPN mismatch (`Go 28443`, `No ALPN negotiated` in the
+  // shipped route list) is a completed TLS handshake that chose another
+  // protocol: the address answers, but it is not this tunnel. A transport
+  // fact, and before #23 it fell through to 其它.
+  {
+    err: "ALPN negotiation failed: got None, expected reply9842/3",
+    cause: "transport",
+  },
+  // A proxy URL the parser rejects is a field the user typed, so it is 配置:
+  // the fix is in 设置, not on the network.
+  {
+    err: "invalid transport configuration: proxy URL must start with http://, socks5:// or socks5h://: 127.0.0.1:17890",
+    cause: "route",
+  },
 ];
 
 /// The coarse bucket is decided by the kernel's own text, and every string the
@@ -2722,6 +2909,29 @@ test("a client failure is bucketed by the kernel's own error text", () => {
   // lands in 连接. These two would be 其它 under the old substring rules.
   expect(failureCause("proxy CONNECT refused: bad gateway")).toBe("transport");
   expect(failureCause("proxy error: dial failed")).toBe("transport");
+
+  // #23: none of the proxy-path shapes is 其它. This is the assertion the
+  // issue's item 1 asks for by name — a stopped proxy (Clash off) is the most
+  // common failure on the shipped proxy route, and it used to be filed under
+  // 其它 because neither the type nor the text mentioned a proxy.
+  for (const err of [
+    PROXY_REFUSED_ERR,
+    PROXY_407_ERR,
+    PROXY_403_ERR,
+    PROXY_DNS_ERR,
+    PROXY_SOCKS5_ERR,
+    PROXY_TUNNEL_ERR,
+    PROXY_CONNECT_TIMEOUT_ERR,
+  ]) {
+    expect(failureCause(err)).not.toBe("other");
+    expect(failureCause(err)).toBe("transport");
+  }
+  // The direct route's ALPN mismatch is a transport fact, not 其它 — and not
+  // 配置 either: no field the user typed is wrong (`Go 28443` is a real
+  // server that speaks another protocol).
+  expect(failureCause("ALPN negotiation failed: got None, expected reply9842/3")).toBe(
+    "transport",
+  );
 });
 
 /// A run with no request reads as *not started yet*, never as `0%` success.

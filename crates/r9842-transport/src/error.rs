@@ -164,6 +164,22 @@ impl TransportError {
         }
     }
 
+    /// A proxy-path failure that keeps its underlying error in the chain.
+    ///
+    /// Used where the cause matters for diagnosis (a refused proxy socket, a
+    /// failed proxy DNS lookup) even though the message must carry the proxy
+    /// attribution: the `proxy error:` prefix and the proxy's `host:port` are
+    /// what the failure buckets key on (#23).
+    pub(crate) fn proxy_with_source(
+        message: impl Into<String>,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Proxy {
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
     pub(crate) fn quic_with_source(source: impl Error + Send + Sync + 'static) -> Self {
         Self::Quic {
             message: source.to_string(),

@@ -501,6 +501,35 @@ mod tests {
         assert_eq!(json_string(value), "\"a\\\"b\\\\c\\nd\\u0001\"");
     }
 
+    /// A `SessionError::ProxyTunnel`'s `Display` is `message\nhint`, so a
+    /// record's `err` (or `err_hint`) can carry a newline. A raw newline in
+    /// the JSON string would split one event across two lines and break every
+    /// line-oriented consumer of `events.jsonl` (#23).
+    ///
+    /// `json_string` escapes it as `\n`, and the whole event stays **one**
+    /// line — no line before the terminator — with the two paragraphs still
+    /// recoverable by a JSON parse.
+    #[test]
+    fn a_two_paragraph_proxy_failure_keeps_one_jsonl_line() {
+        let mut record = record();
+        record.err = "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+                      followed (TLS handshake timed out after 5s)"
+            .to_owned();
+        record.err_hint = "CONNECT 200 only says the proxy accepted the request; it does not \
+                           prove the flow reached the target.\r\nCheck in this order: …\n"
+            .to_owned();
+        let line = render(Event::Failed { record });
+        // Exactly one newline: the one `write_event` ends the line with.
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(line.contains("\\n"), "the newline is escaped: {line:?}");
+        assert!(line.contains("\\r\\n"), "so is a CRLF: {line:?}");
+        assert!(
+            !line.trim_end_matches('\n').contains('\n'),
+            "no raw newline before the terminator: {line:?}"
+        );
+        assert!(line.contains("\"err_hint\":\""), "{line:?}");
+    }
+
     #[test]
     fn every_event_variant_renders_one_line() {
         let events = [

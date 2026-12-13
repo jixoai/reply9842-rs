@@ -18,7 +18,7 @@ use std::time::Duration;
 use r9842_client::RouteConfig;
 use r9842_client::TransportKind;
 use r9842_client::config::{Config, FeaturePolicy};
-use r9842_client::error::SessionError;
+use r9842_client::error::{SessionError, SessionErrorExt};
 use r9842_client::session::DEFAULT_HEAD_TIMEOUT;
 use r9842_client::tunnel::RoutePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -181,4 +181,126 @@ async fn a_direct_handshake_timeout_is_never_a_proxy_tunnel_error() {
 
     hold.abort();
     let _ = hold.await;
+}
+
+/// A proxy that is not running is attributed to the proxy (#23 item 1).
+///
+/// This is the case the GUI's own route hint anticipates ("需要 Clash 在
+/// 17890 上运行时才启用"), and the most common failure on that route. Before
+/// #23 the client reported a bare TCP error (`Connection refused (os error
+/// 61)`), which names no proxy; `shortError` cut it and `failureCause` filed
+/// it under 「其它」. The error must now be a `Proxy` and its text must name
+/// both the proxy and the fact that it is a proxy.
+#[tokio::test]
+async fn a_proxy_that_is_not_running_is_a_proxy_error_naming_the_proxy() {
+    // Bind, learn the port, close: nothing listens there afterwards.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let route = proxy_route(proxy_addr, "127.0.0.1:28444");
+    let cfg = config_for(&route);
+    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
+
+    let error = pool
+        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
+        .await
+        .err()
+        .expect("a stopped proxy cannot complete a session");
+    let text = error.summary();
+    assert!(
+        matches!(error, SessionError::Proxy(_)),
+        "a refused proxy is a proxy fault, got {error:?}"
+    );
+    assert!(text.starts_with("proxy error: "), "{text}");
+    assert!(
+        text.contains(&proxy_addr.to_string()),
+        "the message must name the proxy address: {text}"
+    );
+    assert!(text.contains("the proxy"), "{text}");
+    assert!(
+        !text.contains("protocol violation"),
+        "nothing was parsed off the wire: {text}"
+    );
+}
+
+/// A `407` from the proxy is a proxy **refusal**, and the client's record text
+/// carries both ends (target and proxy), so two proxy routes differ.
+#[tokio::test]
+async fn a_proxy_407_is_a_proxy_refusal_naming_both_ends() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut client, _peer) = listener.accept().await.unwrap();
+        let _head = read_head(&mut client).await;
+        client
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let route = proxy_route(proxy_addr, "127.0.0.1:28444");
+    let cfg = config_for(&route);
+    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
+    let error = pool
+        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
+        .await
+        .err()
+        .expect("a 407 cannot complete a session");
+    let text = error.summary();
+    assert!(matches!(error, SessionError::Proxy(_)), "{error:?}");
+    assert!(text.contains("407"), "{text}");
+    assert!(text.contains("requires authentication"), "{text}");
+    assert!(text.contains("127.0.0.1:28444"), "{text}");
+    assert!(text.contains(&proxy_addr.to_string()), "{text}");
+    assert!(!text.contains("protocol violation"), "{text}");
+    server.await.expect("proxy task joins");
+}
+
+/// An `identity` request through a route whose **target DNS** fails still
+/// reports the proxy route, not `protocol violation:` (#23 item 2).
+///
+/// The target is resolved locally before `CONNECT` (the authority form of
+/// `dial_via_proxy_host`), so an unresolvable target is a route-level dial
+/// fault.
+#[tokio::test]
+async fn a_proxy_routes_target_dns_failure_is_not_a_protocol_violation() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    // Never accepts: the target DNS failure happens before CONNECT.
+    let server = tokio::spawn(async move {
+        let _ = listener.accept().await;
+    });
+
+    // `RouteConfig::proxy` takes the target as `server`; it uses the authority
+    // form (remote DNS), so name a target the resolver cannot resolve.
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::proxy(
+            "proxy-route",
+            "no-such-target-host.example.invalid:28444",
+            format!("http://{proxy_addr}"),
+        )
+    };
+    let cfg = config_for(&route);
+    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
+    let error = pool
+        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
+        .await
+        .err()
+        .expect("an unresolvable proxy host cannot complete a session");
+    let text = error.summary();
+    assert!(
+        !text.contains("protocol violation"),
+        "a DNS failure is not a frame violation: {text}"
+    );
+    assert!(text.starts_with("proxy error: "), "{text}");
+    assert!(text.contains("DNS lookup"), "{text}");
+    server.abort();
+    let _ = server.await;
 }

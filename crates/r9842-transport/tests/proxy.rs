@@ -60,12 +60,25 @@ async fn http_connect_tunnel_carries_bytes() {
     common::join(server).await;
 }
 
+/// A `403`/`407` from the proxy is an **answer**, not silence (#23 item 3).
+///
+/// The two statuses are different facts and the text must say which:
+///
+///  * `407` — the proxy requires credentials this client does not send;
+///  * `403` — the proxy's policy refused the target, with no credentials
+///    involved.
+///
+/// Both name the target **and** the proxy, so two proxy routes failing at the
+/// same time are distinguishable in a one-line column. The GUI's short label
+/// for a `Proxy` failure is 「代理拒绝」 (not 「代理未应答」, which means the
+/// proxy never replied) — see `ledger.ts`'s `shortError`.
 #[tokio::test]
 async fn connect_rejection_is_a_proxy_error() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
     let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
 
+    // 403: policy refusal.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut stream, _peer) = listener.accept().await.unwrap();
         let _head = read_head(&mut stream).await;
@@ -74,27 +87,160 @@ async fn connect_rejection_is_a_proxy_error() {
             .await
             .unwrap();
     });
-
     let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
     let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_secs(2))
         .await
         .unwrap_err();
+    let TransportError::Proxy { message, .. } = &error else {
+        panic!("expected a proxy error, got {error:?}");
+    };
+    assert!(message.contains("403"), "{message}");
+    assert!(message.contains(&target.to_string()), "{message}");
+    assert!(message.contains(&proxy_addr.to_string()), "{message}");
+    assert!(message.contains("policy"), "{message}");
     assert!(
-        matches!(error, TransportError::Proxy { .. }),
-        "expected a proxy error, got {error:?}"
+        !message.contains("requires authentication"),
+        "403 is not a 407: {message}"
     );
+    common::join(server).await;
 
+    // 407: authentication required.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    let TransportError::Proxy { message, .. } = &error else {
+        panic!("expected a proxy error, got {error:?}");
+    };
+    assert!(message.contains("407"), "{message}");
+    assert!(message.contains(&target.to_string()), "{message}");
+    assert!(message.contains(&proxy_addr.to_string()), "{message}");
+    assert!(message.contains("requires authentication"), "{message}");
+    assert!(!message.contains("policy"), "407 is not a 403: {message}");
     common::join(server).await;
 }
 
+/// A `socks5://` route is a **proxy-path** refusal, not a protocol event.
+///
+/// The URL parses (`ProxyProtocol::Socks5`), but this build dials only HTTP
+/// `CONNECT`. The error therefore belongs to the proxy route: it has the
+/// `proxy error:` prefix, names both the target and the proxy, and says what
+/// to do about it. Before #23 it was a bare `Unsupported`, which the client
+/// printed as `protocol violation: SOCKS5 proxy dialing is not implemented
+/// yet` — a violation claimed for a wire that was never opened.
 #[tokio::test]
-async fn socks5_parses_but_is_not_implemented() {
+async fn socks5_parses_but_is_a_proxy_path_refusal() {
     let proxy = ProxySpec::parse("socks5://127.0.0.1:1080").unwrap();
     let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
     let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(100))
         .await
         .unwrap_err();
-    assert!(matches!(error, TransportError::Unsupported { .. }));
+    let TransportError::Proxy { message, .. } = &error else {
+        panic!("a SOCKS5 route is a proxy-path refusal, got {error:?}");
+    };
+    // Both ends are named, so two proxy routes are distinguishable.
+    assert!(message.contains("127.0.0.1:443"), "{message}");
+    assert!(message.contains("127.0.0.1:1080"), "{message}");
+    assert!(message.contains("SOCKS5"), "{message}");
+    assert!(message.contains("http://"), "{message}");
+    // Not a protocol violation, and not the old "unimplemented" sentence.
+    let text = error.to_string();
+    assert!(!text.contains("protocol violation"), "{text}");
+    assert!(!text.contains("is not implemented yet"), "{text}");
+
+    // The same refusal through the host-based entry point, which is the one a
+    // host config uses.
+    let error =
+        dial_via_proxy_host_with_timeout(&proxy, "127.0.0.1", 443, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+    assert!(matches!(error, TransportError::Proxy { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("127.0.0.1:443"), "{text}");
+    assert!(text.contains("SOCKS5"), "{text}");
+    assert!(!text.contains("protocol violation"), "{text}");
+}
+
+/// A proxy that is not running is a **proxy** failure, and its message names
+/// the proxy — the most common real-world case (#23 item 1).
+///
+/// The reported symptom was `Connection refused (os error 61)` from
+/// `http://127.0.0.1:17890` with Clash stopped. The GUI's failure buckets
+/// filed it under 「其它」 because neither the type nor the text mentioned a
+/// proxy. A refused proxy socket is now `TransportError::Proxy` carrying the
+/// proxy's own `host:port`, so the text starts `proxy error: TCP connect to
+/// the proxy 127.0.0.1:17890 failed`.
+#[tokio::test]
+async fn a_refused_proxy_socket_is_a_proxy_error_naming_the_proxy() {
+    // Bind a port, learn it, close it: nothing listens there afterwards.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let proxy = ProxySpec::parse(&format!("http://{proxy_addr}")).unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    let TransportError::Proxy { message, .. } = &error else {
+        panic!("a refused proxy socket is a proxy fault, got {error:?}");
+    };
+    assert!(
+        message.contains(&proxy_addr.to_string()),
+        "the message must name the proxy address: {message}"
+    );
+    assert!(message.contains("failed"), "{message}");
+    assert!(
+        message.contains("proxy running") || message.contains("refused"),
+        "the message must explain the refused socket: {message}"
+    );
+    // The same through the authority entry point, which is the shape the
+    // client's proxy route uses.
+    let error =
+        dial_via_proxy_authority_with_timeout(&proxy, "127.0.0.1:443", Duration::from_millis(500))
+            .await
+            .unwrap_err();
+    assert!(matches!(error, TransportError::Proxy { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains(&proxy_addr.to_string()),
+        "{error}"
+    );
+}
+
+/// A proxy host name that does not resolve is the proxy's fault, and says so.
+///
+/// Before #23 this was a bare `TransportError::Dns`, whose text (`DNS lookup
+/// for no-such-proxy-host.example.invalid:17890 failed`) reached the client
+/// as `protocol violation: …`. It is a resolver failure on the proxy route.
+#[tokio::test]
+async fn an_unresolvable_proxy_host_is_a_proxy_error() {
+    let proxy = ProxySpec::parse("http://no-such-proxy-host.example.invalid:17890").unwrap();
+    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    let TransportError::Proxy { message, .. } = &error else {
+        panic!("an unresolvable proxy is a proxy fault, got {error:?}");
+    };
+    assert!(
+        message.contains("no-such-proxy-host.example.invalid:17890"),
+        "{message}"
+    );
+    assert!(message.contains("DNS lookup"), "{message}");
+    assert!(message.contains("proxy"), "{message}");
 }
 
 #[tokio::test]

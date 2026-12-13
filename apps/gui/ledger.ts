@@ -253,26 +253,124 @@ export function shortPath(path: string): string {
 
 /// The failure as the request row's error column shows it.
 ///
-/// The column is narrow (one line) and a kernel error can be 100+ characters:
-/// printing it whole showed `proxy CO…`, which names neither the line nor the
-/// fault (#22). A proxy failure therefore becomes a **label** — the same fact
-/// the kernel's error states, in a phrase that fits — and the full text stays
-/// in the row's tooltip (`ErrorHint`) and in 诊断.
+/// The column is narrow (56 points, one line, 10.5 pt) and a kernel error can
+/// be 100+ characters: printing it whole showed `proxy CO…`, which names
+/// neither the line nor the fault (#22). A proxy failure therefore becomes a
+/// **label** — the same fact the kernel's error states, in a phrase that
+/// fits — and the full text stays in the row's tooltip (`ErrorHint`) and in
+/// 诊断.
+///
+/// # What the 56-point column actually holds
+///
+/// Measured with the theme's own stack (`system-ui` → SF for Latin, PingFang
+/// SC for CJK) at 10.5 pt, tabular figures as the cell asks:
+///
+/// ```text
+/// 代理                    20.9 pt     a CJK glyph  10.5 pt
+/// a tabular digit          6.7 pt     `/` 3.3 pt    `·` 5.0 pt
+/// ```
+///
+/// So 56 pt is `代理` + **two more glyphs** (42.0 pt) or `代理` + a separator
+/// + **four digits** (51.1 pt) — and never both. The old `代理握手失败`
+/// measured 63.0 pt, so the column clipped it to `代理握手…` (#23).
+///
+/// # Why the cause wins the two glyphs
+///
+/// A wrong cause is worse than a missing address. The old label said
+/// `代理未应答` ("no answer") for a `407`, but a `407` **is** an answer: the
+/// proxy replied and asked for credentials. `403` is a different answer still
+/// (policy, no credentials involved). So the two glyphs are the fact the
+/// kernel wrote, and the shape of the failure decides which fact:
+///
+/// | kernel text | label | width | meaning |
+/// |---|---|---|---|
+/// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `代理握手` | 42.0 | `CONNECT` succeeded, TLS died behind it |
+/// | `… answered status 407 …` | `代理407` | 41.1 | the proxy answered: credentials required |
+/// | `… answered status 403 …` | `代理403` | 42.4 | the proxy answered: policy refused |
+/// | `… answered status <n> …` | `代理<n>` | ≤42.4 | the proxy answered with that status |
+/// | `… uses SOCKS5, which this build does not dial …` | `代理S5` | 34.5 | HTTP `CONNECT` only |
+/// | `… DNS lookup for … failed …` | `代理域名` | 42.0 | a name did not resolve (proxy or target) |
+/// | `TCP connect to the proxy … failed …` | `代理未启` | 42.0 | nothing listened — Clash is off |
+/// | `… did not complete … never answered …` | `代理超时` | 42.0 | accepted, then silent |
+/// | any other `proxy error:` | `代理/<port>` | 51.1 | no cause to state; the code keeps lines apart |
+///
+/// # The address, and where it goes
+///
+/// A `host:port` cannot join the cause in 56 pt, so it does not compete for
+/// those two glyphs. It travels where there is room, and every route below
+/// carries it:
+///
+///  * the row's **accessible description** — the kernel's whole `err` text
+///    plus its hint, which names the target **and** the proxy;
+///  * the row's **tooltip** (`ErrorHint`), which also names the route the
+///    failure happened on — two proxy lines are one hover apart;
+///  * the unknown-cause fallback's **`代理/<port>`**, which keeps two proxy
+///    lines apart in the row itself without a hover. The code is the proxy
+///    port's last four digits (`代理/7890`, 51.1 pt); five digits would be
+///    57.8 pt and overflow, so `17890` and `7890` share the code `7890` and
+///    the tooltip's exact address settles it. That is the one imprecision the
+///    column's width forces, and it is stated rather than hidden.
 ///
 /// Every other error is already short (`tls handshake eof`, `connection closed
 /// by peer`), so it is returned unchanged; nothing is rewritten that the
-/// column can hold. The function is pure, so a test pins the three shapes
-/// without opening a window.
+/// column can hold. The function is pure, so a test pins the shapes — and the
+/// widths — without opening a window.
 export function shortError(err: string): string {
   const text = err.trim();
   if (text === "") return "";
   // `proxy CONNECT to <authority> succeeded, but no TLS handshake followed…`
-  if (/^proxy CONNECT (?:to|for) /.test(text)) return "代理握手失败";
-  // `proxy error: CONNECT … did not complete …` (the CONNECT exchange itself)
-  if (/^proxy error: /.test(text)) return "代理未应答";
+  if (/^proxy CONNECT (?:to|for) /.test(text)) return "代理握手";
+  if (/^proxy error: /.test(text)) {
+    // The proxy's own answer, in the proxy's own terms: the status it sent is
+    // the clearest statement of which fact this is. `407` (credentials) and
+    // `403` (policy) are different answers, and both are answers — neither
+    // may read as silence (#23).
+    const status = text.match(/\banswered status (\d{3})\b/);
+    if (status) return `代理${status[1]}`;
+    // A capability refusal of this build, on a proxy route.
+    if (text.includes("SOCKS5")) return "代理S5";
+    // A resolver failure on the proxy route (the proxy's own name or the
+    // target's — both are resolved before TLS).
+    if (/DNS lookup for /.test(text)) return "代理域名";
+    // Nothing listened on the proxy's socket: the most common real-world case
+    // on the shipped `Clash` route (`127.0.0.1:17890`, proxy not started).
+    if (/TCP connect to the proxy .*failed/.test(text)) return "代理未启";
+    // Accepted, then silent: the `CONNECT` exchange's own deadline.
+    if (/did not complete|never answered/.test(text)) return "代理超时";
+    // No cause to name: keep the line apart by its proxy's port.
+    const port = proxyPortOf(text);
+    return port === null ? "代理拒绝" : `代理/${portCode(port)}`;
+  }
   // Anything this column cannot hold in one piece: cut it rather than let the
   // layout cut it mid-word with no tooltip behind the remainder.
   return text.length <= 28 ? text : `${text.slice(0, 27)}…`;
+}
+
+/// The port of the proxy a `proxy error:` text names, or `null`.
+///
+/// The kernel writes the proxy's authority in one of three places, so these
+/// are the shapes the match is written against:
+///
+/// ```text
+/// CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 answered status 407 …
+/// TCP connect to the proxy 127.0.0.1:17890 failed: Connection refused …
+/// DNS lookup for the proxy 127.0.0.1:17890 failed: …
+/// ```
+function proxyPortOf(text: string): number | null {
+  const after = text.match(/\bthrough ([^ ]+)/) ?? text.match(/\bthe proxy ([^ ]+)/);
+  if (!after) return null;
+  const port = after[1].match(/:(\d{1,5})\b/);
+  if (!port) return null;
+  const value = Number(port[1]);
+  return Number.isInteger(value) && value > 0 && value <= 65_535 ? value : null;
+}
+
+/// A proxy port as the inline code: its last four digits, which is what fits
+/// beside `代理/` (51.1 pt measured; a fifth digit would make 57.8 pt).
+/// Fewer than five digits are kept whole.
+function portCode(port: number): string {
+  const digits = String(port);
+  return digits.length <= 4 ? digits : digits.slice(-4);
 }
 
 /// Sums the records a caller holds, using only completed requests.
@@ -1895,6 +1993,18 @@ export type ProbeState =
 ///  * `dcz2` and the transport are appended when the handshake established
 ///    them, because they are readings of this dial and the user's next
 ///    question is "did it agree on the fast encoding".
+///
+/// # One paragraph, because the row has one line's worth of height
+///
+/// `SessionError::ProxyTunnel`'s `Display` is `{message}\n{hint}` — the
+/// observation, then the ~600-character list of possible causes and the order
+/// to verify them. Printed whole in 测试连接 it pushed the 启用/测试连接 row
+/// off its own line: a probe note is a row note, not a diagnostics pane
+/// (#23). So a failure keeps only the **first paragraph**, which is the
+/// observation the message field exists for; the long explanation belongs to
+/// a request's tooltip and 诊断 (`Record::err_hint`), where there is room.
+/// `probeNoteFullText` is what the row's `accessibilityDescription` carries,
+/// so a screen reader still gets both paragraphs.
 export function probeLine(state: ProbeState): string {
   switch (state.phase) {
     case "idle":
@@ -1902,13 +2012,34 @@ export function probeLine(state: ProbeState): string {
     case "testing":
       return "正在拨号…";
     case "failed":
-      return state.message;
+      return firstParagraph(state.message);
     case "ok": {
       const tunnel = state.protocol === "reply9842/3" ? "隧道 v3" : state.protocol;
       const bits = state.dcz2 ? " (dcz2)" : "";
       return `通了 · ${tunnel}${bits} · 握手 ${state.handshakeMs} ms · 往返 ${state.rttMs} ms · ${state.transport}`;
     }
   }
+}
+
+/// The paragraph a one-line row can show, from a message that may carry two.
+///
+/// A `\r\n` and a lone `\r` are folded too: the kernel writes `\n`, and a
+/// platform contract that ever wrote a Windows newline must not leak a second
+/// line into a row. Returns the message unchanged when it has one paragraph,
+/// so every existing text stays verbatim.
+function firstParagraph(message: string): string {
+  const cut = message.search(/\r\n|\r|\n/);
+  return cut === -1 ? message : message.slice(0, cut).trimEnd();
+}
+
+/// The whole diagnosis behind a failed probe, for the row's accessible
+/// description: the observation **and** the long explanation, when the
+/// kernel's message carries both (#23).
+///
+/// The visible note is one paragraph (`probeLine`); this is what a screen
+/// reader reads, so nothing the kernel wrote is lost to the height limit.
+export function probeNoteFullText(state: ProbeState): string {
+  return state.phase === "failed" ? state.message : probeLine(state);
 }
 
 /// Whether the protocol the peer negotiated is a reply9842 tunnel.
@@ -2040,12 +2171,20 @@ export const FAILURE_CAUSE_LABELS: Record<FailureCause, string> = {
 ///    response: IO/TLS/dial errors (`tls handshake eof`, …), phase timeouts
 ///    (`timeout while waiting for dial`), a remote `ERROR` frame that ended
 ///    the response, `connection closed by peer`, `session is unusable: …`,
-///    `no route could complete the request`, `tunnel exchange failed`.
+///    `no route could complete the request`, `tunnel exchange failed`, and
+///    the **proxy path in every shape** (#23): a proxy that is not running
+///    (`TCP connect to the proxy … failed`), the proxy's own `407`/`403`
+///    answer, a resolver miss on the proxy route, a SOCKS5 refusal, and the
+///    post-`CONNECT` handshake failure (`proxy CONNECT to … succeeded, but
+///    no TLS handshake followed`).
 ///  * `route` — the *configuration* refused before a dial:
 ///    `route \`x\` is not configured`, `every route was excluded for this
-///    request` (`RoutePolicy::pick`), `route pool index out of range`, and the
+///    request` (`RoutePolicy::pick`), `route pool index out of range`, the
 ///    two deterministic handshake answers (`authentication failed`,
-///    `unsupported feature: …`).
+///    `unsupported feature: …`), and a proxy URL this build cannot use
+///    (`invalid transport configuration: proxy URL …`, `proxy authentication
+///    is not implemented yet`) — the user typed something the parser rejects,
+///    so the fix is in 设置.
 ///  * `downstream` — the local HTTP client vanished (`downstream gone`);
 ///    a fault of the caller, not of the tunnel.
 ///  * `other` — anything else: an empty `err` (the kernel always fills one, so
@@ -2070,6 +2209,12 @@ export function failureCause(err: string): FailureCause {
   // the rule is explicit because a proxy message contains no `tls`/`timeout`
   // word (CONNECT happens before TLS), so the later branches only matched it
   // by accident (`timed out after`, if at all).
+  //
+  // #23 widened this from "the CONNECT exchange" to "the proxy path": a
+  // refused proxy socket (`TCP connect to the proxy … failed`), the proxy's
+  // `407`/`403` answer, the proxy's or the target's DNS miss and the SOCKS5
+  // refusal all arrive with this prefix, and all of them are 连接 — the line
+  // could not carry the request.
   if (text.startsWith("proxy connect") || text.startsWith("proxy error")) {
     return "transport";
   }
@@ -2085,7 +2230,13 @@ export function failureCause(err: string): FailureCause {
     // transient transport fault: the token is wrong or the server does not
     // speak a feature this client asked for. Retrying changes nothing.
     text.includes("authentication failed") ||
-    text.includes("unsupported feature")
+    text.includes("unsupported feature") ||
+    // A proxy URL the parser rejects is a field the user typed: `invalid
+    // transport configuration: proxy URL must start with http://…`, or
+    // `proxy authentication is not implemented yet`. Both are fixed in 设置,
+    // not by the network, so they belong in 配置 rather than 其它 (#23).
+    text.includes("invalid transport configuration") ||
+    text.includes("proxy authentication is not implemented")
   ) {
     return "route";
   // Everything the tunnel did wrong. These are the shapes the session layer
@@ -2104,6 +2255,12 @@ export function failureCause(err: string): FailureCause {
     // a transport failure is what a reader would expect from 连接.
     text.includes("route pool is closed") ||
     text.includes("tls") ||
+    // An ALPN mismatch is a completed TLS handshake that negotiated another
+    // protocol (the shipped `Go 28443` route's `No ALPN negotiated`): the
+    // address answers, but not this tunnel. A transport fact, not a
+    // configuration field — and before #23 it fell through to 其它, which is
+    // exactly the bucket this rule exists to keep empty (#23).
+    text.includes("alpn") ||
     text.includes("dns lookup") ||
     text.includes("no route could complete") ||
     text.includes("tunnel exchange failed")

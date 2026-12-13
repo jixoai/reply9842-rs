@@ -43,6 +43,7 @@ import {
   activeRouteLine,
   pairText,
   probeLine,
+  probeNoteFullText,
   rateLabel,
   routeMixChips,
   rowVerdict,
@@ -2667,6 +2668,12 @@ function RouteRow(props: {
         style={{
           fontSize: 10,
           lineHeight: 14,
+          // One line: the kernel's `ProxyTunnel` Display is
+          // `observation\nhint`, and the ~600-character hint would push the
+          // 启用/测试连接 row off its place (#23). `probeLine` keeps the
+          // first paragraph; the whole text is the row's accessible
+          // description, so a screen reader loses nothing.
+          numberOfLines: 1,
           color:
             props.probe().phase === "ok"
               ? token("success")
@@ -2674,6 +2681,7 @@ function RouteRow(props: {
                 ? token("danger")
                 : token("muted-foreground"),
         }}
+        accessibilityDescription={probeNoteFullText(props.probe())}
       >
         {probeLine(props.probe())}
       </Text>
