@@ -360,14 +360,7 @@ pub async fn dial_via_proxy_host_with_timeout(
                         // failure belongs to this proxy route: the target has
                         // nothing to do with the tunnel, and a bare `Dns` would
                         // be filed as a transport fault with no proxy named.
-                        TransportError::proxy_with_source(
-                            format!(
-                                "DNS lookup for the target {host}:{port} failed before the \
-                                 proxy {} was asked: {source}",
-                                proxy.authority()
-                            ),
-                            source,
-                        )
+                        dns_target_error(&proxy.authority(), &format!("{host}:{port}"), source)
                     })?
                     .collect();
                 let mut last_error = None;
@@ -432,6 +425,54 @@ async fn http_connect(proxy: &ProxySpec, authority: &str) -> Result<TcpStream, T
     Ok(stream)
 }
 
+/// Attributes a **proxy host** name that failed to resolve (#23).
+///
+/// The name that failed is the proxy's own, so the failure belongs to the
+/// proxy path: the variant is [`TransportError::Proxy`], whose Display supplies
+/// the `proxy error:` prefix the failure buckets key on, and the message names
+/// the exact `host:port` the user configured. The resolver's own words are
+/// kept in the message and the error in the chain, because they are what
+/// distinguishes NXDOMAIN from a timeout or a broken resolver.
+///
+/// Pure on purpose: the source is a parameter, so the attribution can be
+/// pinned without a resolver. The integration test that dialed a `.invalid`
+/// proxy name relied on the **host's** resolver answering NXDOMAIN inside a
+/// 500 ms dial budget; on the Linux CI runner it did not, and the outer CONNECT
+/// deadline fired first (`CONNECT … did not complete within 500ms`). That
+/// measured resolver latency, not this crate.
+pub(crate) fn dns_proxy_error(
+    proxy: &str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> TransportError {
+    TransportError::proxy_with_source(
+        format!("DNS lookup for the proxy {proxy} failed: {source}"),
+        source,
+    )
+}
+
+/// Attributes a **target** name that failed local resolution on a proxy route.
+///
+/// The target has nothing to do with the tunnel, and a bare
+/// [`TransportError::Dns`] would be filed as a transport fault with no proxy
+/// named, so the failure is the proxy path's: [`TransportError::Proxy`], naming
+/// both ends. The caller must have already established that the route is a
+/// proxy route; this function adds no route logic.
+///
+/// Pure for the same reason as [`dns_proxy_error`]: the outcome must not depend
+/// on how the host's resolver fails or how fast.
+pub(crate) fn dns_target_error(
+    proxy: &str,
+    target: &str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> TransportError {
+    TransportError::proxy_with_source(
+        format!(
+            "DNS lookup for the target {target} failed before the proxy {proxy} was asked: {source}"
+        ),
+        source,
+    )
+}
+
 /// Dials the **proxy itself**. Every failure here is a proxy-path failure, so
 /// each is wrapped as [`TransportError::Proxy`] carrying the proxy's own
 /// `host:port` — the target never enters this function.
@@ -450,10 +491,7 @@ async fn connect_proxy(proxy: &ProxySpec) -> Result<TcpStream, TransportError> {
         .map_err(|source| {
             // A proxy host name that does not resolve is the proxy's fault,
             // not the target's: the target has not been named yet.
-            TransportError::proxy_with_source(
-                format!("DNS lookup for the proxy {proxy_authority} failed: {source}"),
-                source,
-            )
+            dns_proxy_error(&proxy_authority, source)
         })?
         .collect();
     let mut last_error = None;
@@ -623,6 +661,94 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    /// A **proxy** host name that failed to resolve is a proxy fault naming
+    /// both the proxy and the resolver's reason (#23).
+    ///
+    /// This replaces the integration test
+    /// `proxy::an_unresolvable_proxy_host_is_a_proxy_error`, which dialed
+    /// `no-such-proxy-host.example.invalid` under a 500 ms deadline and asserted
+    /// the message said `DNS lookup`. On the Linux CI runner the local resolver
+    /// did not answer NXDOMAIN inside that budget, the outer CONNECT deadline
+    /// fired first (`CONNECT to 127.0.0.1:443 through
+    /// no-such-proxy-host.example.invalid:17890 did not complete within 500ms`),
+    /// and the assertion failed. That test measured resolver latency; this one
+    /// measures the attribution, with no resolver or socket in the call.
+    ///
+    /// The mutation this pins: making the DNS branch return
+    /// `TransportError::Dns { .. }` (the pre-#23 shape) or a `Connect`/`Io`
+    /// instead fails the variant assertion, and dropping the proxy authority
+    /// from the message fails the text assertions — `Dns` would print `DNS
+    /// lookup for …` with no `proxy error:` prefix and no proxy address.
+    #[test]
+    fn a_proxy_dns_failure_is_a_proxy_error_naming_the_proxy() {
+        let source = std::io::Error::other("Temporary failure in name resolution");
+        let error = dns_proxy_error("no-such-proxy-host.example.invalid:17890", source);
+
+        let TransportError::Proxy { message, .. } = &error else {
+            panic!("an unresolvable proxy is a proxy fault, got {error:?}");
+        };
+        assert!(
+            message.contains("no-such-proxy-host.example.invalid:17890"),
+            "the message must name the proxy: {message}"
+        );
+        assert!(message.contains("DNS lookup"), "{message}");
+        assert!(message.contains("proxy"), "{message}");
+        assert!(
+            message.contains("Temporary failure in name resolution"),
+            "the resolver's own words must survive: {message}"
+        );
+        let text = error.to_string();
+        assert!(text.starts_with("proxy error: "), "{text}");
+        assert!(!text.contains("protocol violation"), "{text}");
+        // The two sentences must not collapse: the timeout arm says the proxy
+        // never answered, which is not what a failed lookup observed.
+        assert!(!text.contains("did not complete"), "{text}");
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the resolver error stays chained"
+        );
+    }
+
+    /// A **target** name that failed local resolution on a proxy route is a
+    /// proxy error naming both ends, and never a protocol violation (#23).
+    ///
+    /// Pins the branch that `dial_via_proxy_host_with_timeout` takes before the
+    /// proxy is asked. No resolver is involved here: the source is injected.
+    ///
+    /// The mutation this pins: returning a bare `TransportError::Dns` fails the
+    /// variant and drops the `proxy error:` prefix *and* the proxy address; the
+    /// target address disappearing fails the text assertion.
+    #[test]
+    fn a_target_dns_failure_on_a_proxy_route_names_both_ends() {
+        let source = std::io::Error::other("Temporary failure in name resolution");
+        let error = dns_target_error(
+            "127.0.0.1:17890",
+            "no-such-target.example.invalid:443",
+            source,
+        );
+
+        let TransportError::Proxy { message, .. } = &error else {
+            panic!("a target DNS failure on a proxy route is a proxy fault, got {error:?}");
+        };
+        assert!(
+            message.contains("no-such-target.example.invalid:443"),
+            "the message must name the target: {message}"
+        );
+        assert!(
+            message.contains("127.0.0.1:17890"),
+            "the message must name the proxy: {message}"
+        );
+        assert!(message.contains("DNS lookup"), "{message}");
+        assert!(!message.contains("protocol violation"), "{message}");
+        let text = error.to_string();
+        assert!(text.starts_with("proxy error: "), "{text}");
+        assert!(!text.contains("protocol violation"), "{text}");
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the resolver error stays chained"
+        );
     }
 
     /// The SOCKS5 refusal names both ends and carries no "unimplemented"

@@ -220,29 +220,6 @@ async fn a_refused_proxy_socket_is_a_proxy_error_naming_the_proxy() {
     );
 }
 
-/// A proxy host name that does not resolve is the proxy's fault, and says so.
-///
-/// Before #23 this was a bare `TransportError::Dns`, whose text (`DNS lookup
-/// for no-such-proxy-host.example.invalid:17890 failed`) reached the client
-/// as `protocol violation: …`. It is a resolver failure on the proxy route.
-#[tokio::test]
-async fn an_unresolvable_proxy_host_is_a_proxy_error() {
-    let proxy = ProxySpec::parse("http://no-such-proxy-host.example.invalid:17890").unwrap();
-    let target: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
-    let error = dial_via_proxy_with_timeout(&proxy, target, Duration::from_millis(500))
-        .await
-        .unwrap_err();
-    let TransportError::Proxy { message, .. } = &error else {
-        panic!("an unresolvable proxy is a proxy fault, got {error:?}");
-    };
-    assert!(
-        message.contains("no-such-proxy-host.example.invalid:17890"),
-        "{message}"
-    );
-    assert!(message.contains("DNS lookup"), "{message}");
-    assert!(message.contains("proxy"), "{message}");
-}
-
 #[tokio::test]
 async fn http_connect_skips_informational_responses() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
