@@ -1095,13 +1095,12 @@ async fn a_short_no_base_request_stays_identity() {
         })
         .expect("the request completed");
     assert_eq!(record.request_encoding, "identity");
-    // `up_wire` is the whole `REQUEST` frame (header included), so it is
-    // `up_raw` plus the fixed frame overhead — never less. Zero compression
-    // means exactly this.
+    // `up_wire` is the `REQUEST` body payload only (#21), so an identity body
+    // equals `up_raw` exactly: no frame overhead is counted on either side.
     assert_eq!(record.up_raw, 2);
-    assert!(
-        record.up_wire >= record.up_raw,
-        "identity must not claim to shrink the body: {record:?}"
+    assert_eq!(
+        record.up_wire, record.up_raw,
+        "an identity body is the whole wire figure under payload accounting: {record:?}"
     );
 
     let addr = handle.local_addr();

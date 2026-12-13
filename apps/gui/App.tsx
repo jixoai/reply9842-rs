@@ -1943,9 +1943,15 @@ function Footer() {
 ///  * **未命中** (`zstd`, compressed without a base): the same shape with a
 ///    smaller ratio (`2.7×`) in the warning colour — a real but modest win,
 ///    visibly different from a hit.
-///  * **膨胀** (`identity` and a small body): `72 B → 338 B` with `+266 B` in
-///    the danger colour. The frame header cost more than the body, and the
-///    row says so in the direction it happened — never "省下 -266 B".
+///  * **未压缩** (`identity`): `72 B → 72 B` and `未压缩` in the muted colour.
+///    The two ends are the same figure because `upWire` is the `REQUEST`
+///    payload, not the frame (#21) — there is no overhead to report, and the
+///    row says 未压缩 rather than inventing one.
+///
+/// A `upWire > upRaw` pair is still rendered in the danger colour with its
+/// positive amount (`+266 B`), never as "省下 -266 B": a record that carries
+/// one (a future encoding, a server-side re-encode) must state the direction
+/// it went.
 ///
 /// A failure is a row too: the attempt is part of the evidence, and its
 /// reason (the kernel's own words) takes the pressure column.
@@ -2147,7 +2153,7 @@ function StreamTable() {
         </View>
         <View class="flex-row items-center" style={{ gap: 5 }}>
           <Dot tone="plain" size={6} />
-          <Caption>identity · 帧头可能变大</Caption>
+          <Caption>identity · 未压缩</Caption>
         </View>
       </View>
     </View>

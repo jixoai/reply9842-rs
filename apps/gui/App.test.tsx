@@ -182,14 +182,17 @@ test("formatSaved states the saving in KB and the ratio, from the measured pair"
 
 /// A body that grew says so, in the direction it grew.
 ///
-/// The tunnel's frame header is overhead on a small body: 72 bytes in, 338
-/// bytes on the wire. `省下 -266 B` would be a contradiction to decode; the
+/// Under payload accounting (#21) the client's own plans never exceed the
+/// plaintext, so a real record cannot carry `wire > raw`. The rule is kept
+/// for the case a record does — a future encoding, or a server that re-encodes
+/// a body — because `省下 -266 B` would be a contradiction to decode; the
 /// honest text is the positive amount and the word 多花.
 test("a request that grew is overhead, never a negative saving", () => {
   expect(formatSaved(72, 338)).toBe("多花 266 B");
   expect(savingsHeadline({ requests: 1, upRaw: 72, upWire: 338 })).toBe("多花 266 B");
   expect(savedBytes({ requests: 1, upRaw: 72, upWire: 338 })).toBe(-266);
-  // And a request that moved nothing has no headline at all.
+  // And a request that moved nothing has no headline at all. This is what a
+  // real `identity` request reads now: the payload is the plaintext.
   expect(formatSaved(0, 0)).toBe(null);
   expect(formatSaved(500, 500)).toBe("分文未省");
 });
@@ -240,11 +243,15 @@ test("a row's verdict names its own case", () => {
   expect(rowVerdict(103_883, 1_801, "dcz2")).toBe("57.7×");
   // The miss: also a ratio, but the row's dot and colour say zstd.
   expect(rowVerdict(103_883, 38_244, "zstd")).toBe("2.7×");
-  // The overhead: the positive amount, prefixed.
-  expect(rowVerdict(72, 338, "identity")).toBe("+266 B");
-  // Nothing shrank and nothing grew.
+  // A real identity request under payload accounting: the two figures are
+  // equal, so there is neither a ratio nor an overhead (#21).
+  expect(rowVerdict(72, 72, "identity")).toBe("未压缩");
   expect(rowVerdict(500, 500, "identity")).toBe("未压缩");
+  // The overhead branch is kept for a record that does exceed its plaintext
+  // (a future encoding, or a server-side re-encode): positive amount, prefixed.
+  expect(rowVerdict(72, 338, "identity")).toBe("+266 B");
   expect(overheadBytes(72, 338)).toBe(266);
+  expect(overheadBytes(72, 72)).toBe(null);
   expect(overheadBytes(103_883, 1_801)).toBe(null);
 });
 
@@ -547,33 +554,47 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   // And the legend teaches the three dots.
   expect(screen).toContain("dcz2 命中 · 复用基线");
   expect(screen).toContain("zstd 未命中 · 无基线");
-  expect(screen).toContain("identity · 帧头可能变大");
+  // An identity request is not an overhead under payload accounting (#21):
+  // `upWire` no longer counts the frame header, so the legend says the body
+  // was not compressed rather than that the frame may have enlarged it.
+  expect(screen).toContain("identity · 未压缩");
 });
 
-/// A 72 B body that enters as 338 B is `+266 B` on its row, and the panel
-/// says 多花 rather than a negative saving.
-test("an inflated small request is overhead, never a negative saving", async () => {
+/// A real `identity` request is no movement, not a fabricated overhead.
+///
+/// Under payload accounting (#21) `upWire` is the `REQUEST` body payload, so
+/// an identity request has `upWire == upRaw`. The panel must say the tunnel
+/// moved the same bytes it was handed — the retention line reads `持平 0 B`
+/// and the row's verdict is `未压缩` — rather than the old 多花 266 B, which
+/// counted a frame header the server never booked.
+test("an unencoded request reads as no movement, not an overhead", async () => {
   const app = await open("./App.tsx");
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(0, {
       upRaw: 72,
-      upWire: 338,
+      upWire: 72,
       requestEncoding: "identity",
       deltaReusedBytes: 0,
     }),
   ]);
   await app.wait(1200);
 
-  // The panel's retention line says 多花 — the direction the tunnel went.
+  // The panel's retention line uses its own verb for "nothing moved".
   const panel = app.texts().join("\n");
-  expect(panel).toContain("多花");
+  expect(panel).toContain("持平");
+  // An overhead is never claimed for a pair that is equal, and a negative
+  // saving is never printed either.
+  expect(panel).not.toContain("多花");
   expect(panel).not.toContain("省下 -");
+  // Both ends read the same figure.
+  expect(panel).toContain("72 B → 72 B");
 
-  // The row says it in the row's own units.
+  // The row says it in the row's own units: the pair is equal, the verdict is
+  // `未压缩` (no ratio and no overhead to print).
   await app.press("设置");
   const screen = app.texts().join("\n");
-  expect(screen).toContain("72 B → 338 B");
-  expect(screen).toContain("+266 B");
+  expect(screen).toContain("72 B → 72 B");
+  expect(screen).toContain("未压缩");
   expect(screen).toContain("identity");
 });
 

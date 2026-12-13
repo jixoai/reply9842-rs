@@ -46,9 +46,6 @@ pub const CLIENT_NAME: &str = concat!("r9842-client/", env!("CARGO_PKG_VERSION")
 /// Default response-head deadline (`docs/wire-v3.md` §9).
 pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Encoded frame header length (`docs/wire-v3.md` §3).
-const FRAME_HEADER_LEN: u64 = 10;
-
 /// Feature bits the client advertises for a feature policy.
 ///
 /// `RESUME` is always advertised: it only says the client *can* continue a
@@ -299,23 +296,18 @@ pub struct RequestSpec {
 }
 
 impl RequestSpec {
-    /// Wire bytes this exchange will write: frame header plus payload.
+    /// The `REQUEST` body bytes this exchange will write.
+    ///
+    /// One `REQUEST` frame carries the whole encoded body as its `body`
+    /// payload field (there is no per-chunk upload frame in v3), so this is
+    /// exactly the quantity the server records as `up_wire`
+    /// (`r9842-server`'s `request.body.len()`). Frame headers, the fixed
+    /// fields, the method, the path and the header block are **excluded**:
+    /// counting them here made the client's figure larger than the server's
+    /// for the same request (#21), the uplink twin of the `down_wire`
+    /// mismatch fixed in #17.
     fn up_wire(&self) -> u64 {
-        let payload = 8u64
-            .saturating_add(32)
-            .saturating_add(32)
-            .saturating_add(32)
-            .saturating_add(4)
-            .saturating_add(1)
-            .saturating_add(2)
-            .saturating_add(self.method.len() as u64)
-            .saturating_add(2)
-            .saturating_add(self.path.len() as u64)
-            .saturating_add(4)
-            .saturating_add(self.headers.encoded_len() as u64)
-            .saturating_add(8)
-            .saturating_add(self.body.len() as u64);
-        FRAME_HEADER_LEN.saturating_add(payload)
+        self.body.len() as u64
     }
 
     fn into_wire(self) -> r9842_session::RequestSpec {
@@ -350,14 +342,18 @@ pub struct ResumeSpec {
 }
 
 impl ResumeSpec {
+    /// Payload bytes this `RESUME` writes, without the frame header.
+    ///
+    /// The same convention as [`RequestSpec::up_wire`]: a `RESUME` carries no
+    /// body, so its payload is the fixed fields plus `event_id`. Frame
+    /// overhead is excluded everywhere, which is what keeps the client's
+    /// figure comparable to the server's counters.
     fn up_wire(&self) -> u64 {
-        let payload = 8u64
-            .saturating_add(32)
+        8u64.saturating_add(32)
             .saturating_add(8)
             .saturating_add(2)
             .saturating_add(self.event_id.len() as u64)
-            .saturating_add(4);
-        FRAME_HEADER_LEN.saturating_add(payload)
+            .saturating_add(4)
     }
 
     fn into_wire(self) -> r9842_session::ResumeSpec {
@@ -404,7 +400,8 @@ pub enum ResumeOutcome<'a, S> {
 pub struct ResponseReader<'a, S> {
     health: Arc<Health>,
     inner: r9842_session::ResponseReader<'a, S>,
-    /// Wire bytes written for the request (or resume) that started this stream.
+    /// Payload bytes written for the request (or resume) that started this
+    /// stream; see [`Self::up_wire`].
     up_wire: u64,
     /// The response head is available (fresh request, or a resumed head).
     headed: bool,
@@ -543,7 +540,12 @@ where
         self.inner.last_event_id()
     }
 
-    /// Wire bytes written for the request that started this stream.
+    /// Encoded request body bytes written for the request (or resume) that
+    /// started this stream.
+    ///
+    /// The `REQUEST` `body` payload for a fresh request — what the server
+    /// records as `up_wire`; the fixed `RESUME` payload for a resumed leg.
+    /// Frame headers and the request's fixed fields are excluded (#21).
     #[must_use]
     pub fn up_wire(&self) -> u64 {
         self.up_wire
@@ -665,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn request_wire_length_tracks_the_encoded_body() {
+    fn request_wire_length_counts_the_encoded_body_only() {
         let mut headers = Headers::new();
         headers.push("Host", "localhost:28443");
         let body = Bytes::from_static(b"abc");
@@ -681,9 +683,16 @@ mod tests {
             body,
             flags: RequestFlags::NONE,
         };
-        let wire = spec.up_wire();
-        // Compare with the canonical encoder: the adapter must not drift from
-        // the wire format.
+        // The server counts `request.body.len()`; the client must report the
+        // same number for the same request (#21).
+        let encoded_body_len = spec.body.len() as u64;
+        assert_eq!(spec.up_wire(), encoded_body_len);
+        // And it is strictly less than the whole frame, which is what the
+        // pre-#21 figure counted: the difference is the frame header, the
+        // fixed fields, the method, the path and the header block. Pinned
+        // through the canonical encoder so the assertion cannot drift into
+        // "both happen to be 3".
+        let client_up_wire = spec.up_wire();
         let encoded = spec.into_wire();
         let request = r9842_wire::Request {
             request_id: encoded.request_id,
@@ -700,7 +709,28 @@ mod tests {
         use r9842_wire::EncodePayload;
         let frame_bytes = request
             .to_frame()
-            .map(|frame| frame.encode().unwrap().len());
-        assert_eq!(frame_bytes, Ok(wire as usize));
+            .map(|frame| frame.encode().unwrap().len())
+            .expect("the fixture frame encodes");
+        assert_eq!(client_up_wire, request.body.len() as u64);
+        assert!(
+            frame_bytes > request.body.len(),
+            "the whole frame ({frame_bytes}) must be larger than its body payload ({})",
+            request.body.len()
+        );
+    }
+
+    #[test]
+    fn resume_wire_length_counts_the_event_id_field() {
+        let spec = ResumeSpec {
+            request_id: 7,
+            idem_key: [2u8; 32],
+            from: 4096,
+            event_id: "evt-1".to_owned(),
+            flags: ResumeFlags::NONE,
+        };
+        // A resume has no body; the only variable-length field is `event_id`.
+        // Its payload is fixed (54) plus the event id, and frame/header
+        // overhead is excluded — the same convention as `up_wire`.
+        assert_eq!(spec.up_wire(), 54 + 5);
     }
 }

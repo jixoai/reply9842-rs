@@ -387,12 +387,14 @@ pub struct ProbeReport {
 /// before the tunnel write — and an attempt that died while dialing moved
 /// zero bytes, so counting it would print traffic that never happened.
 ///
-/// `up_wire` is the byte count the tunnel really carried, encoding frame
-/// headers included (`session.rs`'s `RequestSpec::up_wire`). Its difference
-/// from `up_raw` is the saving the panel exists to show; a **negative**
-/// difference is a real reading too (a 72-byte body that enters as 338 bytes
-/// paid 266 bytes for the frame), and it is reported as overhead, never
-/// clamped, never hidden.
+/// `up_wire` is the encoded request body's byte count — the `REQUEST`
+/// `body` payload, which is what the server books as `up_wire` too (#21).
+/// Frame headers and the request's fixed fields are excluded on both sides.
+/// Its difference from `up_raw` is the saving the panel exists to show. Under
+/// payload accounting a chosen plan never exceeds the plaintext, so a
+/// **negative** difference is no longer produced by the client; the panel
+/// still reports it as overhead if a record ever carries one, rather than
+/// clamping it or hiding it.
 ///
 /// Everything is **since the app started**: the counters do not decay and
 /// only a new `Listener` (a new app run) starts them at zero. The hour window
@@ -455,7 +457,10 @@ pub struct RecordView {
     up_raw: u64,
     /// Bytes of the request body covered by the delta base (0 for identity).
     delta_reused_bytes: u64,
-    /// Bytes actually written to the tunnel (frame headers included).
+    /// Encoded request body bytes written to the tunnel.
+    ///
+    /// The `REQUEST` payload only, which is what the server books as
+    /// `up_wire` too (#21); frame headers are excluded on both sides.
     up_wire: u64,
     /// Plaintext response bytes delivered downstream.
     down_raw: u64,
@@ -518,7 +523,8 @@ pub struct TotalsView {
     requests: u64,
     /// Plaintext request bytes.
     up_raw: u64,
-    /// Request bytes written to the tunnel.
+    /// Encoded request body bytes written to the tunnel (the `REQUEST`
+    /// payload; the server's `up_wire` is the same figure, #21).
     up_wire: u64,
 }
 
@@ -1591,15 +1597,15 @@ impl Listener {
         self.stats.state().up_raw
     }
 
-    /// Request bytes actually written to the tunnel, since this listener was
-    /// created.
+    /// Encoded request body bytes written to the tunnel, since this listener
+    /// was created.
     ///
-    /// The other end of the comparison `up_raw` starts: encoding frame
-    /// headers included, so `up_raw - up_wire` is the saving and its sign is
-    /// the truth (a small body can be larger on the wire). It is 0 before a
-    /// request completes — and 0 for the brief window of a request whose
-    /// `Completed` event has not arrived — which the panel distinguishes by
-    /// printing nothing rather than a zero.
+    /// The other end of the comparison `up_raw` starts: the `REQUEST` body
+    /// payload, which is the same figure the server books as `up_wire` (#21),
+    /// so `up_raw - up_wire` is the saving. It is 0 before a request completes
+    /// — and 0 for the brief window of a request whose `Completed` event has
+    /// not arrived — which the panel distinguishes by printing nothing rather
+    /// than a zero.
     #[getter]
     pub fn up_wire(&self) -> u64 {
         self.stats.state().up_wire
@@ -2224,13 +2230,38 @@ mod tests {
         assert_eq!(state.up_raw, 160_000);
     }
 
-    /// A small body that the tunnel's frame header enlarges is reported with
-    /// its real wire size, and `up_wire > up_raw` survives the accumulator
-    /// (nothing clamps it to zero).
+    /// An `identity` request reports the plaintext figure on both ends, and
+    /// the accumulator keeps them **unclamped** in both directions.
+    ///
+    /// Under payload accounting (#21) the client's `up_wire` is the `REQUEST`
+    /// body payload, so an identity request has `up_wire == up_raw`. The
+    /// larger-wire case is no longer produced by this client; what must not
+    /// change is that the accumulator is a pure sum — a record with a larger
+    /// wire figure would still be carried through rather than clamped, because
+    /// the reading comes from the kernel and the panel's job is to report it.
     #[test]
-    fn an_inflated_small_request_keeps_its_larger_wire_size() {
+    fn identity_totals_are_the_plaintext_and_are_not_clamped() {
         let stats = Accumulator::new(&["x".to_owned()]);
         stats.emit(&Event::Completed {
+            record: Record {
+                route: "x".to_owned(),
+                request_encoding: "identity",
+                up_raw: 72,
+                up_wire: 72,
+                ..Record::default()
+            },
+        });
+        let state = stats.state();
+        assert_eq!(state.up_raw, 72);
+        assert_eq!(
+            state.up_wire, 72,
+            "an identity body's payload is its plaintext"
+        );
+        assert_eq!(state.up_raw as i64 - state.up_wire as i64, 0);
+        // The sum is unclamped: a wire figure above the raw one would survive
+        // as a negative difference, not be flattened to zero.
+        let negative = Accumulator::new(&["x".to_owned()]);
+        negative.emit(&Event::Completed {
             record: Record {
                 route: "x".to_owned(),
                 request_encoding: "identity",
@@ -2239,9 +2270,8 @@ mod tests {
                 ..Record::default()
             },
         });
-        let state = stats.state();
-        assert_eq!(state.up_raw, 72);
-        assert_eq!(state.up_wire, 338, "the overhead is a real reading");
+        let state = negative.state();
+        assert_eq!(state.up_wire, 338);
         assert_eq!(state.up_raw as i64 - state.up_wire as i64, -266);
     }
 

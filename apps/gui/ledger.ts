@@ -12,14 +12,14 @@
 /// ```
 ///
 /// The unit of everything here is the **request body**: `up_raw` is the
-/// plaintext bytes a client wrote, `up_wire` the bytes that entered the
-/// tunnel (encoding frame included). Their difference is the one number this
-/// screen exists to show, and the two ways it can be unflattering are stated
-/// rather than hidden:
+/// plaintext bytes a client wrote, `up_wire` the encoded body bytes the
+/// request put on the tunnel (the `REQUEST` payload; frame headers and the
+/// fixed fields are excluded — the same rule as the server's `up_wire`, #21).
+/// Their difference is the one number this screen exists to show:
 ///
-///  * a request that did not compress (`identity`, small body) is **larger**
-///    on the wire than off it — the frame header is overhead — so the text is
-///    `多花 266 B`, never a negative "saving";
+///  * a request that did not compress (`identity`, small body) has
+///    `up_wire == up_raw` under payload accounting, so the honest text is
+///    分文未省, not an invented overhead;
 ///  * a request that compressed a little (`zstd`, no base to reuse) is shown
 ///    with its own ratio (2.7×) and its own label, never beside a hit as if
 ///    the two were the same.
@@ -42,7 +42,10 @@ export type Totals = {
   requests: number;
   /// Plaintext request bytes.
   upRaw: number;
-  /// Request bytes actually written to the tunnel, encoding frames included.
+  /// Encoded request body bytes written to the tunnel.
+  ///
+  /// The `REQUEST` payload only, which is the same figure the server books as
+  /// `up_wire` (#21). Frame headers are not counted on either side.
   upWire: number;
 };
 
@@ -130,16 +133,31 @@ export function ratioText(raw: number, wire: number): string | null {
   return `${(raw / wire).toFixed(1)}×`;
 }
 
-/// The overhead a non-compressing request paid, as a positive number:
-/// `266` for a 72 B body that entered the tunnel as 338 B.
+/// The overhead a request paid where its wire figure exceeded its plaintext,
+/// as a positive number.
 ///
-/// `null` when nothing was added — a zero is not an overhead to report.
+/// Under payload accounting (#21) a chosen plan is never larger than the
+/// plaintext, so this is normally `null` for real records. It stays because a
+/// `wire > raw` pair is still a possible reading — a server that re-encodes a
+/// body against a different dictionary, or a future encoding whose frame is
+/// bigger than the body — and the screen must state it in the direction it
+/// went rather than as a negative saving. `null` when nothing was added: a
+/// zero is not an overhead to report.
+///
+/// Example: `overheadBytes(72, 338)` is `266`; `overheadBytes(103_883, 1_801)`
+/// is `null`.
 export function overheadBytes(raw: number, wire: number): number | null {
   const overhead = wire - raw;
   return overhead > 0 ? overhead : null;
 }
 
 /// The headline: `省下 100 KB`, `多花 266 B`, or `null` when nothing moved.
+///
+/// The two verbs are the whole honesty rule of this screen. A negative
+/// "省下 -266 B" is a contradiction a reader has to decode; `多花 266 B` says
+/// the same fact in the direction the tunnel actually went. Under payload
+/// accounting an `identity` request reaches 分文未省 (the frame is not
+/// counted), which is the truthful reading rather than a fabricated overhead.
 ///
 /// The two verbs are the whole honesty rule of this screen. A negative
 /// "省下 -266 B" is a contradiction a reader has to decode; `多花 266 B` says
@@ -181,12 +199,14 @@ export function encodingTone(encoding: string): EncodingTone {
   return "other";
 }
 
-/// The row's comparison token, signed and in colour-coded units:
-/// `省 57.7×` for a hit, `+266 B` for overhead, `2.7×` for a plain zstd run.
+/// The row's comparison token, in colour-coded units: `57.7×` for a hit,
+/// `2.7×` for a plain zstd run, `+266 B` for the (now rare) wire > raw pair, and
+/// `未压缩` when the two figures are equal — which under payload accounting is
+/// what an `identity` request reads, because the frame is not counted (#21).
 ///
-/// A test pins all three, because the distinction between them is the point
-/// of the screen: a reader must be able to see at a glance which requests
-/// benefited and which paid for the tunnel's framing.
+/// A test pins each case, because the distinction between them is the point of
+/// the screen: a reader must be able to see at a glance which requests
+/// benefited and which moved nothing.
 export function rowVerdict(raw: number, wire: number, encoding: string): string {
   const overhead = overheadBytes(raw, wire);
   if (overhead !== null) return `+${formatBytes(overhead)}`;
