@@ -271,7 +271,7 @@ export function shortPath(path: string): string {
 /// ```
 ///
 /// So 56 pt is `代理` + **two more glyphs** (42.0 pt) or `代理` + a separator
-/// + **four digits** (51.1 pt) — and never both. The old `代理握手失败`
+/// + **three digits** (44.4 pt) — and never both. The old `代理握手失败`
 /// measured 63.0 pt, so the column clipped it to `代理握手…` (#23).
 ///
 /// # Why the cause wins the two glyphs
@@ -280,36 +280,57 @@ export function shortPath(path: string): string {
 /// `代理未应答` ("no answer") for a `407`, but a `407` **is** an answer: the
 /// proxy replied and asked for credentials. `403` is a different answer still
 /// (policy, no credentials involved). So the two glyphs are the fact the
-/// kernel wrote, and the shape of the failure decides which fact:
+/// kernel wrote, and the shape of the failure decides which fact.
 ///
-/// | kernel text | label | width | meaning |
-/// |---|---|---|---|
-/// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `代理握手` | 42.0 | `CONNECT` succeeded, TLS died behind it |
-/// | `… answered status 407 …` | `代理407` | 41.1 | the proxy answered: credentials required |
-/// | `… answered status 403 …` | `代理403` | 42.4 | the proxy answered: policy refused |
-/// | `… answered status <n> …` | `代理<n>` | ≤42.4 | the proxy answered with that status |
-/// | `… uses SOCKS5, which this build does not dial …` | `代理S5` | 34.5 | HTTP `CONNECT` only |
-/// | `… DNS lookup for … failed …` | `代理域名` | 42.0 | a name did not resolve (proxy or target) |
-/// | `TCP connect to the proxy … failed …` | `代理未启` | 42.0 | nothing listened — Clash is off |
-/// | `… did not complete … never answered …` | `代理超时` | 42.0 | accepted, then silent |
-/// | any other `proxy error:` | `代理/<port>` | 51.1 | no cause to state; the code keeps lines apart |
+/// # The widths are in one place, and it is not this comment
+///
+/// Every label below was measured, but the numbers live in
+/// `App.test.tsx`'s `shortError` test, which recomputes them from the glyph
+/// classes and asserts each result against the 56 pt column — a table of
+/// hand-copied figures here drifted from the implementation once already (a
+/// `403` row claimed 42.4 where the real width is 41.1). This table states
+/// what each label **means**; the test states what each label **measures**.
+///
+/// | kernel text | label | meaning |
+/// |---|---|---|
+/// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `代理握手` | `CONNECT` succeeded, TLS died behind it |
+/// | `… answered status 407 …` | `代理407` | the proxy answered: credentials required |
+/// | `… answered status 403 …` | `代理403` | the proxy answered: policy refused |
+/// | `… answered status <n> …` | `代理<n>` | the proxy answered with that status |
+/// | `… uses SOCKS5, which this build does not dial …` | `代理S5` | HTTP `CONNECT` only |
+/// | `… DNS lookup for … failed …` | `代理域名` | a name did not resolve (proxy or target) |
+/// | `TCP connect to the proxy … failed …` | `代理未启` | nothing listened — Clash is off |
+/// | `… did not complete … never answered …` | `代理超时` | accepted, then silent |
+/// | any other `proxy error:` | `代理/<port>` | no cause to state; the code keeps lines apart |
 ///
 /// # The address, and where it goes
 ///
 /// A `host:port` cannot join the cause in 56 pt, so it does not compete for
-/// those two glyphs. It travels where there is room, and every route below
-/// carries it:
+/// those two glyphs. It travels where the kernel wrote it, and every path
+/// below carries it:
 ///
 ///  * the row's **accessible description** — the kernel's whole `err` text
-///    plus its hint, which names the target **and** the proxy;
-///  * the row's **tooltip** (`ErrorHint`), which also names the route the
-///    failure happened on — two proxy lines are one hover apart;
+///    plus its hint. For a *proxy-side* failure that text names the target
+///    **and** the proxy; for a *target-side* DNS miss it names the target
+///    that would not resolve, which is the address the user must fix.
+///  * the row's **tooltip** (`ErrorHint`), which prints those same two parts
+///    verbatim. It does **not** add the route name: `RecordView.err` is the
+///    kernel's text and the tooltip must not become a second diagnosis, so
+///    the route is read from the request row's own `route` field rather than
+///    invented here.
 ///  * the unknown-cause fallback's **`代理/<port>`**, which keeps two proxy
 ///    lines apart in the row itself without a hover. The code is the proxy
-///    port's last four digits (`代理/7890`, 51.1 pt); five digits would be
-///    57.8 pt and overflow, so `17890` and `7890` share the code `7890` and
-///    the tooltip's exact address settles it. That is the one imprecision the
-///    column's width forces, and it is stated rather than hidden.
+///    port's first three digits (`代理/178` for `17890`, `代理/789` for
+///    `7890`): a suffix would map those two — the very ports this app uses —
+///    to the same code, and a prefix separates them within the column
+///    (44.4 pt). Any truncation collides for some pair; the kernel's exact
+///    address, in the accessible text, settles the rest — and that
+///    imprecision is stated rather than hidden.
+///
+/// Two proxy lines whose failures are **named causes** (`代理407`,
+/// `代理未启`, …) share that label by design: the cause is the fact worth the
+/// two glyphs, and the addresses are one hover (or one screen reader) away.
+/// Only the cause-less fallback spends its glyphs on the line.
 ///
 /// Every other error is already short (`tls handshake eof`, `connection closed
 /// by peer`), so it is returned unchanged; nothing is rewritten that the
@@ -365,12 +386,22 @@ function proxyPortOf(text: string): number | null {
   return Number.isInteger(value) && value > 0 && value <= 65_535 ? value : null;
 }
 
-/// A proxy port as the inline code: its last four digits, which is what fits
-/// beside `代理/` (51.1 pt measured; a fifth digit would make 57.8 pt).
-/// Fewer than five digits are kept whole.
+/// A proxy port as the inline code: its **first** three digits, which is what
+/// fits beside `代理/` with room to spare (44.4 pt measured of the 56 pt
+/// column; four digits would be 51.1 pt and five 57.8 pt, over).
+///
+/// The **prefix** rather than the suffix is deliberate: the two ports this app
+/// actually meets are `17890` (the shipped `Clash` route) and `7890` (Clash's
+/// mixed port), and a four-digit suffix maps both to `7890` — the same code for
+/// the two lines a reader is trying to tell apart (#23). Leading digits
+/// separate them (`178` vs `789`) while staying inside the column. Ports
+/// shorter than three digits are kept whole (`代理/80`).
+///
+/// Any truncation collides for *some* pair; three leading digits keep every
+/// port this app's routes use distinct, and the tooltip's exact address settles
+/// the rest.
 function portCode(port: number): string {
-  const digits = String(port);
-  return digits.length <= 4 ? digits : digits.slice(-4);
+  return String(port).slice(0, 3);
 }
 
 /// Sums the records a caller holds, using only completed requests.
@@ -2184,7 +2215,10 @@ export const FAILURE_CAUSE_LABELS: Record<FailureCause, string> = {
 ///    `unsupported feature: …`), and a proxy URL this build cannot use
 ///    (`invalid transport configuration: proxy URL …`, `proxy authentication
 ///    is not implemented yet`) — the user typed something the parser rejects,
-///    so the fix is in 设置.
+///    so the fix is in 设置. The kernel now wraps that refusal as
+///    `SessionError::Proxy`, so its text starts `proxy error:`; the bucket is
+///    decided by the sentence **inside**, not by the prefix (see the order
+///    note below).
 ///  * `downstream` — the local HTTP client vanished (`downstream gone`);
 ///    a fault of the caller, not of the tunnel.
 ///  * `other` — anything else: an empty `err` (the kernel always fills one, so
@@ -2200,10 +2234,30 @@ export const FAILURE_CAUSE_LABELS: Record<FailureCause, string> = {
 /// whole phrases that only a configuration refusal produces, and the
 /// transport branch matches the `session is unusable:` wrapper — a test pins
 /// both strings so a reordering cannot silently re-bucket a failure.
+///
+/// A second ordering constraint comes from #23: the proxy-URL refusal is the
+/// one **configuration** answer that arrives with the `proxy error:` prefix,
+/// so its phrase test must sit *before* the prefix test. Moving it below
+/// (where it used to live) makes `proxy error: invalid transport
+/// configuration: …` read as 连接 — blaming the network for a typo in 设置.
+/// `a client failure is bucketed by the kernel's own error text` pins it.
 export function failureCause(err: string): FailureCause {
   const text = err.trim().toLowerCase();
   if (text === "") return "other";
   if (text === "downstream gone") return "downstream";
+  // The configuration answers that can also arrive with a `proxy error:`
+  // wrapper. A proxy URL the parser rejects is a field the user typed, so the
+  // fix is in 设置 and the bucket is 配置 — even though the kernel now reports
+  // it as `SessionError::Proxy` (a proxy-route configuration fault, not a
+  // session protocol event, #23). This test therefore comes **before** the
+  // prefix rule below: the prefix alone would file it under 连接, which would
+  // blame the network for a typo.
+  if (
+    text.includes("invalid transport configuration") ||
+    text.includes("proxy authentication is not implemented")
+  ) {
+    return "route";
+  }
   // Every proxy-path failure, told by its own prefix. It is a transport
   // failure of the chosen path, never a configuration refusal and never 其它:
   // the rule is explicit because a proxy message contains no `tls`/`timeout`
@@ -2230,13 +2284,7 @@ export function failureCause(err: string): FailureCause {
     // transient transport fault: the token is wrong or the server does not
     // speak a feature this client asked for. Retrying changes nothing.
     text.includes("authentication failed") ||
-    text.includes("unsupported feature") ||
-    // A proxy URL the parser rejects is a field the user typed: `invalid
-    // transport configuration: proxy URL must start with http://…`, or
-    // `proxy authentication is not implemented yet`. Both are fixed in 设置,
-    // not by the network, so they belong in 配置 rather than 其它 (#23).
-    text.includes("invalid transport configuration") ||
-    text.includes("proxy authentication is not implemented")
+    text.includes("unsupported feature")
   ) {
     return "route";
   // Everything the tunnel did wrong. These are the shapes the session layer

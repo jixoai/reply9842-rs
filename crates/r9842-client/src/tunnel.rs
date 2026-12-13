@@ -549,17 +549,20 @@ async fn dial_within(
         ..SessionConfig::default()
     };
 
-    // A proxy route resolves the **target** locally (the authority form the
-    // transport then sends to the proxy), so this lookup is a proxy-route
-    // dial step. A failure here must not print `protocol violation:` (#23);
-    // `Proxy` keeps the proxy attribution and the resolver's own words.
+    // The **target's** name is resolved locally on both route kinds: a direct
+    // route dials the address it yields, and a proxy route sends its
+    // `host:port` to the proxy as the authority form (the `socks5h`-style
+    // remote-DNS shape applies to the proxy's own lookup, not this one).
+    // Neither outcome is a session protocol event (#23): a direct route gets
+    // the resolver's own words as an IO fault (no `protocol violation:` prefix
+    // and no invented proxy), a proxy route gets the `proxy error:` prefix the
+    // failure buckets key on.
     let proxied = matches!(route.target, RouteTarget::Proxy { .. });
     let dns_error = |message: String| {
         if proxied {
-            // `SessionError::Proxy`'s Display adds the `proxy error:` prefix.
             SessionError::Proxy(message)
         } else {
-            SessionError::Protocol(message)
+            SessionError::Io(std::io::Error::other(message))
         }
     };
     let mut addresses = lookup_host((host.as_str(), port))
@@ -632,8 +635,14 @@ async fn dial_tcp(
             },
         },
         RouteTarget::Proxy { proxy } => {
+            // A URL this build cannot parse never reaches a wire, and it is
+            // the **proxy route's** own configuration that is wrong: it is not
+            // a session protocol event (#23). `Proxy` carries the `proxy
+            // error:` prefix and keeps the parser's `invalid transport
+            // configuration: …` sentence inside (the GUI files it under 配置
+            // by matching that sentence, which outranks the prefix).
             let spec = r9842_transport::proxy::ProxySpec::parse(proxy)
-                .map_err(|source| SessionError::Protocol(source.to_string()))?;
+                .map_err(|source| SessionError::Proxy(source.to_string()))?;
             Box::new(
                 connector
                     .connect_via_proxy_authority(&spec, &authority(address), sni)
@@ -788,16 +797,29 @@ fn authority(address: std::net::SocketAddr) -> String {
 ///
 /// The **attribution** of those three follows the route that produced them
 /// (#23). A proxy route reports them as [`SessionError::Proxy`], whose Display
-/// prefixes `proxy error:` — and the transport normally wraps them itself (a
-/// refused proxy socket, a proxy DNS miss, a SOCKS5 route), so they arrive
-/// with the proxy's own `host:port` in the message. A **direct** route keeps a
-/// plain diagnostic without inventing a proxy: an `IO` error for a resolver
-/// failure, and the transport's own sentence for an ALPN mismatch. Calling the
-/// shipped `Go 28443` route's `No ALPN negotiated` a *proxy* failure would be
-/// the same false attribution #23 is about, in the other direction.
+/// prefixes `proxy error:`. Whether the text also names the proxy's own
+/// `host:port` depends on **which lookup** failed, not on the route kind:
 ///
-/// Neither shape says `protocol violation:` — a distinction by outcome, not by
-/// route kind: nothing parsed a session frame in either case.
+///  * the proxy's **own** name is resolved inside the transport
+///    (`connect_proxy`), so its `Dns` arrives already wrapped in a proxy error
+///    naming that address;
+///  * the **target's** name is resolved here, in `dial_within` (the proxy
+///    route still resolves it locally to build the authority form), so the
+///    `Dns` reaching this function has no proxy address in it. Its text names
+///    the target that failed to resolve, which is the address the user needs;
+///    the line's own `proxy` field names the proxy and is read by the panel
+///    (the short label is `代理域名` — a cause, not a port code).
+///
+/// A **direct** route keeps a plain diagnostic without inventing a proxy: an
+/// `IO` error for a resolver failure, and the transport's own sentence for an
+/// ALPN mismatch. Calling the shipped `Go 28443` route's `No ALPN negotiated`
+/// a *proxy* failure would be the same false attribution #23 is about, in the
+/// other direction.
+///
+/// Neither shape says `protocol violation:` — that is a distinction by
+/// outcome, not by route kind: nothing parsed a session frame in either case.
+/// `dial_within`'s own target DNS failure follows the same rule (see the
+/// `dns_error` closure there).
 fn transport_error(source: r9842_transport::TransportError) -> SessionError {
     transport_error_on(source, RouteAttribution::Direct)
 }

@@ -304,3 +304,105 @@ async fn a_proxy_routes_target_dns_failure_is_not_a_protocol_violation() {
     server.abort();
     let _ = server.await;
 }
+
+/// A **direct** route's target DNS failure is not a protocol violation either
+/// (#23 review, m1).
+///
+/// `dial_within` resolves the target on both route kinds, and its `dns_error`
+/// closure used to return `SessionError::Protocol` for the direct case — so the
+/// text read `protocol violation: DNS lookup for … failed`, which claims a
+/// session-frame fault for an event before any socket existed. The report's
+/// own measurement:
+///
+/// ```text
+/// DIRECT-DNS: Protocol("DNS lookup for no-such-target.example.invalid:28444 failed: …")
+/// GUI:        label = "protocol violation: DNS loo…"
+/// ```
+///
+/// It is now `SessionError::Io`, whose Display is transparent: the resolver's
+/// own words, no invented prefix and no invented proxy. That keeps this case
+/// consistent with `transport_error_on`'s `RouteAttribution::Direct` arm and
+/// with the function's own doc ("a distinction by outcome, not by route kind").
+///
+/// Retry semantics are unchanged: `Protocol` and `Io` both take
+/// `retryable_before_head`'s default arm, and `io::Error::other` has kind
+/// `Other`, which `is_transient_dial_error` does not match.
+#[tokio::test]
+async fn a_direct_routes_target_dns_failure_is_not_a_protocol_violation() {
+    // `.invalid` is reserved by RFC 2606 and never resolves.
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::direct("direct-route", "no-such-target.example.invalid:28444")
+    };
+    let cfg = config_for(&route);
+    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
+    let error = pool
+        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
+        .await
+        .err()
+        .expect("an unresolvable target cannot complete a session");
+    let text = error.summary();
+    assert!(
+        !text.contains("protocol violation"),
+        "a resolver failure is not a frame violation: {text}"
+    );
+    // The direct route invents no proxy: `SessionError::Proxy`'s Display would
+    // add `proxy error:`, and that attribution would be false here.
+    assert!(
+        !text.contains("proxy error") && !text.contains("proxy"),
+        "a direct dial names no proxy: {text}"
+    );
+    assert!(text.contains("DNS lookup"), "{text}");
+    assert!(
+        text.contains("no-such-target.example.invalid:28444"),
+        "{text}"
+    );
+    // The variant matters, not just the text: `Io` is the bucket the direct
+    // arm of `transport_error_on` uses, so the two paths agree.
+    assert!(matches!(error, SessionError::Io(_)), "{error:?}");
+}
+
+/// A proxy URL this build cannot parse is the **proxy route's** configuration
+/// fault, and it must not print `protocol violation:` (#23 review, m2).
+///
+/// `dial_tcp` wrapped `ProxySpec::parse`'s `TransportError::Config` as
+/// `SessionError::Protocol`, so a typo in 设置 read as a session-frame
+/// violation:
+///
+/// ```text
+/// protocol violation: invalid transport configuration: proxy URL must start
+/// with http://, socks5:// or socks5h://: 127.0.0.1:17890
+/// ```
+///
+/// It is now `SessionError::Proxy`: the `proxy error:` prefix says which
+/// route's field is at fault, and the parser's own `invalid transport
+/// configuration: …` sentence stays inside the text, where the GUI's failure
+/// buckets read it as 配置 (that phrase is tested ahead of the prefix).
+#[tokio::test]
+async fn a_bad_proxy_url_is_a_proxy_error_not_a_protocol_violation() {
+    // No scheme: `ProxySpec::parse` rejects it before any socket is opened.
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::proxy("proxy-route", "127.0.0.1:28444", "127.0.0.1:17890")
+    };
+    let cfg = config_for(&route);
+    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
+    let error = pool
+        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
+        .await
+        .err()
+        .expect("an unparsable proxy URL cannot complete a session");
+    let text = error.summary();
+    assert!(
+        !text.contains("protocol violation"),
+        "a configuration refusal is not a frame violation: {text}"
+    );
+    assert!(matches!(error, SessionError::Proxy(_)), "{error:?}");
+    assert!(text.starts_with("proxy error: "), "{text}");
+    // The parser's sentence survives inside the wrapper: the GUI reads it as
+    // 配置 rather than 连接, and a reader learns which field to fix.
+    assert!(text.contains("invalid transport configuration"), "{text}");
+    assert!(text.contains("proxy URL"), "{text}");
+}

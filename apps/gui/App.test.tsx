@@ -340,18 +340,14 @@ test("a time and a path are formatted for a row", () => {
 /// The column is 56 pt of text at 10.5 pt (`App.tsx`'s error cell:
 /// `width: 56, fontSize: 10.5, numberOfLines: 1`). The theme's stack
 /// (`theme.json` `font-sans`) resolves CJK to PingFang SC (10.5 pt/glyph) and
-/// Latin/digits to SF tabular figures (6.7 pt/digit, `/` 3.3 pt). The table
-/// in `ledger.ts` is those numbers, so this test asserts the **arithmetic**
-/// the label choice rests on, in the units the column uses:
+/// Latin/digits to SF tabular figures (6.7 pt/digit, `/` 3.3 pt).
 ///
-/// ```text
-/// 代理握手     42.0 pt   代理407    41.1 pt   代理/7890   51.1 pt
-/// 代理未启     42.0 pt   代理403    42.4 pt   代理/17890  57.8 pt  (over)
-/// 代理握手失败 63.0 pt   (the old label: over, so the column clipped it)
-/// ```
-///
-/// `columnFits` recomputes those widths from the glyph classes, so a label
-/// that grows past the column fails here instead of being clipped on screen.
+/// This test **is** the width table: `widthOf` below recomputes each label's
+/// width from the glyph classes, so a label that grows past the column fails
+/// here instead of being clipped on screen. There is deliberately no second
+/// copy of the numbers — an earlier hand-written table in `ledger.ts` claimed
+/// 42.4 pt for `代理403` where the real width is 41.1, which is exactly how a
+/// doc table drifts from the code it describes (#23 review m5).
 test("shortError fits the column without rewriting short errors", () => {
   // One CJK glyph and one tabular digit, at 10.5 pt, from the theme's fonts.
   const GLYPH = 10.5;
@@ -395,8 +391,14 @@ test("shortError fits the column without rewriting short errors", () => {
   expect(shortError("proxy error: something this kernel has never written")).toBe("代理拒绝");
   expect(
     shortError("proxy error: CONNECT to h:1 through 127.0.0.1:17890 refused by a rule this build cannot name"),
-  ).toBe("代理/7890");
-  expect(shortError("proxy error: the proxy 10.0.0.9:1080 did something new")).toBe("代理/1080");
+  ).toBe("代理/178");
+  expect(shortError("proxy error: the proxy 10.0.0.9:1080 did something new")).toBe("代理/108");
+  // #23 review m4: the two ports this app actually meets must not collide. A
+  // suffix mapped both to `7890` — the same code for the two lines a reader is
+  // trying to tell apart — so the code is the leading three digits.
+  expect(shortError("proxy error: CONNECT to h:1 through 127.0.0.1:17890 x")).not.toBe(
+    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:7890 x"),
+  );
 
   // Every label above fits the column. `代理握手失败` (the #22 label) is the
   // counter-example: it measured 63.0 pt, which is why the column clipped it.
@@ -413,10 +415,11 @@ test("shortError fits the column without rewriting short errors", () => {
     expect(widthOf(label)).toBeLessThanOrEqual(COLUMN);
   }
   expect(widthOf("代理握手失败")).toBeGreaterThan(COLUMN);
-  // The fallback's four digits are the widest shape, and still fit; a fifth
-  // digit would not, which is why `portCode` keeps four.
-  expect(widthOf("代理/7890")).toBeLessThanOrEqual(COLUMN);
+  // The fallback's three digits are what `portCode` emits; even a five-digit
+  // port keeps the column (the code is three digits, not the whole port).
+  expect(widthOf("代理/178")).toBeLessThanOrEqual(COLUMN);
   expect(widthOf("代理/17890")).toBeGreaterThan(COLUMN);
+  expect(widthOf("代理/7890")).toBeLessThanOrEqual(COLUMN);
 
   // Errors the column already holds are returned verbatim.
   expect(shortError("tls handshake eof")).toBe("tls handshake eof");
@@ -2449,6 +2452,61 @@ test("a two-paragraph probe failure stays one line on the probe row", async () =
   }
 });
 
+/// `numberOfLines: 1` on the probe row is **load-bearing**, and this is the
+/// case that proves it (#23 review, m3).
+///
+/// The test above dials `127.0.0.1:1`, whose rejection is a short single
+/// paragraph (`隧道握手到 127.0.0.1:1 失败：…`) — one line either way, so it
+/// cannot tell whether the clamp is there. Mutating the style to
+/// `numberOfLines: 0` (or deleting it) left all 128 tests green.
+///
+/// A **proxy** failure is the shape that needs the clamp: the kernel's text
+/// is one long paragraph naming the target, the proxy and what to check
+/// (`proxy error: TCP connect to the proxy 127.0.0.1:1 failed: Connection
+/// refused (os error 61) (is the proxy running?)`). `probeLine` returns it
+/// verbatim because it has no newline, so without the clamp it wraps into
+/// several lines and the 启用/测试连接 row grows.
+///
+/// So: switch the route to 代理, point its proxy at a closed port, probe,
+/// and assert the row is still one `lineHeight` tall. Removing the clamp
+/// makes this red.
+test("a long single-paragraph probe failure is clamped to one line", async () => {
+  const app = await openSettings();
+  // Route 0 becomes a proxy route (the existing 类型 test drives the same
+  // choice from the keyboard: a headless run answers keys, not a native popup).
+  await app.press("id:choice-route-0-kind >> label:线路类型");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  await app.wait(50);
+  expect(app.shows("id:field-route-0-proxy")).toBe(true);
+
+  // The proxy itself is the closed port: nothing listens, so the probe fails
+  // with the long proxy-path sentence before any target is contacted.
+  await app.type("id:field-route-0-proxy", "http://127.0.0.1:1");
+  await app.press("id:probe-route-0");
+  await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
+    timeout: 15_000,
+  });
+
+  // The note really carries the long text — a clamp tested on an empty or
+  // short line would prove nothing.
+  const note = app.texts().find((text) => text.includes("失败：")) ?? "";
+  expect(note).toContain("失败：");
+  expect(note.length).toBeGreaterThan(80);
+  expect(note).toContain("proxy");
+  // One paragraph, not two: the clamp is the *only* thing keeping this to one
+  // line, which is what makes this assertion about `numberOfLines`.
+  expect(note.includes("\n")).toBe(false);
+
+  const layout = app.layout("id:probe-note-0");
+  expect(layout).not.toBeNull();
+  if (layout) {
+    // `lineHeight: 14`. Unclamped, ~150 characters in this column need three
+    // or more lines; the clamp keeps it at one.
+    expect(layout.height).toBeLessThanOrEqual(15);
+  }
+});
+
 /// A 测试连接 press runs on the **draft's** fields and its outcome is the
 /// kernel's.
 ///
@@ -2826,7 +2884,8 @@ const PROXY_CONNECT_TIMEOUT_ERR =
 /// | `DNS lookup for the proxy …` | `TransportError::Proxy` in `connect_proxy` (#23 item 2) |
 /// | `… uses SOCKS5 …` | `TransportError::Proxy`, `socks5_not_implemented` (#23 item 2) |
 /// | `ALPN negotiation failed: got …` | `TransportError::Alpn` → `SessionError::Io` on a direct route (#23 item 2) |
-/// | `invalid transport configuration: proxy URL …` | `TransportError::Config` via `ProxySpec::parse` |
+/// | `DNS lookup for … failed …` (direct) | `SessionError::Io` from `dial_within` (#23 review m1) |
+/// | `proxy error: invalid transport configuration: proxy URL …` | `ProxySpec::parse` → `SessionError::Proxy` (#23 review m2) |
 const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "tls handshake eof", cause: "transport" },
   { err: "timeout while waiting for dial", cause: "transport" },
@@ -2876,10 +2935,19 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
     cause: "transport",
   },
   // A proxy URL the parser rejects is a field the user typed, so it is 配置:
-  // the fix is in 设置, not on the network.
+  // the fix is in 设置, not on the network. Since #23 review m2 the kernel
+  // wraps it as `SessionError::Proxy`, so the text now **starts** `proxy
+  // error: ` — the bucket must still come from the sentence inside, which is
+  // why `failureCause` tests this phrase before the prefix rule.
   {
-    err: "invalid transport configuration: proxy URL must start with http://, socks5:// or socks5h://: 127.0.0.1:17890",
+    err: "proxy error: invalid transport configuration: proxy URL must start with http://, socks5:// or socks5h://: 127.0.0.1:17890",
     cause: "route",
+  },
+  // A direct route's target DNS failure (m1) is new IO text with no prefix at
+  // all; it still falls to 连接 rather than 其它.
+  {
+    err: "DNS lookup for no-such-target.example.invalid:28444 failed: failed to lookup address information: nodename nor servname provided, or not known",
+    cause: "transport",
   },
 ];
 

@@ -3639,7 +3639,9 @@ function ErrorHint(props: { record: RecordView }) {
 
 // ---------------------------------------------------------------------------
 // 面板：Go 版 `panelPane` 的五行（`cmd/gui/view.go:338`）
-// ---------------------------------------------------------------------------/// The panel, in the Go `panelPane` order and with its height contract:
+// ---------------------------------------------------------------------------
+
+/// The panel, in the Go `panelPane` order and with its height contract:
 ///
 /// ```text
 /// failureLine      启动失败一句话            （仅失败时出现）
