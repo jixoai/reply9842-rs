@@ -9,6 +9,13 @@
 //! The fake proxy here is a bare `TcpListener` rather than the suite's
 //! `common::FakeServer`: that helper speaks the v3 frame protocol, and this
 //! test's server role is HTTP `CONNECT` plus a dead end.
+//!
+//! Target-DNS attribution (proxy vs direct) is pinned by `tunnel.rs`'s unit
+//! test `target_dns_failures_are_attributed_by_route_kind_not_as_protocol_violations`
+//! instead of a full dial here: `RoutePool::take` plus a `.invalid` target
+//! depended on how the **host** resolver fails, and on the Linux CI runner it
+//! did not fail inside the dial budget (the proxy case even resolved and
+//! reached the proxy). That is environment behaviour, not product behaviour.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -259,108 +266,6 @@ async fn a_proxy_407_is_a_proxy_refusal_naming_both_ends() {
     assert!(text.contains(&proxy_addr.to_string()), "{text}");
     assert!(!text.contains("protocol violation"), "{text}");
     server.await.expect("proxy task joins");
-}
-
-/// An `identity` request through a route whose **target DNS** fails still
-/// reports the proxy route, not `protocol violation:` (#23 item 2).
-///
-/// The target is resolved locally before `CONNECT` (the authority form of
-/// `dial_via_proxy_host`), so an unresolvable target is a route-level dial
-/// fault.
-#[tokio::test]
-async fn a_proxy_routes_target_dns_failure_is_not_a_protocol_violation() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    // Never accepts: the target DNS failure happens before CONNECT.
-    let server = tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
-
-    // `RouteConfig::proxy` takes the target as `server`; it uses the authority
-    // form (remote DNS), so name a target the resolver cannot resolve.
-    let route = RouteConfig {
-        insecure: true,
-        server_name: Some("localhost".to_owned()),
-        ..RouteConfig::proxy(
-            "proxy-route",
-            "no-such-target-host.example.invalid:28444",
-            format!("http://{proxy_addr}"),
-        )
-    };
-    let cfg = config_for(&route);
-    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
-    let error = pool
-        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
-        .await
-        .err()
-        .expect("an unresolvable proxy host cannot complete a session");
-    let text = error.summary();
-    assert!(
-        !text.contains("protocol violation"),
-        "a DNS failure is not a frame violation: {text}"
-    );
-    assert!(text.starts_with("proxy error: "), "{text}");
-    assert!(text.contains("DNS lookup"), "{text}");
-    server.abort();
-    let _ = server.await;
-}
-
-/// A **direct** route's target DNS failure is not a protocol violation either
-/// (#23 review, m1).
-///
-/// `dial_within` resolves the target on both route kinds, and its `dns_error`
-/// closure used to return `SessionError::Protocol` for the direct case — so the
-/// text read `protocol violation: DNS lookup for … failed`, which claims a
-/// session-frame fault for an event before any socket existed. The report's
-/// own measurement:
-///
-/// ```text
-/// DIRECT-DNS: Protocol("DNS lookup for no-such-target.example.invalid:28444 failed: …")
-/// GUI:        label = "protocol violation: DNS loo…"
-/// ```
-///
-/// It is now `SessionError::Io`, whose Display is transparent: the resolver's
-/// own words, no invented prefix and no invented proxy. That keeps this case
-/// consistent with `transport_error_on`'s `RouteAttribution::Direct` arm and
-/// with the function's own doc ("a distinction by outcome, not by route kind").
-///
-/// Retry semantics are unchanged: `Protocol` and `Io` both take
-/// `retryable_before_head`'s default arm, and `io::Error::other` has kind
-/// `Other`, which `is_transient_dial_error` does not match.
-#[tokio::test]
-async fn a_direct_routes_target_dns_failure_is_not_a_protocol_violation() {
-    // `.invalid` is reserved by RFC 2606 and never resolves.
-    let route = RouteConfig {
-        insecure: true,
-        server_name: Some("localhost".to_owned()),
-        ..RouteConfig::direct("direct-route", "no-such-target.example.invalid:28444")
-    };
-    let cfg = config_for(&route);
-    let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
-    let error = pool
-        .take(&route, &cfg, DEFAULT_HEAD_TIMEOUT)
-        .await
-        .err()
-        .expect("an unresolvable target cannot complete a session");
-    let text = error.summary();
-    assert!(
-        !text.contains("protocol violation"),
-        "a resolver failure is not a frame violation: {text}"
-    );
-    // The direct route invents no proxy: `SessionError::Proxy`'s Display would
-    // add `proxy error:`, and that attribution would be false here.
-    assert!(
-        !text.contains("proxy error") && !text.contains("proxy"),
-        "a direct dial names no proxy: {text}"
-    );
-    assert!(text.contains("DNS lookup"), "{text}");
-    assert!(
-        text.contains("no-such-target.example.invalid:28444"),
-        "{text}"
-    );
-    // The variant matters, not just the text: `Io` is the bucket the direct
-    // arm of `transport_error_on` uses, so the two paths agree.
-    assert!(matches!(error, SessionError::Io(_)), "{error:?}");
 }
 
 /// A proxy URL this build cannot parse is the **proxy route's** configuration

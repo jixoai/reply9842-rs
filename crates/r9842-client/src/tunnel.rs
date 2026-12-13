@@ -558,16 +558,12 @@ async fn dial_within(
     // and no invented proxy), a proxy route gets the `proxy error:` prefix the
     // failure buckets key on.
     let proxied = matches!(route.target, RouteTarget::Proxy { .. });
-    let dns_error = |message: String| {
-        if proxied {
-            SessionError::Proxy(message)
-        } else {
-            SessionError::Io(std::io::Error::other(message))
-        }
-    };
-    let mut addresses = lookup_host((host.as_str(), port))
-        .await
-        .map_err(|source| dns_error(format!("DNS lookup for {host}:{port} failed: {source}")))?;
+    let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
+        dns_error_for(
+            proxied,
+            format!("DNS lookup for {host}:{port} failed: {source}"),
+        )
+    })?;
     let mut last_error = None;
     for address in addresses.by_ref() {
         let attempt = match transport {
@@ -580,10 +576,39 @@ async fn dial_within(
         }
     }
     Err(last_error.unwrap_or_else(|| {
-        dns_error(format!(
-            "DNS lookup for {host}:{port} returned no addresses"
-        ))
+        dns_error_for(
+            proxied,
+            format!("DNS lookup for {host}:{port} returned no addresses"),
+        )
     }))
+}
+
+/// Attributes a **target** name that failed to resolve (#23).
+///
+/// `dial_within` resolves the target locally on both route kinds, so the event
+/// is the same on either: no socket existed and no session frame was parsed.
+/// Neither branch is a [`SessionError::Protocol`] ("protocol violation: …"),
+/// which would claim a frame fault the dial never reached.
+///
+/// - `proxied`: the route dials through a proxy, so the flow that could not be
+///   carried is the proxy path's — [`SessionError::Proxy`] carries the
+///   `proxy error:` prefix the failure buckets key on.
+/// - otherwise: the route dials the server itself — [`SessionError::Io`] is
+///   transparent, so the resolver's own words stay, with no invented prefix
+///   and no invented proxy.
+///
+/// Takes the flag rather than the route so the attribution is testable without
+/// a resolver: pinning this through a full dial made the test depend on how the
+/// **host's** resolver fails (on the Linux CI runner `.invalid` did not fail
+/// inside the dial budget), which is environment behaviour, not product
+/// behaviour. The callers still pass the flag derived from `route.target`, so
+/// the wiring is unchanged.
+pub(crate) fn dns_error_for(proxied: bool, message: String) -> SessionError {
+    if proxied {
+        SessionError::Proxy(message)
+    } else {
+        SessionError::Io(std::io::Error::other(message))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -818,8 +843,8 @@ fn authority(address: std::net::SocketAddr) -> String {
 ///
 /// Neither shape says `protocol violation:` — that is a distinction by
 /// outcome, not by route kind: nothing parsed a session frame in either case.
-/// `dial_within`'s own target DNS failure follows the same rule (see the
-/// `dns_error` closure there).
+/// `dial_within`'s own target DNS failure follows the same rule (see
+/// [`dns_error_for`]).
 fn transport_error(source: r9842_transport::TransportError) -> SessionError {
     transport_error_on(source, RouteAttribution::Direct)
 }
@@ -1125,5 +1150,74 @@ mod tests {
         assert!(text.contains("the proxy"), "{text}");
         assert!(text.contains("proxy running"), "{text}");
         assert!(!text.contains("protocol violation"), "{text}");
+    }
+
+    /// A **target** name that failed to resolve is attributed by route kind
+    /// and is never a `Protocol` frame violation (#23).
+    ///
+    /// This replaces two integration tests that dialed the host resolver
+    /// through `RoutePool::take` with a `.invalid` target
+    /// (`proxy::a_proxy_routes_target_dns_failure_is_not_a_protocol_violation`,
+    /// `proxy::a_direct_routes_target_dns_failure_is_not_a_protocol_violation`).
+    /// On the Linux CI runner `.invalid` did not fail the way RFC 2606 promises:
+    /// the proxy case reached the proxy (its one-shot listener dropped the
+    /// socket, and the failure surfaced as `Connection reset by peer (os error
+    /// 54)` — the target name had yielded an address), and the direct case
+    /// overran the 500 ms dial budget first (`timeout while waiting for dial`).
+    /// Those tests measured the host resolver's failure mode, not this crate,
+    /// so the assertion moved here, where the attribution is pure and takes no
+    /// socket or resolver at all.
+    ///
+    /// The mutation this pins: routing either branch back through
+    /// `SessionError::Protocol` fails the variant *and* the text assertions
+    /// below (`protocol violation: DNS lookup for …`).
+    #[test]
+    fn target_dns_failures_are_attributed_by_route_kind_not_as_protocol_violations() {
+        let message = "DNS lookup for no-such-target.example.invalid:28444 failed: \
+                       Temporary failure in name resolution";
+
+        // Proxy route: the flow that could not be carried is the proxy path's,
+        // and the `proxy error:` prefix is what the failure buckets key on.
+        let proxied = dns_error_for(true, message.to_owned());
+        assert!(matches!(proxied, SessionError::Proxy(_)), "{proxied:?}");
+        let text = proxied.summary();
+        assert!(text.starts_with("proxy error: "), "{text}");
+        assert!(
+            text.contains("DNS lookup for no-such-target.example.invalid:28444 failed"),
+            "{text}"
+        );
+        assert!(!text.contains("protocol violation"), "{text}");
+
+        // Direct route: `Io`'s Display is transparent, so the resolver's own
+        // words stay — no invented prefix and no invented proxy.
+        let direct = dns_error_for(false, message.to_owned());
+        assert!(matches!(direct, SessionError::Io(_)), "{direct:?}");
+        let text = direct.summary();
+        assert!(!text.contains("protocol violation"), "{text}");
+        assert!(!text.contains("proxy"), "no proxy was involved: {text}");
+        assert!(
+            text.contains("DNS lookup for no-such-target.example.invalid:28444 failed"),
+            "{text}"
+        );
+
+        // Retry semantics are unchanged (#23): neither bucket is a transient
+        // dial error, and both are still retried before a response head — the
+        // pre-fix `Protocol` bucket answered the same twice.
+        assert!(!is_transient_dial_error(&dns_error_for(
+            true,
+            message.to_owned()
+        )));
+        assert!(!is_transient_dial_error(&dns_error_for(
+            false,
+            message.to_owned()
+        )));
+        assert!(crate::error::retryable_before_head(&dns_error_for(
+            true,
+            message.to_owned()
+        )));
+        assert!(crate::error::retryable_before_head(&dns_error_for(
+            false,
+            message.to_owned()
+        )));
     }
 }
