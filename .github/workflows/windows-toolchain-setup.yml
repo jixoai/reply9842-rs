@@ -156,10 +156,16 @@ jobs:
           # 传 --wait/无 channelId 得到退出码 87（参数不正确，run 49573831132）。
           # 改用 vswhere 现查 channelId + bootstrapper 定向 --add。
           if ($already -and -not $sdkAlready) {
-            $channelId = (& $vswhere -latest -property channelId 2>$null | Out-String).Trim()
-            if (-not $channelId) { throw "vswhere 取不到 channelId（无法定向 modify）" }
-            $productId = (& $vswhere -latest -property productId 2>$null | Out-String).Trim()
-            Write-Host "channelId: $channelId；productId: $productId"
+            # 注意 -products '*'：vswhere 的默认产品过滤器不含 BuildTools，
+            # 只写 -latest -property channelId 会返回空串（run 49574365313）。
+            $channelId = (& $vswhere -latest -products '*' -property channelId 2>$null | Out-String).Trim()
+            $productId = (& $vswhere -latest -products '*' -property productId 2>$null | Out-String).Trim()
+            Write-Host "channelId: '$channelId'；productId: '$productId'"
+            if (-not $channelId) {
+              Write-Host "--- vswhere -products * -format json ---"
+              Write-Host ((& $vswhere -latest -products '*' -format json 2>&1 | Out-String))
+              throw "vswhere 取不到 channelId（无法定向 modify）"
+            }
 
             $ProgressPreference = 'SilentlyContinue'
             $boot = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
