@@ -1,0 +1,19 @@
+name: probe-winext
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Probe pwsh availability
+        shell: cmd
+        run: |
+          echo runner: %RUNNER_NAME%
+          where pwsh
+          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND: C:\Program Files\PowerShell\7\pwsh.exe
+          if exist "C:\Program Files\PowerShell\7-preview\pwsh.exe" echo FOUND: 7-preview
+          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND: powershell 5.1
+          echo PATH=%PATH%
+          exit /b 0
