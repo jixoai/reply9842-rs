@@ -578,7 +578,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r9842-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "r9842-client",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "bytes",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-codec"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "sha2",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-history"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "hex",
  "r9842-codec",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "bytes",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-session"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "r9842-codec",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-testserver"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "bytes",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-transport"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "quinn",
  "rcgen",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "r9842-wire"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "hex",
