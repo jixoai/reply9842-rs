@@ -517,4 +517,13 @@ jobs:
           } else {
             Write-Host "nsh: 未安装（$nshExe）"
           }
+          # 已安装的 Windows SDK 版本（22621 组件是否存在的旁证；链接用的是
+          # 现有 SDK 的 import libs，所以 vswhere 报告 MISSING 时仍能链接）。
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\Include'
+          if (Test-Path $kits) {
+            Write-Host "Windows SDK Include 目录:"
+            Get-ChildItem $kits -Directory | ForEach-Object { Write-Host "  - $($_.Name)" }
+          } else {
+            Write-Host "Windows SDK Include 目录缺失：$kits"
+          }
           exit 0
