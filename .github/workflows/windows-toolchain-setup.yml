@@ -150,25 +150,54 @@ jobs:
           # 已有 VCTools 实例但缺 22621 SDK：走 modify，只为补那一个组件。
           # （2026-12-15 实测 win-bfs-02：cl/link 可用、链接成功，但 vswhere
           # 查不到 Windows11SDK.22621 —— 现有实例带的是别的 SDK 版本。）
+          #
+          # 不能用 Installer\setup.exe：它不支持 --wait（文档明说 --wait 只
+          # 能传给 bootstrapper），并且 modify 需要 --channelId；用 setup.exe
+          # 传 --wait/无 channelId 得到退出码 87（参数不正确，run 49573831132）。
+          # 改用 vswhere 现查 channelId + bootstrapper 定向 --add。
           if ($already -and -not $sdkAlready) {
-            $setup = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe'
-            if (-not (Test-Path $setup)) { throw "缺少 Visual Studio Installer：$setup" }
+            $channelId = (& $vswhere -latest -property channelId 2>$null | Out-String).Trim()
+            if (-not $channelId) { throw "vswhere 取不到 channelId（无法定向 modify）" }
+            $productId = (& $vswhere -latest -property productId 2>$null | Out-String).Trim()
+            Write-Host "channelId: $channelId；productId: $productId"
+
+            $ProgressPreference = 'SilentlyContinue'
+            $boot = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
+            if (-not (Test-Path $boot)) {
+              Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -OutFile $boot -UseBasicParsing -TimeoutSec 600
+            }
+            $len = (Get-Item $boot).Length
+            Write-Host ("引导器: {0:N0} bytes, sha256 {1}" -f $len, (Get-FileHash -Algorithm SHA256 -Path $boot).Hash.ToLowerInvariant())
+            if ($len -lt 100KB) { throw "引导器只有 $len 字节（疑似下载到错误内容）" }
+
             $modArgs = @(
-              'modify', '--installPath', $already,
               '--quiet', '--wait', '--norestart', '--nocache',
+              '--installPath', $already,
+              '--channelId', $channelId,
               '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.22621'
             )
-            Write-Host "补装 SDK 22621：`"$setup`" $($modArgs -join ' ')"
-            $proc = Start-Process -FilePath $setup -ArgumentList $modArgs -Wait -PassThru -NoNewWindow
+            Write-Host "补装 SDK 22621：`"$boot`" $($modArgs -join ' ')"
+            $stdout = Join-Path $env:RUNNER_TEMP 'vs-modify.stdout.log'
+            $stderr = Join-Path $env:RUNNER_TEMP 'vs-modify.stderr.log'
+            foreach ($f in @($stdout, $stderr)) { if (Test-Path $f) { Remove-Item $f -Force } }
+            $proc = Start-Process -FilePath $boot -ArgumentList $modArgs -Wait -PassThru -NoNewWindow `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
             $code = $proc.ExitCode
-            Write-Host "setup.exe modify 退出码: $code"
+            Write-Host "vs_BuildTools.exe modify 退出码: $code"
+            foreach ($f in @($stdout, $stderr)) {
+              if (Test-Path $f) {
+                Write-Host "--- tail $f ---"
+                Get-Content -Path $f -Tail 40 -ErrorAction SilentlyContinue
+              }
+            }
             if ($code -notin @(0, 3010)) {
               $why = switch ($code) {
-                740 { '需要提权（UAC）：runner service 没有管理员令牌，本 job 不做绕过，需管理员手动执行一次上面的 modify 命令。' }
-                1603 { '致命错误（常见于权限不足）。需管理员手动执行一次上面的 modify 命令。' }
-                default { '见 %TEMP%\dd_setup_*.log。' }
+                740 { '需要提权（UAC）：runner service 没有管理员令牌，本 job 不做绕过，需管理员手动执行一次上面的命令。' }
+                1603 { '致命错误（常见于权限不足）。需管理员手动执行一次上面的命令。' }
+                default { '见 %TEMP%\dd_*.log。' }
               }
               Write-Host "::error::补装 Windows11SDK.22621 失败（退出码 $code）：$why"
+              Write-Host "::error::需要管理员手动执行一次：`"$boot`" $($modArgs -join ' ')"
               exit 1
             }
             Write-Host "SDK 22621 补装完成（退出码 $code）"
