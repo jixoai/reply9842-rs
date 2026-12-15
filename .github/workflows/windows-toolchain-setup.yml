@@ -56,6 +56,10 @@ on:
         description: "JSON 数组形式的 runs-on 标签；默认 Windows 池，可钉到具体机器"
         type: string
         default: '["self-hosted","Windows","X64"]'
+      install_rustc:
+        description: "把默认 rustc 升到 stable（nsh-core 0.9.0 要求 ≥ 1.97，runner 上是 1.93）"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -396,6 +400,35 @@ jobs:
           if ($runCode -ne 0) { throw "msvc 构建的 r9842.exe --version 退出码 $runCode" }
           if ($version -notmatch '^r9842 ') { throw "msvc 构建的 r9842.exe --version 输出异常：$version" }
           Write-Host "MSVC 链接验证通过：r9842.exe 可执行且 --version 前缀正确"
+          exit 0
+
+      # nsh package 会为 apps/gui 的 native 依赖（nsh-core 0.9.0）跑 cargo，
+      # 而 nsh-core 0.9.0 要求 rustc ≥ 1.97；runner 上是 1.93（run
+      # 49582967194 实测：'error: rustc 1.93.0 is not supported by the
+      # following packages: nsh-core@0.9.0 requires rustc 1.97'）。
+      # 升级默认 stable 工具链（rustup 用户目录，不需要管理员）。
+      - name: Update default rustc to stable (nsh-core needs >= 1.97)
+        if: inputs.install_rustc && env.SANCTIONED_RUNNER == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $before = (& rustc --version | Out-String).Trim()
+          Write-Host "before: $before"
+          $needed = 197
+          # 版本号相对判断：不要写死成 1.97 —— stable 是滚动的，写死会在
+          # 下一次 stable 升级后过期。
+          if ($before -match 'rustc (\d+)\.(\d+)') {
+            $minor = [int]$Matches[1] * 1000 + [int]$Matches[2]
+            if ($minor -ge $needed) {
+              Write-Host "rustc 已满足 nsh-core 的要求（>= 1.97），跳过升级"
+              exit 0
+            }
+          }
+          rustup update stable --no-self-update
+          $after = (& rustc --version | Out-String).Trim()
+          Write-Host "after: $after"
+          if ($after -notmatch 'rustc (\d+)\.(\d+)' -or ([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt $needed) {
+            throw "rustc 升级后仍低于 1.97：$after"
+          }
           exit 0
 
       - name: Install nsh (user-level)
