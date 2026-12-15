@@ -6,8 +6,8 @@ name: release
 # 引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
 #
 # 为什么先只做 darwin-arm64：整条链路（tag → build → 改名 → checksums →
-# release → 引导器跑通）比「一次性铺满 6 个目标」更值得先验证。矩阵在
-# `MATRIX` 里加行即可扩展；每多一个目标就多一个「GTIHUB Release 里文件名
+# release → 引导器跑通）比「一次性铺满 6 个目标」更值得先验证。目前是单
+# job 串行构建 darwin-arm64；每多一个目标就多一个「GTIHUB Release 里文件名
 # 是否真对得上」的失败面。
 #
 # self-hosted macOS runner（标签 [self-hosted, macOS]，由 GitHub 自动分配，
