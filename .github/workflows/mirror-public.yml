@@ -1,0 +1,318 @@
+name: mirror-public
+
+# 把私有仓库 `reply9842-rs` 的 Release 资产镜像到公开仓库 `jixoai/reply9842`。
+#
+# ## 为什么需要跨仓 token（MIRROR_TOKEN）
+#
+# 本仓库是私有的：npm 用户没有 GitHub 凭据，匿名访问
+# `github.com/jixoai/reply9842-rs/releases/download/...` 会 404。npm 引导器
+# （`reply9842` 包的 `lib/run.js`）因此只从**公开**仓库的
+# `releases?per_page=100` 里按 `rs-v*` 发现预发布，再按资产名下载。
+# 而 Actions 自带的 `GITHUB_TOKEN` 作用域被锁在本仓库，无法在
+# `jixoai/reply9842` 上建 tag / Release 或上传资产 —— 跨仓写操作必须用另一张
+# 显式授权到该仓库的凭据，即仓库 secret `MIRROR_TOKEN`。
+#
+# `MIRROR_TOKEN` 是 fine-grained PAT，最小权限：只对 `jixoai/reply9842` 授予
+# **Contents: Read and write**（建 tag、建 Release、上传资产只需要这一项）。
+# 不需要 Actions / Administration / Metadata 之外的任何 scope，也不要授权给
+# 本仓库。secret 未配置时镜像步骤打印 warning 并成功退出 —— 镜像失败不能
+# 拖垮发布流水线。
+#
+# ## 为什么镜像 tag 锚在公开仓库 main 的 HEAD
+#
+# Release 必须挂在一个 tag 上，但这里的 tag 只是**挂载点**：资产是私仓构建
+# 出来的二进制，与公开仓库（Go 实现）的代码没有任何对应关系。锚在 main HEAD
+# 可以复用既有 commit，不必在公开仓库里造孤儿 commit，也不需要 annotated tag
+# （引导器只按 tag 名找 Release，不关心它指向哪个 commit）。既有镜像
+# `rs-v0.2.0` … `rs-v0.2.4` 都是这样锚的（例 `rs-v0.2.4` → `ecdcdc2dad66…`）。
+#
+# ## 镜像必须满足的硬约束（npm 引导器依赖）
+#
+#   - 目标 Release 是 prerelease（`gh release create --prerelease`）；
+#   - 资产名与私仓 Release 逐字一致（`cli-darwin-arm64` 等，引导器按名字找）；
+#   - 包含 `SHA256SUMS.txt`（引导器用它校验下载）。
+#
+# ## 触发
+#
+#   - `workflow_run`：`release` 工作流（tag push 时创建 Release）完成之后自动
+#     跟进；main 上的 dry-run dispatch 由第一步的 head_branch 判定挡掉。
+#   - `workflow_dispatch`：手工补镜像某次发布，输入私仓 tag（形如 `v0.2.4`）。
+
+on:
+  workflow_run:
+    # 按 `.github/workflows/release.yml` 的 `name:` 匹配；那边改名要同步这里。
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要镜像的私仓 tag（形如 v0.2.4）"
+        required: true
+        type: string
+
+# 本仓库只需要读：查看 Release、下载资产。跨仓写操作全靠 MIRROR_TOKEN。
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 不 checkout（用不到仓库代码）。但 gh 在没有 git 上下文时无法推断“当前
+    # 仓库”，所以显式给 GH_REPO；指向公开仓库的调用都额外带 --repo，会覆盖它。
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # a. 判定是否该镜像。workflow_run 只跟成功的版本 tag 发布；dispatch 用
+      #    输入 tag。不满足时打印原因并成功退出（后续步骤由 ready 输出挡住）。
+      - name: Decide whether to mirror
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          tag=""
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            if [ "${RUN_CONCLUSION}" != "success" ]; then
+              echo "skip: release 运行结论是 ${RUN_CONCLUSION}（非 success），不镜像"
+              echo "mirror=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # tag push 触发时 head_branch 就是 tag 名（v0.2.4）；main 上的
+            # dry-run dispatch 不匹配，自然不会镜像。
+            if [[ ! "${RUN_HEAD_BRANCH}" =~ ^v[0-9] ]]; then
+              echo "skip: head_branch=${RUN_HEAD_BRANCH} 不是版本 tag（^v[0-9]），不镜像"
+              echo "mirror=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            tag="${RUN_HEAD_BRANCH}"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+            if [[ ! "${tag}" =~ ^v[0-9] ]]; then
+              echo "::error::dispatch 输入 tag=${tag} 不合法（需形如 v0.2.4）"
+              echo "mirror=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          else
+            echo "skip: 未知事件 ${EVENT_NAME}，不镜像"
+            echo "mirror=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          v="${tag#v}"
+          echo "将镜像私仓 release ${tag} -> 公开 rs-v${v}"
+          {
+            echo "mirror=true"
+            echo "tag=${tag}"
+            echo "target=rs-v${v}"
+          } >> "$GITHUB_OUTPUT"
+
+      # b. 跨仓 token 缺失时优雅降级：只警告，不失败。
+      - name: Check MIRROR_TOKEN
+        id: token
+        if: steps.gate.outputs.mirror == 'true'
+        env:
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_TOKEN:-}" ]; then
+            echo "::warning::MIRROR_TOKEN 未配置，跳过公开镜像"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "MIRROR_TOKEN 已配置"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      # d. 私仓 Release 必须已经 draft 转正：draft 时资产可能没传完
+      #    （SHA256SUMS.txt 是 release 流程最后一步），镜像出去只会是残缺的。
+      - name: Precheck private release
+        id: precheck
+        if: steps.gate.outputs.mirror == 'true' && steps.token.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! draft=$(gh release view "${TAG}" --json isDraft,assets -q '.isDraft' 2>/dev/null); then
+            echo "::warning::私仓 release ${TAG} 不存在，跳过镜像"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${draft}" = "true" ]; then
+            echo "::warning::私仓 release ${TAG} 仍是 draft（尚未转正），跳过镜像"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          assets_file="$RUNNER_TEMP/assets.txt"
+          gh release view "${TAG}" --json assets -q '.assets[].name' > "${assets_file}"
+          count=$(wc -l < "${assets_file}" | tr -d ' ')
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::私仓 release ${TAG} 没有任何资产"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          # 引导器用 SHA256SUMS.txt 校验下载；缺了它镜像等于坏包。
+          if ! grep -qx 'SHA256SUMS.txt' "${assets_file}"; then
+            echo "::error::私仓 release ${TAG} 缺少 SHA256SUMS.txt，镜像是坏包"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "私仓 release ${TAG} 就绪，${count} 个资产："
+          cat "${assets_file}"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      # e. 下载私仓资产。文件名原样保留 —— 名字就是引导器的硬接缝。
+      - name: Download private assets
+        if: steps.precheck.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          gh release download "${TAG}" --dir dist --clobber
+          got=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')
+          want=$(wc -l < "$RUNNER_TEMP/assets.txt" | tr -d ' ')
+          if [ "${got}" -ne "${want}" ]; then
+            echo "::error::下载资产数量不符（期望 ${want}，实际 ${got}）"
+            exit 1
+          fi
+          ls -la dist
+
+      # f. 在公开仓库建轻量 tag（幂等）。并发下另一个 run 可能同时创建，
+      #    422 already_exists 视为成功。
+      - name: Ensure public tag
+        if: steps.precheck.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          TARGET: ${{ steps.gate.outputs.target }}
+        run: |
+          set -euo pipefail
+          # `gh api` 没有 --repo 旗标：仓库在 endpoint 里显式给出。
+          if gh api "repos/jixoai/reply9842/git/ref/tags/${TARGET}" >/dev/null 2>&1; then
+            echo "公开 tag ${TARGET} 已存在，复用"
+            exit 0
+          fi
+          sha=$(gh api repos/jixoai/reply9842/commits/main --jq .sha)
+          if [ -z "${sha}" ]; then
+            echo "::error::取不到公开仓库 main HEAD"
+            exit 1
+          fi
+          if out=$(gh api -X POST repos/jixoai/reply9842/git/refs \
+              -f ref="refs/tags/${TARGET}" -f sha="${sha}" 2>&1); then
+            echo "已创建公开 tag ${TARGET} -> ${sha}"
+          elif printf '%s' "${out}" | grep -Eq 'already_exists|already exists'; then
+            echo "公开 tag ${TARGET} 已被并发创建，继续"
+          else
+            echo "${out}"
+            echo "::error::创建公开 tag ${TARGET} 失败"
+            exit 1
+          fi
+
+      # g. 建/更新公开 Release 并上传。已存在时只补传资产，不覆盖 body
+      #    （标题与说明只在新 Release 时写，之后可能被人工修订）。
+      - name: Publish mirror release
+        if: steps.precheck.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          TAG: ${{ steps.gate.outputs.tag }}
+          TARGET: ${{ steps.gate.outputs.target }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/mirror-notes.md"
+          title="🤖 reply9842-rs ${TAG} (canary, mirror)"
+
+          # 引号 heredoc：notes 里的反引号与 ``` 必须原样落盘，不能被 shell
+          # 当命令替换执行。资产清单用循环另外追加，避免手写列表漂移。
+          cat > "${notes}" <<'EOF'
+          ## Rust 金丝雀（公开镜像）
+
+          本 Release 是私有仓库 `jixoai/reply9842-rs` 同 tag Release 的**资产镜像**，
+          不是独立构建：文件与私仓逐字节相同。私仓匿名访问会 404，所以 npm 引导器
+          （`reply9842` 包）从这里发现 `rs-v*` 预发布并按资产名下载。
+
+          这个 tag 只是 Release 的挂载点，指向公开仓库 main 的某个 commit，
+          与资产内容无关（源码仍在私仓）。
+
+          ### 资产
+
+          EOF
+          while IFS= read -r name; do
+            # 反引号是 Markdown 行内代码，不是命令替换：用双引号 + 转义。
+            printf -- "- \`%s\`\n" "${name}" >> "${notes}"
+          done < "$RUNNER_TEMP/assets.txt"
+          cat >> "${notes}" <<'EOF'
+
+          ### 经 npm 引导器使用
+
+          ```bash
+          npx reply9842@next --rs          # 打开 GUI（GUI 内含 daemon）
+          npx reply9842@next --rs cli      # 无界面
+          npx reply9842@next --rs server   # 服务端
+          ```
+
+          SHA256 见 `SHA256SUMS.txt`（与私仓一致）。
+          EOF
+
+          if ! gh release view "${TARGET}" --repo jixoai/reply9842 >/dev/null 2>&1; then
+            if ! gh release create "${TARGET}" --repo jixoai/reply9842 --prerelease \
+                --title "${title}" --notes-file "${notes}" dist/*; then
+              # 并发下可能刚被另一个 run 建好，或 create 时只有部分资产传成功
+              # → 只要 release 现在存在，就退回补传路径。
+              if gh release view "${TARGET}" --repo jixoai/reply9842 >/dev/null 2>&1; then
+                echo "公开 release ${TARGET} 已存在（并发或 create 部分失败），改走补传"
+              else
+                echo "::error::创建公开 release ${TARGET} 失败"
+                exit 1
+              fi
+            fi
+          else
+            echo "公开 release ${TARGET} 已存在，补传资产（不改 body）"
+          fi
+          # 无论刚建还是已存在都再 --clobber 一次：幂等，且能补齐 create 时
+          # 因网络抖动漏传的资产。
+          gh release upload "${TARGET}" --repo jixoai/reply9842 --clobber dist/*
+
+      # h. 以 npm 用户的视角验证：不带任何凭据，逐个资产必须 200。
+      #    这时的失败是真问题 —— 用户拿不到二进制。
+      - name: Verify anonymous download
+        if: steps.precheck.outputs.ready == 'true'
+        env:
+          TARGET: ${{ steps.gate.outputs.target }}
+        run: |
+          set -euo pipefail
+          assets_file="$RUNNER_TEMP/assets.txt"
+          count=0
+          failed=0
+          while IFS= read -r name; do
+            count=$((count + 1))
+            url="https://github.com/jixoai/reply9842/releases/download/${TARGET}/${name}"
+            code=""
+            # 新上传的资产在 CDN 上偶尔短暂 404，给 3 次机会；最终仍非 200
+            # 就是真的坏了。
+            for attempt in 1 2 3; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' -L "${url}") || code="000"
+              if [ "${code}" = "200" ]; then
+                break
+              fi
+              echo "第 ${attempt} 次检查 ${name} 返回 ${code}，3 秒后重试"
+              sleep 3
+            done
+            echo "${code} ${name}"
+            if [ "${code}" != "200" ]; then
+              echo "::error::匿名下载失败（HTTP ${code}）：${url}"
+              failed=$((failed + 1))
+            fi
+          done < "${assets_file}"
+
+          if [ "${failed}" -ne 0 ]; then
+            echo "::error::${failed} 个资产无法匿名下载"
+            exit 1
+          fi
+          echo "mirrored ${TARGET}: ${count} assets, all 200"
