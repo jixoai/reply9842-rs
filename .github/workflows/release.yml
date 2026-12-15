@@ -10,9 +10,10 @@ name: release
 # `MATRIX` 里加行即可扩展；每多一个目标就多一个「GTIHUB Release 里文件名
 # 是否真对得上」的失败面。
 #
-# self-hosted macOS runner（与 ci.yml 同一台，原因见那里：private repo 的
-# Actions 分钟数走账号配额）。交叉编译 Linux 用 cargo-zigbuild（远端 glibc
-# 2.17，见 DEPLOY.md）；Windows 需要 mingw，暂不纳入本次链路验证。
+# self-hosted macOS runner（标签 [self-hosted, macOS]，由 GitHub 自动分配，
+# 不绑定具体机器；原因见 ci.yml：private repo 的 Actions 分钟数走账号配额）。
+# 交叉编译 Linux 用 cargo-zigbuild（远端 glibc 2.17，见 DEPLOY.md）；Windows
+# 需要 mingw，暂不纳入本次链路验证。
 
 on:
   push:
@@ -38,6 +39,9 @@ env:
 
 jobs:
   build:
+    # 按特征（self-hosted + macOS）表达 runner 需求，由 GitHub 自动分配，
+    # 不绑定具体机器。构建目标是 aarch64-apple-darwin：Intel Mac 也能接活，
+    # 其 rustc 具备交叉编译 arm64 的能力（--target 见 Build 步骤）。
     runs-on: [self-hosted, macOS]
     timeout-minutes: 60
     steps:
@@ -81,7 +85,7 @@ jobs:
       - name: Build (darwin-arm64)
         run: |
           set -euo pipefail
-          # 关键：runner 是 x86_64（rustc 宿主为 x86_64-apple-darwin），而
+          # 关键：runner 可能是 x86_64 或 arm64（Intel Mac 也能接活），而
           # `cargo build` 默认只产宿主架构。产物名是 npm 引导器按平台选择
           # 的唯一依据（见文件头），名字必须等于真实架构——把 x86_64 二进制
           # 命名成 *-darwin-arm64，Apple Silicon 用户会走 Rosetta，甚至
@@ -97,17 +101,10 @@ jobs:
       - name: Self-check binaries
         run: |
           set -euo pipefail
-          # 不是「文件存在」就算过：两个二进制都要能跑起 --help，且架构要对。
-          # 改名后跑不起来是这条链路最典型的翻车方式（自引用路径 / 硬编码
-          # 自身名字）。
-          #
-          # 判据是**输出内容**，不是退出码：CLI 用 clap，`--help` 正常退 0；
-          # server 是 Go 风格 flag 解析（flag.ErrHelp），`--help` 打印用法后
-          # 按约定退 2。退出码非零 ≠ 二进制坏了——若让 `set -e` 直接执行，
-          # server 的 2 会让整个步骤假失败（run 48793211661 即此，Checksums
-          # / Upload / Publish 全被跳过）。所以这里显式捕获输出并吞掉退出码
-          # （2>&1 || true），再断言输出里有各自的稳定标识；不匹配才 exit 1，
-          # 并把实际输出打出来方便定位。
+          # 静态层（任何宿主都跑）：
+          #   1) `file -b` 断言产物内容确实是 Mach-O arm64——改名后内容撒谎是
+          #      这条链路最典型的翻车方式。
+          #   2) 文件大小非零（拷贝/改名中途失败时 file 仍可能给出类型）。
           #
           # 架构断言必须用 `file -b`（不带文件名）：`file` 默认输出
           # `dist/cli-darwin-arm64: ...`，文件名里本来就有 "arm64"，
@@ -120,15 +117,45 @@ jobs:
               file "$f"
               exit 1
             fi
+            if [ ! -s "$f" ]; then
+              echo "::error::$f 是空文件"
+              exit 1
+            fi
             file "$f"
+            echo "  大小: $(du -h "$f" | cut -f1)"
           done
 
-          # --help 执行断言要求本机能原生执行 arm64。macOS 只有 x86_64 → arm64
-          # 的 Rosetta 翻译，没有反向：Intel runner 上执行 arm64 二进制必然
-          # "bad CPU type"。hw.optional.arm64 反映硬件（Apple Silicon 即使
-          # runner/rustc 经 Rosetta 报 x86_64 也为 1）。Intel 上跳过并显式
-          # 告警：架构已由上面的 file 断言覆盖，启动检查需在 arm64 机器补跑。
-          if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+          # 执行层（只有宿主能原生执行 arm64 时才跑）：
+          # 判据是**输出内容**，不是退出码：CLI 的 `--version`/`--help` 正常
+          # 退 0；server 是 Go 风格 flag 解析（flag.ErrHelp），`--help` 打印
+          # 用法后按约定退 2。退出码非零 ≠ 二进制坏了——若让 `set -e` 直接
+          # 执行，server 的 2 会让整个步骤假失败（run 48793211661 即此，
+          # Checksums / Upload / Publish 全被跳过）。所以这里显式捕获输出并
+          # 吞掉退出码（2>&1 || true），再断言输出里有各自的稳定标识；不匹配
+          # 才 exit 1，并把实际输出打出来方便定位。
+          #
+          # macOS 只有 x86_64 → arm64 的 Rosetta 翻译，没有反向：Intel Mac
+          # 上执行 arm64 二进制必然 "bad CPU type"，按 uname -m 跳过执行。
+          # 例外：Apple Silicon 上以 Rosetta 跑 x86_64 runner agent 时
+          # uname -m 也报 x86_64，但硬件能执行 arm64（hw.optional.arm64=1）。
+          host_arch="$(uname -m)"
+          can_run_arm64=0
+          if [ "$host_arch" = "arm64" ]; then
+            can_run_arm64=1
+          elif [ "$host_arch" = "x86_64" ] && \
+               [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+            can_run_arm64=1
+          fi
+
+          if [ "$can_run_arm64" = "1" ]; then
+            cli_version="$(dist/cli-darwin-arm64 --version 2>&1 || true)"
+            printf '%s\n' "$cli_version"
+            if [[ "$cli_version" != "r9842 "* ]]; then
+              echo "::error::cli-darwin-arm64 --version 输出缺少稳定前缀 'r9842 '，实际输出："
+              printf '%s\n' "$cli_version"
+              exit 1
+            fi
+
             cli_help="$(dist/cli-darwin-arm64 --help 2>&1 || true)"
             printf '%s\n' "$cli_help" | head -1
             if [[ "$cli_help" != *"r9842 - reply9842 streaming tunnel"* ]]; then
@@ -145,7 +172,7 @@ jobs:
               exit 1
             fi
           else
-            echo "::warning::本机无法执行 arm64 二进制（Intel Mac）；跳过 --help 执行断言，架构已由 file 断言覆盖"
+            echo "跳过运行验证：宿主 ${host_arch} 无法执行 arm64 产物"
           fi
 
       - name: Checksums
