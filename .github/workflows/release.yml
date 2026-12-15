@@ -91,7 +91,7 @@ jobs:
           |---|---|---|
           | `cli-darwin-arm64` | macOS Apple Silicon | `r9842` 客户端 |
           | `server-darwin-arm64` | macOS Apple Silicon | `r9842-server` 服务端 |
-          | `gui-darwin-arm64.zip` | macOS Apple Silicon | GUI `.app`（仅 darwin） |
+          | `gui-darwin-arm64.zip` | macOS Apple Silicon | GUI `.app` bundle |
           | `cli-linux-amd64` | Linux x86_64（glibc 2.17+） | `r9842` 客户端 |
           | `server-linux-amd64` | Linux x86_64（glibc 2.17+） | `r9842-server` 服务端 |
           | `cli-windows-amd64.exe` | Windows x86_64 | `r9842` 客户端 |
