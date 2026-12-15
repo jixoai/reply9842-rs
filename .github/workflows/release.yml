@@ -814,16 +814,18 @@ jobs:
             $subName = switch ($subsystem) { 2 { 'GUI' } 3 { 'CONSOLE' } default { "unknown($subsystem)" } }
             Write-Host "reply9842.exe: $peType, machine x86-64, subsystem $subsystem ($subName)"
 
-            # 版本资源：nsh 原生打包目前**不**写 file version（实证：
-            # 2026-12-15 本地 nsh 0.9.0 打包的 exe 里没有 VS_VERSION_INFO），
-            # 所以这里只记录实际值，不 fail —— 任务书写明这是 nsh 的行为差异。
+            # 版本资源：nsh 0.9.0 在 Windows 上会写 VS_VERSION_INFO
+            # （2026-12-15 run 49585927255 实测：FileVersion '1.0.0.1'，
+            # ProductVersion '1.0.0'）。只记录、不 fail —— 任务书要求
+            # 为空时报警而不是失败（nsh 不同版本/平台行为可能有差异：
+            # macOS 上用同一 nsh 打包出的 exe 反而没有这个资源）。
             $vi = (Get-Item $exe).VersionInfo
             $fileVersion = $vi.FileVersion
             $productVersion = $vi.ProductVersion
             Write-Host "FileVersion: '$fileVersion'"
             Write-Host "ProductVersion: '$productVersion'"
             if ([string]::IsNullOrWhiteSpace($fileVersion)) {
-              Write-Host "::warning::reply9842.exe 没有 FileVersion 资源（nsh package 未写入版本信息；记录为已知行为差异）"
+              Write-Host "::warning::reply9842.exe 没有 FileVersion 资源（记录 nsh 的行为差异，不判失败）"
             }
 
             $appMeta = Get-Content $appJson -Raw | ConvertFrom-Json
