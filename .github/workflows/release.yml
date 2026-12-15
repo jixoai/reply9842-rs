@@ -637,13 +637,17 @@ jobs:
   # reply9842/reply9842.exe + reply9842/nsh/app.json +
   # reply9842/nsh/bundle.nshc）。
   #
-  # `nsh package --target windows` 用**预编译 runtime**（nsh --help 原文：
-  # "from the prebuilt runtime (no Rust needed)"），打包本身不需要 MSVC。
-  # 这里仍检查 vswhere / 进入 vcvars64，理由：
-  #   1) 与 build-windows 分开跑，避免继承那边的 GNU PATH 与
-  #      RUSTC/RUSTUP_TOOLCHAIN/CARGO_TARGET_*_LINKER（套到 msvc 上必然错）；
-  #   2) 工具链缺失时在这一步就明确报「先跑 windows-toolchain-setup」，
-  #      而不是让 nsh 在打包中途给一个含糊的错。
+  # 别被 `nsh package --help` 的 "from the prebuilt runtime (no Rust
+  # needed)" 误导：本 app 的 `nsh.json` 带 native 依赖（ext/reply9842-native
+  # → nsh-core + r9842-client），实测 nsh package 会
+  #   ✓ built the Rust crate reply9842-native (2m22s)
+  #   ✓ built the release runner for Windows (15m46s)
+  # （run 49585927255）—— 真的跑 cargo + MSVC 链接器。
+  # 所以本 job 必须 vswhere + vcvars64 + rustc >= 1.97（nsh-core 0.9.0
+  # 的 MSRV）；缺任何一项都直接失败并指向 windows-toolchain-setup。
+  #
+  # 与 build-windows 分开跑，避免继承那边的 GNU PATH 与
+  # RUSTC/RUSTUP_TOOLCHAIN/CARGO_TARGET_*_LINKER（套到 msvc 上必然错）。
   #
   # dry_run 也跑：dist 自检不依赖 Release 存在，上传步骤才有 tag/!dry_run 条件。
   # ---------------------------------------------------------------------------
