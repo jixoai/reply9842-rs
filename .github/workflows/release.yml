@@ -420,9 +420,23 @@ jobs:
           cargo --version
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
           rustup target add --toolchain stable-x86_64-pc-windows-gnu x86_64-pc-windows-gnu
-          # 仅对本 workflow 的后续 step 生效，不改 runner 全局默认。
+
+          # 不能只靠 RUSTUP_TOOLCHAIN：本 runner 上实测它没有盖过仓库的
+          # rust-toolchain.toml（Build 步骤里 `rustc -vV` 仍是 msvc host，
+          # 于是 gnu target 的 core 找不到）。改成把 GNU 工具链的 bin 目录
+          # 前置到 PATH，并把 RUSTC 指向它的绝对路径——绕开 rustup 的
+          # toolchain 解析，host/target 都确定走 GNU。
+          $sysroot = (& rustup run stable-x86_64-pc-windows-gnu rustc --print sysroot).Trim()
+          $gnuBin = Join-Path $sysroot 'bin'
+          if (-not (Test-Path (Join-Path $gnuBin 'cargo.exe'))) {
+            throw "GNU 工具链 bin 目录不完整：$gnuBin"
+          }
+          Write-Host "GNU toolchain bin: $gnuBin"
+          $gnuBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "GNU_TOOLCHAIN_BIN=$gnuBin" >> $env:GITHUB_ENV
+          "RUSTC=$gnuBin\rustc.exe" >> $env:GITHUB_ENV
           "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu" >> $env:GITHUB_ENV
-          rustup run stable-x86_64-pc-windows-gnu rustc -vV
+          & "$gnuBin\rustc.exe" -vV
 
       - name: Download portable MinGW (winlibs, pinned)
         env:
@@ -474,8 +488,11 @@ jobs:
           if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           New-Item -ItemType Directory -Path dist | Out-Null
 
-          Write-Host "host: $(rustc -vV | Select-String '^host:')"
-          cargo build --release --target x86_64-pc-windows-gnu -p r9842-cli -p r9842-server
+          $gnuCargo = Join-Path $env:GNU_TOOLCHAIN_BIN 'cargo.exe'
+          $gnuRustc = Join-Path $env:GNU_TOOLCHAIN_BIN 'rustc.exe'
+          Write-Host "host: $(& $gnuRustc -vV | Select-String '^host:')"
+          Write-Host "cargo: $(& $gnuCargo --version)"
+          & $gnuCargo build --release --target x86_64-pc-windows-gnu -p r9842-cli -p r9842-server
           if ($LASTEXITCODE -ne 0) { throw "cargo build 退出码 $LASTEXITCODE" }
 
           Copy-Item target\x86_64-pc-windows-gnu\release\r9842.exe        dist\cli-windows-amd64.exe -Force
