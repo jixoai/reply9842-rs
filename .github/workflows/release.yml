@@ -534,6 +534,11 @@ jobs:
             throw "server --help 输出缺少稳定标识 'usage: r9842-server'"
           }
 
+          # server --help 的退出码 2 是预期行为。PowerShell 脚本结束时
+          # pwsh 会沿用最后一个原生命令的退出码，若不显式 exit 0，GitHub
+          # 会把整个 step 判失败（本 run 实测：所有断言通过但 step exit 1）。
+          exit 0
+
       - name: Assert dist contents
         run: |
           $ErrorActionPreference = 'Stop'
