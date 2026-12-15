@@ -109,13 +109,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
           $already = ''
+          $sdkAlready = ''
           if (Test-Path $vswhere) {
             $already = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Out-String).Trim()
+            $sdkAlready = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.Windows11SDK.22621 -property installationPath 2>$null | Out-String).Trim()
           }
-          if ($already) {
-            Write-Host "已安装带 VC.Tools.x86.x64 的实例：$already（跳过安装）"
+          if ($already -and $sdkAlready) {
+            Write-Host "已安装带 VC.Tools.x86.x64 + Windows11SDK.22621 的实例：$already（跳过安装）"
             exit 0
           }
+          Write-Host "现有实例: '$already'；SDK 22621 组件: '$sdkAlready'（继续安装/补齐）"
 
           $ProgressPreference = 'SilentlyContinue'
           $boot = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
@@ -256,12 +259,25 @@ jobs:
             Write-Host "::error::MSVC 验证脚本失败（退出码 $code；90=vcvars，91=rustup target，92=cargo fetch，93=cargo build）"
             exit 1
           }
-          foreach ($needle in @('Microsoft (R) C/C++ Optimizing Compiler', 'Microsoft (R) Incremental Linker', 'host: x86_64-pc-windows-msvc')) {
-            if ($out -notmatch [regex]::Escape($needle)) {
-              Write-Host "::error::验证输出缺少 '$needle'"
+          # 断言必须是「内容级、与语言无关」的：runner 的系统语言是中文，
+          # cl 的横幅是「用于 x64 的 Microsoft (R) C/C++ 优化编译器 19.44…」，
+          # 拿英文 banner 做断言会误判（本 workflow 第一次跑就踩了）。
+          # 稳定内核：host 行（rustc 英文输出）、cargo 的 Finished（英文输出，
+          # 且出现在链接完成之后 = 链接器真的跑过）、cl 横幅里的 'C/C++' 与
+          # 形如 19.xx.yyy 的版本号。
+          $checks = @(
+            @{ Pattern = 'host: x86_64-pc-windows-msvc'; Why = 'rustc host 不是 msvc' },
+            @{ Pattern = 'Finished `release`'; Why = 'cargo build 没有完成（链接器未跑通）' },
+            @{ Pattern = 'C/C\+\+'; Why = 'cl.exe 没有输出编译器横幅' },
+            @{ Pattern = '19\.\d+\.\d+'; Why = 'cl.exe 版本号缺失' }
+          )
+          foreach ($c in $checks) {
+            if ($out -notmatch $c.Pattern) {
+              Write-Host "::error::验证输出缺少模式 '$($c.Pattern)'：$($c.Why)"
               exit 1
             }
           }
+          Write-Host "SDK 22621 组件: $(if ((& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.Windows11SDK.22621 -property installationPath 2>$null | Out-String).Trim()) { 'present' } else { 'MISSING' })"
 
           $exe = 'target\x86_64-pc-windows-msvc\release\r9842.exe'
           if (-not (Test-Path $exe)) { throw "$exe 缺失（cargo build 没有产出）" }
