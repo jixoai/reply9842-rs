@@ -77,18 +77,22 @@ jobs:
         # 一旦落到它上面，后续 shell: pwsh 的步骤全部报 "pwsh: command
         # not found"；而且往不属于本仓库的机器上装系统组件是越界行为。
         shell: cmd
+        # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的
+        # 括号（如 C:\Program Files (x86)\...）截断，cmd 直接报
+        # "\cloudflared\ was unexpected at this time"（run 49580369668 实测），
+        # 把"没有 pwsh"这个真正的原因盖掉。
         run: |
           where pwsh >nul 2>nul
-          if errorlevel 1 (
-            echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（本 job 只允许 win-bfs-01 / win-bfs-02）
-            echo --- pwsh 候选位置 ---
-            if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
-            if exist "C:\Program Files\PowerShell\7-preview\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7-preview\pwsh.exe
-            if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
-            echo --- PATH ---
-            echo %PATH%
-            exit /b 1
-          )
+          if not errorlevel 1 goto has_pwsh
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（本 job 只允许 win-bfs-01 / win-bfs-02）
+          echo --- pwsh candidate paths ---
+          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
+          if exist "C:\Program Files\PowerShell\7-preview\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7-preview\pwsh.exe
+          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
+          echo --- PATH ---
+          echo %PATH%
+          exit /b 1
+          :has_pwsh
           echo runner: %RUNNER_NAME%
           exit /b 0
       - name: Preflight (identity, existing tools)

@@ -440,12 +440,19 @@ jobs:
       # 立即指名失败，避免一个随机调度把整轮发布弄红。
       - name: Runner guard (pwsh available)
         shell: cmd
+        # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的括号
+        # （如 C:\Program Files (x86)\...）截断，cmd 直接报
+        # "\cloudflared\ was unexpected at this time"（run 49580369668 实测），
+        # 把"没有 pwsh"这个真正的原因盖掉。
         run: |
           where pwsh >nul 2>nul
-          if errorlevel 1 (
-            echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
-            exit /b 1
-          )
+          if not errorlevel 1 goto has_pwsh
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+          echo --- pwsh candidate paths ---
+          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
+          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
+          exit /b 1
+          :has_pwsh
           echo runner: %RUNNER_NAME%
           exit /b 0
 
@@ -651,12 +658,19 @@ jobs:
     steps:
       - name: Runner guard (pwsh available)
         shell: cmd
+        # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的括号
+        # （如 C:\Program Files (x86)\...）截断，cmd 直接报
+        # "\cloudflared\ was unexpected at this time"（run 49580369668 实测），
+        # 把"没有 pwsh"这个真正的原因盖掉。
         run: |
           where pwsh >nul 2>nul
-          if errorlevel 1 (
-            echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
-            exit /b 1
-          )
+          if not errorlevel 1 goto has_pwsh
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+          echo --- pwsh candidate paths ---
+          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
+          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
+          exit /b 1
+          :has_pwsh
           echo runner: %RUNNER_NAME%
           exit /b 0
 
