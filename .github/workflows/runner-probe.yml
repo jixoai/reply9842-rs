@@ -61,6 +61,9 @@ jobs:
           probe zig version
           probe docker --version
           probe node --version
+          echo "=== gh ==="
+          gh --version 2>&1 || echo missing
+          command -v gh || true
           echo "=== disk ==="
           probe df -h .
           exit 0
@@ -106,6 +109,9 @@ jobs:
           probe zig version
           probe docker --version
           probe node --version
+          echo "=== gh ==="
+          gh --version 2>&1 || echo missing
+          command -v gh || true
           echo "=== disk ==="
           probe df -h .
           exit 0
@@ -241,6 +247,11 @@ jobs:
           Show-Probe "git --version" git @("--version")
           Show-Probe "node --version" node @("--version")
           Show-Probe "docker --version" docker @("--version")
+
+          Write-Host "=== gh ==="
+          gh --version
+          if ($LASTEXITCODE -ne 0) { "missing" }
+          Get-Command gh -ErrorAction SilentlyContinue
 
           Write-Host "=== disk ==="
           try {
