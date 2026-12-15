@@ -19,7 +19,7 @@ name: auto-retry-windows
 #     → 403 {"message":"This workflow run cannot be retried"}
 #
 # 放在 run 内部永远只会拿到 403，要么把 job 弄红，要么打印一句假的“已重试”。
-# 而让 release.yml 自己 `on: workflow_run` 监听 release 会在文件解析期被拒
+# 而让 release.yml 自己 `on: workflow_run` 监听 release 会在解析期被拒
 # （`Workflow 'release' cannot listen to itself`），整份 release.yml 一起失效。
 # 官方支持的形态就是本文件：另一个 workflow（name 不同），在 release 结束后
 # 用 workflow_run 接手；此时目标 run 已 completed，`--failed` 才可用。
@@ -43,6 +43,19 @@ name: auto-retry-windows
 # 注意后者：同一轮里 Windows-only 的失败也可能**不是**误调度（run 49582967194
 # 里 build-windows-gui 落在正常的 win-bfs-01 上，败在真正的打包步骤）。所以
 # 必须逐个失败 job 核对「失败步骤是否恰好就是 guard」，不能只看 job 名。
+#
+# ## 为什么是 self-hosted Linux / 不用外部 jq
+#
+# 本仓库是 private，托管 runner 的 Actions 分钟数走账号配额；配额耗尽时
+# `runs-on: ubuntu-latest` 的 job **根本不会启动**（annotation: "The job was
+# not started because recent account payments have failed or your spending
+# limit needs to be increased"，run 49613057510 实测；0 step、2 秒结束）。
+# release 的 prepare / finalize 也用托管 runner，但 dry_run 下它们被 skip，
+# 所以这个坑只有本 workflow 会撞上。这里改用自建 Linux runner（只跑 gh API，
+# 不构建、不占磁盘，与 runner-probe 的 linux job 同一台）。
+#
+# 同样地，不假定 runner 上有外部 `jq`（Arch 那台没有实测到）：全部筛选走
+# `gh api --jq`（gh 自带 jq 实现，一次请求直接出结果）。
 
 on:
   workflow_run:
@@ -62,7 +75,7 @@ jobs:
     # schema 上意味着字段一旦对不上，`undefined < 2` 恒假，会静默地**永远不
     # 重试**——那种失效最难看穿。脚本内取值可 mock、可断言。
     if: github.event.workflow_run.conclusion == 'failure'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 10
     steps:
       - name: Retry only when the failures are Windows runner mis-scheduling
@@ -76,9 +89,8 @@ jobs:
           # 0. 前置条件：run 必须已 completed（重跑 API 在 in_progress 时返回
           #    403，见文件头），且未超过 attempt 上限。第一轮（attempt 1）失败
           #    才重跑一次；第二轮再失败就到此为止，避免随机调度无限循环。
-          run_json="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}")"
-          run_attempt="$(printf '%s' "$run_json" | jq -r '.run_attempt')"
-          run_status="$(printf '%s' "$run_json" | jq -r '.status')"
+          read -r run_status run_attempt < <(gh api "repos/${REPO}/actions/runs/${RUN_ID}" \
+            --jq '"\(.status) \(.run_attempt)"')
           echo "release run ${RUN_ID}（attempt ${run_attempt}, status ${run_status}）结论是 failure"
 
           if [ "$run_status" != "completed" ]; then
@@ -90,18 +102,22 @@ jobs:
             exit 0
           fi
 
-          # 1. 列出本轮 run 所有 job 的 name / conclusion / runner / 失败步骤。
-          #    `steps[].conclusion` 是结构化证据，不解析日志（理由见文件头）。
-          jobs_json="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
-          failed_names="$(printf '%s' "$jobs_json" \
-            | jq -r '.jobs[] | select(.conclusion == "failure") | .name')"
+          # 1. 一次 API 取全部失败 job 的 (name, runner, 失败步骤)。失败步骤是
+          #    结构化证据（理由见文件头）。输出每行 TSV。
+          failures_tsv="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" --jq '
+            [.jobs[] | select(.conclusion == "failure")
+                   | {name: .name,
+                      runner: (if .runner_name then .runner_name else "-" end),
+                      failed: [.steps[] | select(.conclusion == "failure") | .name]}
+            ] | .[] | "\(.name)\t\(.runner)\t\(.failed | join(";"))"')"
 
           # 没有任何 failure（例如上游被取消、整轮 cancelled）→ 不重试。
-          if [ -z "$failed_names" ]; then
+          if [ -z "$failures_tsv" ]; then
             echo "::notice::run ${RUN_ID} 没有结论为 failure 的 job（可能只是上游被取消），不自动重试"
             exit 0
           fi
 
+          failed_names="$(printf '%s\n' "$failures_tsv" | cut -f1)"
           echo "失败的 job:"
           printf '%s\n' "$failed_names" | sed 's/^/  - /'
 
@@ -117,19 +133,10 @@ jobs:
           # 3. Windows-only 还不够：名字只说明「哪个 job 红了」，不说明「为什么
           #    红」。真实编译/打包错误同样落在 Windows job 上（见文件头的
           #    49582967194），重跑它没有意义。逐个失败 job 核对失败步骤。
-          #    输出 TSV：job 名 \t runner \t 失败步骤（分号分隔）。
-          failures_tsv="$(printf '%s' "$jobs_json" | jq -r '
-            [.jobs[] | select(.conclusion == "failure")
-                   | select(.name == "build-windows" or .name == "build-windows-gui")
-                   | {name: .name,
-                      runner: (.runner_name // "-"),
-                      failed: [.steps[] | select(.conclusion == "failure") | .name]}
-            ] | .[] | "\(.name)\t\(.runner)\t\(.failed | join(";"))"')"
-
           guard_step='Runner guard (pwsh available)'
           mis_scheduled=1
           echo "失败细节（job / runner / 失败步骤）:"
-          while IFS="$(printf '\t')" read -r job_name runner_name failed_steps; do
+          while IFS=$'\t' read -r job_name runner_name failed_steps; do
             [ -n "$job_name" ] || continue
             printf '  - %s / %s / %s\n' "$job_name" "$runner_name" "${failed_steps:-(无失败步骤)}"
             if [ "$failed_steps" != "$guard_step" ]; then
