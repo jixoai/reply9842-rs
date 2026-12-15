@@ -52,22 +52,49 @@ on:
         description: "用 cargo 构建 x86_64-pc-windows-msvc 产物验证链接器"
         type: boolean
         default: true
+      runner_labels:
+        description: "JSON 数组形式的 runs-on 标签；默认 Windows 池，可钉到具体机器"
+        type: string
+        default: '["self-hosted","Windows","X64"]'
 
 permissions:
   contents: read
 
 jobs:
   windows-toolchain:
-    runs-on: [self-hosted, Windows, X64]
+    # 标签可钉：2026-12-15 发现 Windows 池里还有一台 win-ext-1（GAUBEEHONOR），
+    # 它没有 pwsh，且不属于本仓库的工具链目标机器。默认三标签会让 job 随机
+    # 落到它上面并立即失败（run 49568652761）。dispatch 时传
+    # runner_labels='["self-hosted","Windows","X64","win-bfs-01"]' 可精确指定。
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
     timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Runner guard (must be a sanctioned Windows runner with pwsh)
+        # 用 cmd：这是 Windows 上唯一一定存在的 shell。win-ext-1 没有 pwsh，
+        # 一旦落到它上面，后续 shell: pwsh 的步骤全部报 "pwsh: command
+        # not found"；而且往不属于本仓库的机器上装系统组件是越界行为。
+        shell: cmd
+        run: |
+          where pwsh >nul 2>nul
+          if errorlevel 1 (
+            echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（本 job 只允许 win-bfs-01 / win-bfs-02）
+            exit /b 1
+          )
+          echo runner: %RUNNER_NAME%
+          exit /b 0
       - name: Preflight (identity, existing tools)
         run: |
           $ErrorActionPreference = 'Continue'
           Write-Host "runner: $env:RUNNER_NAME"
+          if ($env:RUNNER_NAME -notin @('win-bfs-01', 'win-bfs-02')) {
+            Write-Host "::warning::$env:RUNNER_NAME 不是本仓库约定的 Windows 构建机（win-bfs-01 / win-bfs-02）；仅做只读探测，不安装任何东西"
+            "SANCTIONED_RUNNER=false" >> $env:GITHUB_ENV
+          } else {
+            "SANCTIONED_RUNNER=true" >> $env:GITHUB_ENV
+          }
           Write-Host "=== identity ==="
           whoami
           $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -101,10 +128,10 @@ jobs:
           exit 0
 
       - uses: actions/checkout@v4
-        if: inputs.verify_msvc_link
+        if: inputs.verify_msvc_link && env.SANCTIONED_RUNNER == 'true'
 
       - name: Install VS 2022 Build Tools (silent, wait)
-        if: inputs.install_msvc
+        if: inputs.install_msvc && env.SANCTIONED_RUNNER == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
@@ -198,7 +225,7 @@ jobs:
           exit 0
 
       - name: Verify MSVC toolchain and link a real binary
-        if: inputs.verify_msvc_link
+        if: inputs.verify_msvc_link && env.SANCTIONED_RUNNER == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
@@ -299,7 +326,7 @@ jobs:
           exit 0
 
       - name: Install nsh (user-level)
-        if: inputs.install_nsh
+        if: inputs.install_nsh && env.SANCTIONED_RUNNER == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $nshHome = Join-Path $env:USERPROFILE '.nsh'
