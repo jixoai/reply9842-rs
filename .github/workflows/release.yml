@@ -1,19 +1,38 @@
 name: release
 
-# Rust 版的发布流程。与 Go 仓库的 `release.yml` 对齐**产物命名**，因为 npm
-# 引导器（`reply9842` 包里的 `lib/run.js`）按 `artifactName(kind)` 拼出
-# `cli-darwin-arm64` 这样的名字去 GitHub Release 里找文件。名字对不上，
-# 引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
+# Rust 版的发布流程：按平台特征分派到三台 self-hosted runner 构建，最后由
+# 一个极轻的 ubuntu-latest job 聚合校验并发布。与 Go 仓库的 `release.yml`
+# 对齐**产物命名**，因为 npm 引导器（`reply9842` 包里的 `lib/run.js`）按
+# `artifactName(kind)` 拼出 `cli-darwin-arm64` 这样的名字去 GitHub Release
+# 里找文件。名字对不上，引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
 #
-# 为什么先只做 darwin-arm64：整条链路（tag → build → 改名 → checksums →
-# release → 引导器跑通）比「一次性铺满 6 个目标」更值得先验证。目前是单
-# job 串行构建 darwin-arm64；每多一个目标就多一个「GTIHUB Release 里文件名
-# 是否真对得上」的失败面。
+# 产物（7 个文件，缺一不可，名字是硬接缝）：
+#   darwin-arm64:  cli-darwin-arm64, server-darwin-arm64, gui-darwin-arm64.zip
+#   linux-amd64:   cli-linux-amd64, server-linux-amd64
+#   windows-amd64: cli-windows-amd64.exe, server-windows-amd64.exe
+#   SHA256SUMS.txt 覆盖上面 7 个（不含自身）。
 #
-# self-hosted macOS runner（标签 [self-hosted, macOS]，由 GitHub 自动分配，
-# 不绑定具体机器；原因见 ci.yml：private repo 的 Actions 分钟数走账号配额）。
-# 交叉编译 Linux 用 cargo-zigbuild（远端 glibc 2.17，见 DEPLOY.md）；Windows
-# 需要 mingw，暂不纳入本次链路验证。
+# 平台分工（2026-12-15 探测 run 49503232803 已确认）：
+#   - [self-hosted, macOS]：macOS 27 ARM64、rustc 1.100.1、nsh 0.9.0 在
+#     PATH。负责 darwin 原生构建 + GUI 打包，并用 cargo-zigbuild + zig 交叉
+#     编译 linux-amd64。
+#   - [self-hosted, Windows, X64]：Windows 11、rustc 1.93（默认 host
+#     msvc）、无 MSVC 链接器、无 MinGW。因此**必须**用 rustup 的
+#     `stable-x86_64-pc-windows-gnu` 工具链（GNU host + GNU target），只
+#     `rustup target add x86_64-pc-windows-gnu` 不够：cargo 还要为 host 编译
+#     并链接 build script / proc-macro，msvc host 会去找不存在的 link.exe。
+#     MinGW 用 winlibs 便携 zip 解到 RUNNER_TEMP，不装系统组件。
+#   - [self-hosted, Linux, X64]：Arch，无 Rust/zig，磁盘仅剩 3.8GB，**不用
+#     它构建**。linux 产物全在 macOS runner 上交叉编译。
+#   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。私有仓库
+#     Actions 分钟数走账号配额，重活不能落到托管 runner。
+#
+# 为什么没有 actions/upload-artifact：私有仓库制品存储有配额，曾耗尽并让
+# 发布链路失败（run 48818822069）。本流程改为各 job 直接 `gh release
+# upload` 到同一个 draft Release；没有 artifact 消费者。
+#
+# dry_run（workflow_dispatch 默认 true）：只构建 + 自检 + 本地 dist，不建
+# Release、不下载、不上传。
 
 on:
   push:
@@ -25,12 +44,8 @@ on:
         type: boolean
         default: true
 
-# 仓库默认的 GITHUB_TOKEN 是只读（Settings → Actions → General →
-# "Read repository contents and packages permissions"），而 workflow 未声明
-# `permissions` 时会继承这个默认值。于是 `softprops/action-gh-release` 在
-# "Publish GitHub Release" 一步直接 403：`Resource not accessible by
-# integration`（run 48950466672），Build / Self-check / Checksums 全部白跑。
-# Go 仓库的 release.yml 一直显式声明 contents: write，这里补齐同一行。
+# 仓库默认的 GITHUB_TOKEN 是只读，未声明 permissions 时 gh release 会 403
+# （`Resource not accessible by integration`，run 48950466672）。
 permissions:
   contents: write
 
@@ -38,14 +53,87 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    # 按特征（self-hosted + macOS）表达 runner 需求，由 GitHub 自动分配，
-    # 不绑定具体机器。构建目标是 aarch64-apple-darwin：Intel Mac 也能接活，
-    # 其 rustc 具备交叉编译 arm64 的能力（--target 见 Build 步骤）。
+  # ---------------------------------------------------------------------------
+  # prepare：tag push 时创建 draft Release。幂等：已存在则 edit 回 draft。
+  # 只做 gh API 调用，不 checkout。
+  # ---------------------------------------------------------------------------
+  prepare:
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Create or reset draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          notes="$RUNNER_TEMP/release-notes.md"
+
+          # 引号 heredoc：notes 里的反引号/``` 必须原样保留，不能触发
+          # shell 命令替换。内容与 finalize 的草稿转正配套。
+          cat > "$notes" <<'EOF'
+          ## Rust 版（金丝雀）
+
+          这是 `reply9842-rs` 的跨平台发布产物：wire v3（ALPN `reply9842/3`），
+          与 Go 版的 `/1`、`/2` **没有 ALPN 重叠**——Go 客户端连不上这里，
+          反之亦然。
+
+          ### 产物
+
+          | 文件 | 平台 | 对应 |
+          |---|---|---|
+          | `cli-darwin-arm64` | macOS Apple Silicon | `r9842` 客户端 |
+          | `server-darwin-arm64` | macOS Apple Silicon | `r9842-server` 服务端 |
+          | `gui-darwin-arm64.zip` | macOS Apple Silicon | GUI `.app`（仅 darwin） |
+          | `cli-linux-amd64` | Linux x86_64（glibc 2.17+） | `r9842` 客户端 |
+          | `server-linux-amd64` | Linux x86_64（glibc 2.17+） | `r9842-server` 服务端 |
+          | `cli-windows-amd64.exe` | Windows x86_64 | `r9842` 客户端 |
+          | `server-windows-amd64.exe` | Windows x86_64 | `r9842-server` 服务端 |
+          | `SHA256SUMS.txt` | — | 上面 7 个文件的 SHA-256 |
+
+          GUI 只发布 macOS `.app` bundle；Windows GUI 不在本次 CI 范围内。
+
+          ### 经 npm 引导器使用
+
+          ```bash
+          npx reply9842@next --rs          # 打开 GUI（GUI 内含 daemon）
+          npx reply9842@next --rs cli      # 无界面
+          npx reply9842@next --rs server   # 服务端
+          ```
+          EOF
+
+          title="🤖 reply9842-rs $tag (canary, darwin-arm64 + linux-amd64 + windows-amd64)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # 重跑同一 tag：把 Release 拉回 draft 并刷新标题/说明，避免
+            # 上一轮遗留的草稿状态挡住本轮发布。
+            gh release edit "$tag" --draft --prerelease --title "$title" --notes-file "$notes"
+          else
+            gh release create "$tag" --draft --prerelease --title "$title" --notes-file "$notes"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # build-darwin-linux：一台 macOS runner 出 5 个文件（darwin 2 + GUI 1 +
+  # linux 2）。darwin 用原生 --target 保真；linux 用 zig 交叉编译到 glibc
+  # 2.17（DEPLOY.md）；GUI 用 nsh 的预编译 runtime 打包。
+  # ---------------------------------------------------------------------------
+  build-darwin-linux:
+    needs: prepare
+    # prepare 在 dry_run / 非 tag 时是 skipped；构建仍要跑。
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
     runs-on: [self-hosted, macOS]
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
+      - name: Detect gh
+        id: gh
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -73,43 +161,34 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "resolved version: $v"
 
-      # ---- 构建 ----
+      # ---- darwin-arm64：原生构建（保持原有链路） ----
       #
-      # 二进制名 → 发布名 的映射是这里唯一有讲究的地方：
+      # 二进制名 → 发布名：
       #   target/aarch64-apple-darwin/release/r9842         → cli-darwin-arm64
       #   target/aarch64-apple-darwin/release/r9842-server  → server-darwin-arm64
       #
-      # 没有 GUI：nsh 的 GUI 是 `.app` 包，不是单文件二进制，npm 的
-      # `gui-darwin-arm64` 期待一个可执行文件。Rust GUI 的分发是 `.app`
-      # 或 `.dmg`，走另一条路（尚未实现）。所以本 workflow 只发 cli + server。
+      # 必须显式 --target aarch64：runner 可能是 Intel Mac，而产物名是 npm
+      # 引导器选平台的唯一依据——把 x86_64 二进制命名成 *-darwin-arm64 会
+      # 让 Apple Silicon 用户走 Rosetta，甚至 `bad CPU type`。
       - name: Build (darwin-arm64)
         run: |
           set -euo pipefail
-          # 关键：runner 可能是 x86_64 或 arm64（Intel Mac 也能接活），而
-          # `cargo build` 默认只产宿主架构。产物名是 npm 引导器按平台选择
-          # 的唯一依据（见文件头），名字必须等于真实架构——把 x86_64 二进制
-          # 命名成 *-darwin-arm64，Apple Silicon 用户会走 Rosetta，甚至
-          # `bad CPU type`。所以这里显式交叉编译 aarch64；--target 同时保证
-          # 产物落在 target/aarch64-apple-darwin/release/（见下面的拷出路径）。
+          # self-hosted runner 的 workspace 会跨 run 保留；先清掉上一轮的
+          # dist，避免旧产物混进本轮自检/上传。
+          rm -rf dist
+          mkdir -p dist
           rustup target add aarch64-apple-darwin
           cargo build --release --target aarch64-apple-darwin -p r9842-cli -p r9842-server
-          mkdir -p dist
           cp target/aarch64-apple-darwin/release/r9842        "dist/cli-darwin-arm64"
           cp target/aarch64-apple-darwin/release/r9842-server "dist/server-darwin-arm64"
           chmod +x dist/*
 
-      - name: Self-check binaries
+      - name: Self-check darwin binaries
         run: |
           set -euo pipefail
-          # 静态层（任何宿主都跑）：
-          #   1) `file -b` 断言产物内容确实是 Mach-O arm64——改名后内容撒谎是
-          #      这条链路最典型的翻车方式。
-          #   2) 文件大小非零（拷贝/改名中途失败时 file 仍可能给出类型）。
-          #
-          # 架构断言必须用 `file -b`（不带文件名）：`file` 默认输出
-          # `dist/cli-darwin-arm64: ...`，文件名里本来就有 "arm64"，
-          # `file dist/* | grep -q arm64` 会无视内容永远通过——那正是这次
-          # 要修的病（名字撒谎）。这里断言完整类型串，不匹配就打实际输出。
+          # 静态层：`file -b`（不带文件名）断言内容确实是 Mach-O arm64。
+          # 不能用 `file dist/* | grep arm64`：文件名里本来就有 "arm64"，
+          # 那会无视内容永远通过——名字撒谎正是要抓的病。
           for f in dist/cli-darwin-arm64 dist/server-darwin-arm64; do
             file_out="$(file -b "$f")"
             if [[ "$file_out" != *"Mach-O 64-bit executable arm64"* ]]; then
@@ -125,19 +204,8 @@ jobs:
             echo "  大小: $(du -h "$f" | cut -f1)"
           done
 
-          # 执行层（只有宿主能原生执行 arm64 时才跑）：
-          # 判据是**输出内容**，不是退出码：CLI 的 `--version`/`--help` 正常
-          # 退 0；server 是 Go 风格 flag 解析（flag.ErrHelp），`--help` 打印
-          # 用法后按约定退 2。退出码非零 ≠ 二进制坏了——若让 `set -e` 直接
-          # 执行，server 的 2 会让整个步骤假失败（run 48793211661 即此，
-          # Checksums / Upload / Publish 全被跳过）。所以这里显式捕获输出并
-          # 吞掉退出码（2>&1 || true），再断言输出里有各自的稳定标识；不匹配
-          # 才 exit 1，并把实际输出打出来方便定位。
-          #
-          # macOS 只有 x86_64 → arm64 的 Rosetta 翻译，没有反向：Intel Mac
-          # 上执行 arm64 二进制必然 "bad CPU type"，按 uname -m 跳过执行。
-          # 例外：Apple Silicon 上以 Rosetta 跑 x86_64 runner agent 时
-          # uname -m 也报 x86_64，但硬件能执行 arm64（hw.optional.arm64=1）。
+          # 执行层：只有宿主能原生执行 arm64 时才跑。判据是输出内容，不是
+          # 退出码：server 是 Go 风格 flag 解析，--help 打印用法后退 2。
           host_arch="$(uname -m)"
           can_run_arm64=0
           if [ "$host_arch" = "arm64" ]; then
@@ -175,74 +243,390 @@ jobs:
             echo "跳过运行验证：宿主 ${host_arch} 无法执行 arm64 产物"
           fi
 
-      - name: Checksums
-        if: startsWith(github.ref, 'refs/tags/v')
+      # ---- linux-amd64：cargo-zigbuild（glibc 2.17，见 DEPLOY.md） ----
+      #
+      # zig 由 action 装到工具缓存（不碰系统路径）；cargo-zigbuild 装到
+      # ~/.cargo（用户目录，同样不是系统组件）。固定版本，避免 runner 上
+      # 的 zig / cargo-zigbuild 漂移让发布结果不可复现。
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.1"
+          # self-hosted 上复用 GitHub 缓存没必要，且缓存服务对私有仓库有
+          # 配额；每次下载 ~50MB 更可控。
+          use-cache: false
+
+      - name: Install cargo-zigbuild
         run: |
           set -euo pipefail
-          cd dist
-          # 排除自身：workflow 重跑时它已存在，会把上一轮的也算进去。
-          shopt -s extglob nullglob
-          files=(!(*SHA256SUMS.txt))
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "dist 为空，没有可校验的产物" >&2
+          # cargo install 落在 ~/.cargo/bin；把它显式加入后续 step 的 PATH。
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ "$(cargo-zigbuild --version 2>/dev/null | awk '{print $2}')" != "0.25.0" ]; then
+            cargo install --locked cargo-zigbuild --version 0.25.0
+          fi
+          "$HOME/.cargo/bin/cargo-zigbuild" --version
+
+      - name: Build (linux-amd64)
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-gnu
+          cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17 -p r9842-cli -p r9842-server
+          cp target/x86_64-unknown-linux-gnu/release/r9842        "dist/cli-linux-amd64"
+          cp target/x86_64-unknown-linux-gnu/release/r9842-server "dist/server-linux-amd64"
+          chmod +x dist/cli-linux-amd64 dist/server-linux-amd64
+
+      - name: Self-check linux binaries
+        run: |
+          set -euo pipefail
+          # 架构断言同样用 `file -b`（文件名里含 amd64，不能拿名字自证）。
+          # 用两段子串而不是整串相等：不同版本的 `file` 对 PIE/链接方式
+          # 的措辞会变，但 "ELF 64-bit LSB" + "x86-64" 是稳定内核。
+          for f in dist/cli-linux-amd64 dist/server-linux-amd64; do
+            file_out="$(file -b "$f")"
+            echo "$f: $file_out"
+            if [[ "$file_out" != *"ELF 64-bit LSB"* ]] || [[ "$file_out" != *"x86-64"* ]]; then
+              echo "::error::$f 不是 x86-64 ELF（产物名与内容不一致）"
+              exit 1
+            fi
+            if [ ! -s "$f" ]; then
+              echo "::error::$f 是空文件"
+              exit 1
+            fi
+            echo "  大小: $(du -h "$f" | cut -f1)"
+          done
+          # macOS 不能执行 Linux ELF，运行断言只能留给 linux 用户/后续验证。
+          echo "跳过运行验证：宿主 $(uname -m) macOS 无法执行 x86_64 Linux ELF 产物"
+
+      # ---- GUI（仅 darwin-arm64） ----
+      #
+      # nsh 的 GUI 是 `.app` bundle。npm 引导器等的是 gui-darwin-arm64.zip，
+      # 所以这里把 bundle 压成 zip，名字保持硬接缝。nsh 在 runner 的
+      # ~/.local/bin（探测已确认），但 runner service 的 PATH 不一定包含它，
+      # 显式补上。
+      - name: Build GUI (darwin-arm64)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v nsh
+          nsh --version
+          cd apps/gui
+          nsh package --target macos --icon assets/icon-1024.png
+          cd ../..
+          ditto -c -k --sequesterRsrc --keepParent \
+            apps/gui/.nsh/out/reply9842.app \
+            dist/gui-darwin-arm64.zip
+
+      - name: Self-check GUI bundle
+        run: |
+          set -euo pipefail
+          app="apps/gui/.nsh/out/reply9842.app"
+          bin="$app/Contents/MacOS/reply9842"
+          if [ ! -x "$bin" ]; then
+            echo "::error::GUI bundle 缺少可执行文件 $bin"
             exit 1
           fi
-          # shasum 是 macOS 自带；sha256sum 在 Linux 才有。两条都写，因为
-          # runner 将来可能换。
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${files[@]}" > SHA256SUMS.txt
-          else
-            shasum -a 256 "${files[@]}" > SHA256SUMS.txt
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          echo "bundle id: $bundle_id"
+          if [ "$bundle_id" != "com.jixoai.reply9842" ]; then
+            echo "::error::GUI bundle id 不是 com.jixoai.reply9842：$bundle_id"
+            exit 1
           fi
-          cat SHA256SUMS.txt
+          # ad hoc 签名即可（分发走 npm 的 `npx`，不经过 Gatekeeper 公证）。
+          codesign -dv "$app" 2>&1 | sed -n '1,6p'
+          codesign --verify --deep --strict "$app"
 
-      # 这里刻意没有 `actions/upload-artifact`。
-      #
-      # 私有仓库的 Actions 制品存储有配额，配额耗尽时 upload-artifact 直接
-      # 失败（run 48818822069：`Artifact storage quota has been hit`），而它
-      # 失败会把后面的 Publish 步骤一并挡成 skipped——发布链路被一个纯缓存
-      # 步骤掐死。本仓库没有任何 `download-artifact` 消费者：
-      # `softprops/action-gh-release` 直接读 `dist/*` 上传 Release 资产。
-      # 保留 upload-artifact 只换来配额风险，不换来任何功能。
+          # zip 层：列表里必须有 bundle 内的可执行文件；再解压一次，验证
+          # 压缩包没有把签名/权限弄丢。
+          unzip -l dist/gui-darwin-arm64.zip | grep -q 'reply9842.app/Contents/MacOS/reply9842'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          ditto -x -k dist/gui-darwin-arm64.zip "$tmp"
+          [ -x "$tmp/reply9842.app/Contents/MacOS/reply9842" ]
+          codesign --verify --deep --strict "$tmp/reply9842.app"
+          echo "zip 大小: $(du -h dist/gui-darwin-arm64.zip | cut -f1)"
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+      - name: Assert dist contents
+        run: |
+          set -euo pipefail
+          expected=(cli-darwin-arm64 server-darwin-arm64 gui-darwin-arm64.zip cli-linux-amd64 server-linux-amd64)
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::dist/$f 缺失或为空"
+              exit 1
+            fi
+          done
+          actual="$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "dist 文件数: $actual（期望 5）"
+          if [ "$actual" -ne 5 ]; then
+            echo "::error::dist 里有多余文件，gh release upload dist/* 会把它们一起传上去"
+            ls -la dist
+            exit 1
+          fi
+          ls -la dist
+
+      # 上传到 prepare 建的 draft Release。优先 gh（一条命令，--clobber 幂等）；
+      # runner 没装 gh 时退回 softprops action。fallback 刻意不传 body/name/
+      # draft/prerelease：softprops 对未提供的 input 传 undefined，不会覆盖
+      # prepare 写好的说明与状态。
+      - name: Upload to release (gh)
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && steps.gh.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+      - name: Upload to release (action fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && steps.gh.outputs.available != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
           fail_on_unmatched_files: true
-          body: |
-            ## Rust 版（金丝雀）
-
-            这是 `reply9842-rs` 的发布产物：wire v3（ALPN `reply9842/3`），
-            与 Go 版的 `/1`、`/2` **没有 ALPN 重叠**——Go 客户端连不上这里，
-            反之亦然。
-
-            ### 产物
-
-            本次仅发布 **darwin-arm64**。
-
-            | 文件 | 对应 |
-            |---|---|
-            | `cli-darwin-arm64` | `r9842` 客户端 |
-            | `server-darwin-arm64` | `r9842-server` 服务端 |
-            | `SHA256SUMS.txt` | 上面两个文件的 SHA-256 |
-
-            GUI 是 `.app` bundle，`gui-darwin-arm64.zip` 由发布流程另行附加。
-
-            ### 经 npm 引导器使用
-
-            ```bash
-            npx reply9842@next --rs          # 打开 GUI（GUI 内含 daemon）
-            npx reply9842@next --rs cli      # 无界面
-            npx reply9842@next --rs server   # 服务端
-            ```
-          # 本仓库的 Rust 版是金丝雀，所有 tag 一律按 prerelease 发布；
-          # 标题与手工创建的 v0.2.0 / v0.2.1 保持一致。不加这两行时，
-          # action 会按正式版（isPrerelease: false）创建，标题默认取 tag 名。
-          # `name` 支持 ${{ }} 表达式，github.ref_name 即触发这次运行的 tag。
-          prerelease: true
-          name: 🤖 reply9842-rs ${{ github.ref_name }} (canary, darwin-arm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # build-windows：GNU 工具链 + 便携 MinGW。Windows runner 没有 MSVC 链接器，
+  # 也没有 MinGW；不装任何系统级组件。
+  # ---------------------------------------------------------------------------
+  build-windows:
+    needs: prepare
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect gh
+        id: gh
+        run: |
+          if (Get-Command gh -ErrorAction SilentlyContinue) {
+            "available=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "available=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Install Rust GNU toolchain
+        run: |
+          # 关键：不能只 `rustup target add x86_64-pc-windows-gnu`。cargo 还要
+          # 为 host 编译并**链接** build script / proc-macro；runner 默认
+          # host 是 msvc，而本机没有 link.exe。装一个 GNU host 工具链，
+          # 让 host 与 target 都走 MinGW。
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          cargo --version
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup target add --toolchain stable-x86_64-pc-windows-gnu x86_64-pc-windows-gnu
+          # 仅对本 workflow 的后续 step 生效，不改 runner 全局默认。
+          "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu" >> $env:GITHUB_ENV
+          rustup run stable-x86_64-pc-windows-gnu rustc -vV
+
+      - name: Download portable MinGW (winlibs, pinned)
+        env:
+          # 固定版本 + 固定 sha256。msvcrt 变体：Rust 的 windows-gnu target
+          # 目前仍按 MSVCRT 链接（不是 UCRT），混用会在链接/运行期出问题。
+          MINGW_URL: "https://github.com/brechtsanders/winlibs_mingw/releases/download/14.2.0posix-19.1.1-12.0.0-msvcrt-r2/winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64msvcrt-12.0.0-r2.zip"
+          MINGW_SHA256: "9ad9d80bc744b7d78d37e26ea680d09f1308b137b0c96c366c63af2e5c225e1e"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 关掉进度条：pwsh 的 Invoke-WebRequest 对 240MB 文件画进度会慢很多。
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'winlibs-mingw.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'mingw'
+
+          Write-Host "下载 $env:MINGW_URL"
+          Invoke-WebRequest -Uri $env:MINGW_URL -OutFile $zip
+
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          $expected = $env:MINGW_SHA256.ToLowerInvariant()
+          Write-Host "sha256: $actual"
+          if ($actual -ne $expected) {
+            throw "MinGW zip SHA256 不匹配：期望 $expected，实际 $actual"
+          }
+
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+
+          # zip 顶层目录名可能随版本变化（mingw64/ 等），直接找 gcc.exe。
+          $gcc = Get-ChildItem -Path $dest -Filter gcc.exe -Recurse |
+            Select-Object -First 1
+          if ($null -eq $gcc) { throw "解压后找不到 gcc.exe（$dest）" }
+          $bin = $gcc.Directory.FullName
+          Write-Host "MinGW bin: $bin"
+
+          # 后续 step 的 PATH 与交叉编译环境变量。
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "CC_x86_64_pc_windows_gnu=$bin\gcc.exe" >> $env:GITHUB_ENV
+          "CXX_x86_64_pc_windows_gnu=$bin\g++.exe" >> $env:GITHUB_ENV
+          "AR_x86_64_pc_windows_gnu=$bin\ar.exe" >> $env:GITHUB_ENV
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$bin\gcc.exe" >> $env:GITHUB_ENV
+
+          & "$bin\gcc.exe" --version | Select-Object -First 1
+          & "$bin\ar.exe" --version | Select-Object -First 1
+
+      - name: Build (windows-amd64)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Path dist | Out-Null
+
+          Write-Host "host: $(rustc -vV | Select-String '^host:')"
+          cargo build --release --target x86_64-pc-windows-gnu -p r9842-cli -p r9842-server
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 退出码 $LASTEXITCODE" }
+
+          Copy-Item target\x86_64-pc-windows-gnu\release\r9842.exe        dist\cli-windows-amd64.exe -Force
+          Copy-Item target\x86_64-pc-windows-gnu\release\r9842-server.exe dist\server-windows-amd64.exe -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Self-check windows binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('dist\cli-windows-amd64.exe', 'dist\server-windows-amd64.exe')) {
+            if (-not (Test-Path $f)) { throw "$f 缺失" }
+            $len = (Get-Item $f).Length
+            if ($len -lt 1MB) { throw "$f 只有 $len 字节（< 1MB）" }
+            # 静态层：PE 文件必须以 MZ 开头，防止把错误产物改名后混进来。
+            $head = [System.IO.File]::ReadAllBytes($f)[0..1]
+            if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
+              throw "$f 不是 PE/MZ 文件（头两字节 $($head -join ',')）"
+            }
+            Write-Host ("{0}: {1:N0} bytes, MZ ok" -f $f, $len)
+          }
+
+          $cliVersion = (& .\dist\cli-windows-amd64.exe --version 2>&1 | Out-String).Trim()
+          $cliCode = $LASTEXITCODE
+          Write-Host "cli --version (exit $cliCode): $cliVersion"
+          if ($cliCode -ne 0) { throw "cli --version 退出码 $cliCode" }
+          if ($cliVersion -notmatch '^r9842 ') {
+            throw "cli --version 输出缺少稳定前缀 'r9842 '：$cliVersion"
+          }
+
+          # server 的 --help 按 Go 风格约定退 2；退出码 2 是预期，不是失败。
+          $serverHelp = (& .\dist\server-windows-amd64.exe --help 2>&1 | Out-String)
+          $serverCode = $LASTEXITCODE
+          Write-Host "server --help (exit $serverCode):"
+          Write-Host $serverHelp
+          if ($serverCode -ne 0 -and $serverCode -ne 2) {
+            throw "server --help 退出码 $serverCode（只允许 0 或 2）"
+          }
+          if ($serverHelp -notmatch 'usage: r9842-server') {
+            throw "server --help 输出缺少稳定标识 'usage: r9842-server'"
+          }
+
+      - name: Assert dist contents
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @('cli-windows-amd64.exe', 'server-windows-amd64.exe')
+          foreach ($f in $expected) {
+            if (-not (Test-Path (Join-Path 'dist' $f))) { throw "dist\$f 缺失" }
+          }
+          $actual = (Get-ChildItem dist -File).Count
+          Write-Host "dist 文件数: $actual（期望 2）"
+          if ($actual -ne 2) {
+            throw "dist 里有多余文件，gh release upload 会把它们一起传上去"
+          }
+
+      - name: Upload to release (gh)
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && steps.gh.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -Path dist -File | ForEach-Object {
+            gh release upload $env:GITHUB_REF_NAME $_.FullName --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload 失败：$($_.Name)（退出码 $LASTEXITCODE）"
+            }
+          }
+
+      - name: Upload to release (action fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && steps.gh.outputs.available != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # finalize：从 draft Release 下载两个 build job 的产物，断言 7 个文件齐全，
+  # 生成 SHA256SUMS.txt 并上传，最后把 draft 转正。极轻，可跑托管 runner。
+  # ---------------------------------------------------------------------------
+  finalize:
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    needs: [build-darwin-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          gh release download "$GITHUB_REF_NAME" --dir dist --clobber
+          ls -la dist
+
+      - name: Assert all 7 artifacts
+        run: |
+          set -euo pipefail
+          cd dist
+          expected=(
+            cli-darwin-arm64
+            server-darwin-arm64
+            gui-darwin-arm64.zip
+            cli-linux-amd64
+            server-linux-amd64
+            cli-windows-amd64.exe
+            server-windows-amd64.exe
+          )
+          missing=()
+          for f in "${expected[@]}"; do
+            if [ ! -s "$f" ]; then
+              missing+=("$f")
+            fi
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            echo "::error::Release 缺少 ${#missing[@]} 个产物：${missing[*]}"
+            exit 1
+          fi
+          echo "7 个产物齐全"
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          # 显式列 7 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
+          # 不会把重跑时残留的其他文件算进来。格式 `<hash>  <name>`。
+          sha256sum \
+            cli-darwin-arm64 \
+            server-darwin-arm64 \
+            gui-darwin-arm64.zip \
+            cli-linux-amd64 \
+            server-linux-amd64 \
+            cli-windows-amd64.exe \
+            server-windows-amd64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if [ "$(wc -l < SHA256SUMS.txt)" -ne 7 ]; then
+            echo "::error::SHA256SUMS.txt 行数不是 7"
+            exit 1
+          fi
+
+      - name: Upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS.txt --clobber
+
+      - name: Publish release (draft → public)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "$GITHUB_REF_NAME" --draft=false
