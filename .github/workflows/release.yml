@@ -28,6 +28,10 @@ name: release
 #     `stable-x86_64-pc-windows-gnu` + winlibs 便携 MinGW，理由见
 #     build-windows 段注释），只有 GUI 需要 MSVC 原生打包。
 #     nsh 0.9.0 装在 %USERPROFILE%\.nsh（用户级，不需要管理员）。
+#     误调度导致的自愈不在本文件里：重跑 API 要求目标 run 已 completed，而
+#     run 内部的 job 执行时 run 必然是 in_progress（实测 403 `This workflow
+#     run cannot be retried`），且本文件也不能 `workflow_run` 监听自己。
+#     因此重试是独立文件 `.github/workflows/auto-retry-windows.yml`。
 #   - [self-hosted, Linux, X64]：Arch，无 Rust/zig，磁盘仅剩 3.8GB，**不用
 #     它构建**。linux 产物全在 macOS runner 上交叉编译。
 #   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。私有仓库
