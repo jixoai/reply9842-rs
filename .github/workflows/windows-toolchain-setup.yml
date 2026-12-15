@@ -3,7 +3,7 @@ name: windows-toolchain-setup
 # 运维用，**不参与发布**：只有在人工 workflow_dispatch 时才会运行。
 #
 # 背景：Windows self-hosted runner 池（标签 [self-hosted, Windows, X64]）。
-# 2026-12-15 探测（run 49511957126）时 win-bfs-01 是 rustc 1.93（msvc
+# 2026-12-15 探测（run 49511957126）时 Windows 构建机是 rustc 1.93（msvc
 # host）、无 MSVC 链接器、无 nsh。同一天首次执行本 workflow 时发现
 # BuildTools 14.44.35207 已在位（cl 19.44 / link 14.44，来源非本 workflow），
 # 因此安装步骤走的是幂等跳过分支；本 workflow 的实际贡献是**验证**：
@@ -82,10 +82,10 @@ permissions:
 
 jobs:
   windows-toolchain:
-    # 标签可钉：2026-12-15 发现 Windows 池里还有一台 win-ext-1（GAUBEEHONOR），
-    # 它没有 pwsh，且不属于本仓库的工具链目标机器。默认三标签会让 job 随机
-    # 落到它上面并立即失败（run 49568652761）。dispatch 时传
-    # runner_labels='["self-hosted","Windows","X64","win-bfs-01"]' 可精确指定。
+    # 标签可钉：Windows 池里还混有不具备 pwsh 的机器，它不属于本仓库的
+    # 工具链目标机器。默认三标签会让 job 随机落到它上面并立即失败
+    # （run 49568652761）。dispatch 时给 runner_labels 加一个只有构建机
+    # 具备的标签可精确指定（如 ["self-hosted","Windows","X64","<构建机标签>"]）。
     runs-on: ${{ fromJSON(inputs.runner_labels) }}
     timeout-minutes: 45
     defaults:
@@ -93,8 +93,8 @@ jobs:
         shell: pwsh
     steps:
       - name: Runner guard (must be a sanctioned Windows runner with pwsh)
-        # 用 cmd：这是 Windows 上唯一一定存在的 shell。win-ext-1 没有 pwsh，
-        # 一旦落到它上面，后续 shell: pwsh 的步骤全部报 "pwsh: command
+        # 用 cmd：这是 Windows 上唯一一定存在的 shell。池里有不具备 pwsh 的
+        # 机器，一旦落到它上面，后续 shell: pwsh 的步骤全部报 "pwsh: command
         # not found"；而且往不属于本仓库的机器上装系统组件是越界行为。
         shell: cmd
         # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的
@@ -104,7 +104,7 @@ jobs:
         run: |
           where pwsh >nul 2>nul
           if not errorlevel 1 goto has_pwsh
-          echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（本 job 只允许 win-bfs-01 / win-bfs-02）
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（需要具备 pwsh 的 Windows 构建机）
           echo --- pwsh candidate paths ---
           if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
           if exist "C:\Program Files\PowerShell\7-preview\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7-preview\pwsh.exe
@@ -119,8 +119,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           Write-Host "runner: $env:RUNNER_NAME"
-          if ($env:RUNNER_NAME -notin @('win-bfs-01', 'win-bfs-02')) {
-            Write-Host "::warning::$env:RUNNER_NAME 不是本仓库约定的 Windows 构建机（win-bfs-01 / win-bfs-02）；仅做只读探测，不安装任何东西"
+          # 按能力判断而非机器名：pwsh 可用 + VS Installer 的 vswhere 在位
+          # 才算本仓库可安装的 Windows 构建机；否则仅做只读探测、不安装。
+          $vswhereCap = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $hasPwsh = $null -ne (Get-Command pwsh -ErrorAction SilentlyContinue)
+          $hasVsInstaller = Test-Path $vswhereCap
+          if (-not ($hasPwsh -and $hasVsInstaller)) {
+            Write-Host "::warning::$env:RUNNER_NAME 缺少 pwsh 或 VS Installer/vswhere（pwsh=$hasPwsh, vswhere=$hasVsInstaller）；仅做只读探测，不安装任何东西"
             "SANCTIONED_RUNNER=false" >> $env:GITHUB_ENV
           } else {
             "SANCTIONED_RUNNER=true" >> $env:GITHUB_ENV
@@ -178,7 +183,7 @@ jobs:
           Write-Host "现有实例: '$already'；SDK 22621 组件: '$sdkAlready'（继续安装/补齐）"
 
           # 已有 VCTools 实例但缺 22621 SDK：走 modify，只为补那一个组件。
-          # （2026-12-15 实测 win-bfs-02：cl/link 可用、链接成功，但 vswhere
+          # （2026-12-15 实测构建机：cl/link 可用、链接成功，但 vswhere
           # 查不到 Windows11SDK.22621 —— 现有实例带的是别的 SDK 版本。）
           #
           # 不能用 Installer\setup.exe：它不支持 --wait（文档明说 --wait 只

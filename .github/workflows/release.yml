@@ -19,10 +19,11 @@ name: release
 #     PATH。负责 darwin 原生构建 + GUI 打包，并用 cargo-zigbuild + zig 交叉
 #     编译 linux-amd64。
 #   - [self-hosted, Windows, X64]：Windows 11 池。**池里不止构建机**：
-#     win-bfs-01 / win-bfs-02 有 pwsh，另有 win-ext-1 / win-ext-2 没有 pwsh
-#     （run 49568652761 / 49574766144 实测，落上去即报 "pwsh: command
-#     not found"），因此 Windows job 都带 cmd 版 runner guard 快速失败。
-#     2026-12-15 已在 bfs 机器装好 VS 2022 Build Tools（MSVC 14.44.35207 /
+#     具备 pwsh/MSVC/nsh 的构建机能跑完整构建；池里还混有不具备 pwsh 的
+#     Windows 机器（run 49568652761 / 49574766144 实测，落上去即报
+#     "pwsh: command not found"），因此 Windows job 都带 cmd 版 runner guard
+#     快速失败。
+#     2026-12-15 已在具备 pwsh/MSVC/nsh 的构建机装好 VS 2022 Build Tools（MSVC 14.44.35207 /
 #     cl 19.44.35222 / link 14.44.35222，见 windows-toolchain-setup.yml
 #     与 run 49572634127），但 cli/server 两个 .exe 仍走 GNU 方案（rustup
 #     `stable-x86_64-pc-windows-gnu` + winlibs 便携 MinGW，理由见
@@ -438,7 +439,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # Windows 池里混着没有 pwsh 的机器（win-ext-1 / win-ext-2，run
+      # Windows 池里还混有不具备 pwsh 的 Windows 机器（run
       # 49568652761 / 49574766144 实测：落上去第一步就报 "pwsh: command
       # not found"）。用 cmd（Windows 上一定存在的 shell）先判 pwsh，缺失
       # 立即指名失败，避免一个随机调度把整轮发布弄红。
@@ -451,7 +452,7 @@ jobs:
         run: |
           where pwsh >nul 2>nul
           if not errorlevel 1 goto has_pwsh
-          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要具备 pwsh 的 Windows 构建机）
           echo --- pwsh candidate paths ---
           if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
           if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
@@ -673,7 +674,7 @@ jobs:
         run: |
           where pwsh >nul 2>nul
           if not errorlevel 1 goto has_pwsh
-          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要具备 pwsh 的 Windows 构建机）
           echo --- pwsh candidate paths ---
           if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
           if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1

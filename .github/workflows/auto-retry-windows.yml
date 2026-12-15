@@ -1,7 +1,7 @@
 name: auto-retry-windows
 
-# Windows runner 池里混着没有 pwsh 的机器（win-ext-1 / win-ext-2，标签与
-# win-bfs-01 / win-bfs-02 完全相同：`self-hosted, Windows, X64`），任务可能
+# Windows runner 池里还混有不具备 pwsh 的机器（标签与具备 pwsh 的构建机完全
+# 相同：`self-hosted, Windows, X64`），任务可能
 # 随机落上去并被 runner guard 快速失败（run 49568652761 / 49574766144）。
 # 重试是廉价的自愈：只在「失败的 job 全是 Windows job，且它们失败的步骤
 # 就是那一步 runner guard」时，触发一次 `gh run rerun --failed`。
@@ -37,11 +37,11 @@ name: auto-retry-windows
 # 两个 job 各一次；49583898669 命中 0 次）。更干净的信源是 jobs API 里每个
 # job 的 `steps[].conclusion`（无需下载日志、不受回显干扰）：
 #
-#   build-windows     | concl=failure | runner=win-ext-2 | failed_steps=Runner guard (pwsh available)
-#   build-windows-gui | concl=failure | runner=win-bfs-01 | failed_steps=Package GUI (windows)
+#   build-windows     | concl=failure | runner=<无 pwsh 的机器> | failed_steps=Runner guard (pwsh available)
+#   build-windows-gui | concl=failure | runner=<构建机>         | failed_steps=Package GUI (windows)
 #
 # 注意后者：同一轮里 Windows-only 的失败也可能**不是**误调度（run 49582967194
-# 里 build-windows-gui 落在正常的 win-bfs-01 上，败在真正的打包步骤）。所以
+# 里 build-windows-gui 落在正常的构建机上，败在真正的打包步骤）。所以
 # 必须逐个失败 job 核对「失败步骤是否恰好就是 guard」，不能只看 job 名。
 #
 # ## 为什么是 self-hosted Linux / 不用外部 jq
