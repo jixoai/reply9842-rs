@@ -147,6 +147,34 @@ jobs:
           }
           Write-Host "现有实例: '$already'；SDK 22621 组件: '$sdkAlready'（继续安装/补齐）"
 
+          # 已有 VCTools 实例但缺 22621 SDK：走 modify，只为补那一个组件。
+          # （2026-12-15 实测 win-bfs-02：cl/link 可用、链接成功，但 vswhere
+          # 查不到 Windows11SDK.22621 —— 现有实例带的是别的 SDK 版本。）
+          if ($already -and -not $sdkAlready) {
+            $setup = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe'
+            if (-not (Test-Path $setup)) { throw "缺少 Visual Studio Installer：$setup" }
+            $modArgs = @(
+              'modify', '--installPath', $already,
+              '--quiet', '--wait', '--norestart', '--nocache',
+              '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.22621'
+            )
+            Write-Host "补装 SDK 22621：`"$setup`" $($modArgs -join ' ')"
+            $proc = Start-Process -FilePath $setup -ArgumentList $modArgs -Wait -PassThru -NoNewWindow
+            $code = $proc.ExitCode
+            Write-Host "setup.exe modify 退出码: $code"
+            if ($code -notin @(0, 3010)) {
+              $why = switch ($code) {
+                740 { '需要提权（UAC）：runner service 没有管理员令牌，本 job 不做绕过，需管理员手动执行一次上面的 modify 命令。' }
+                1603 { '致命错误（常见于权限不足）。需管理员手动执行一次上面的 modify 命令。' }
+                default { '见 %TEMP%\dd_setup_*.log。' }
+              }
+              Write-Host "::error::补装 Windows11SDK.22621 失败（退出码 $code）：$why"
+              exit 1
+            }
+            Write-Host "SDK 22621 补装完成（退出码 $code）"
+            exit 0
+          }
+
           $ProgressPreference = 'SilentlyContinue'
           $boot = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
           if (Test-Path $boot) { Remove-Item $boot -Force }
