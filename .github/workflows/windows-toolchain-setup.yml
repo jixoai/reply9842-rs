@@ -2,9 +2,12 @@ name: windows-toolchain-setup
 
 # 运维用，**不参与发布**：只有在人工 workflow_dispatch 时才会运行。
 #
-# 背景：Windows self-hosted runner（win-bfs-01 / win-bfs-02，标签
-# [self-hosted, Windows, X64]）初始状态是 rustc 1.93（msvc host）、无
-# MSVC 链接器、无 cl.exe/link.exe、无 nsh（探测 run 49511957126）。
+# 背景：Windows self-hosted runner 池（标签 [self-hosted, Windows, X64]）。
+# 2026-12-15 探测（run 49511957126）时 win-bfs-01 是 rustc 1.93（msvc
+# host）、无 MSVC 链接器、无 nsh。同一天首次执行本 workflow 时发现
+# BuildTools 14.44.35207 已在位（cl 19.44 / link 14.44，来源非本 workflow），
+# 因此安装步骤走的是幂等跳过分支；本 workflow 的实际贡献是**验证**：
+# msvc target 的 cargo 离线构建 + 产物执行，以及补装/记录缺失组件。
 # 发布流程的 windows 二进制此前靠 rustup 的 GNU 工具链 + winlibs 便携
 # MinGW 绕开；GUI 需要 nsh 的原生打包（其内部用 cargo 编译 native 模块），
 # 必须有 MSVC，所以这里一次性装系统级组件：
@@ -36,6 +39,19 @@ name: windows-toolchain-setup
 #     -f install_msvc=true -f install_nsh=true -f verify_msvc_link=true
 #
 # 可重复执行：已装好的组件会被检测并跳过；验证步骤总是跑（除非显式关闭）。
+#
+# 已知残留（需要管理员手动执行一次）：
+#   Windows11SDK.22621 组件缺失。vswhere 明确报告 MISSING，但链接用现有
+#   SDK 的 import libs 仍然成功（msvc 构建 + 运行都通过）。补装需要提权：
+#   vs_BuildTools.exe --quiet --wait --norestart --nocache
+#     --installPath "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+#     --channelId VisualStudio.17.Release
+#     --add Microsoft.VisualStudio.Component.Windows11SDK.22621
+#   以 runner 服务账户直接跑会得到 5002（= 提权失败，run 49575663792）；
+#   Installer\setup.exe 路线则退 87（它不支持 --wait，run 49573831132）。
+#   另有 rustc：rustup 的 stable 已由本 workflow 升到 1.100.1（nsh-core
+#   0.9.0 要求 >= 1.97），但 PATH 上还有一套独立安装的 1.93 排在前面，
+#   release 的 GUI job 已显式前置 rustup stable bin 解决。
 
 on:
   workflow_dispatch:
