@@ -695,6 +695,22 @@ jobs:
           if (-not (Test-Path $vcvars)) { throw "缺少 $vcvars" }
           "VCVARS=$vcvars" >> $env:GITHUB_ENV
 
+          # nsh package 会为 native 依赖（nsh-core 0.9.0）跑 cargo，要求
+          # rustc >= 1.97。这台机器 PATH 上前置的是独立安装的
+          # C:\Program Files\Rust stable MSVC 1.93，裸 `rustc` 是 1.93
+          # （run 49582967194 实测），所以必须显式改用 rustup 的 stable bin。
+          $stableRustc = (& rustup which rustc 2>&1 | Out-String).Trim()
+          if (-not (Test-Path $stableRustc)) { throw "rustup which rustc 失败：$stableRustc" }
+          $stableBin = Split-Path $stableRustc -Parent
+          $rustcVersion = (& "$stableBin\rustc.exe" --version | Out-String).Trim()
+          Write-Host "rustc (rustup stable): $rustcVersion"
+          if ($rustcVersion -notmatch 'rustc (\d+)\.(\d+)') { throw "rustc --version 输出异常：$rustcVersion" }
+          if (([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt 1097) {
+            throw "rustc $rustcVersion < 1.97（nsh-core 需要）；先跑 windows-toolchain-setup workflow"
+          }
+          $stableBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$stableBin;$env:PATH"
+
           $nshBin = Join-Path $env:USERPROFILE '.nsh\bin'
           $nshExe = Join-Path $nshBin 'nsh.exe'
           if (-not (Test-Path $nshExe)) {
@@ -705,6 +721,7 @@ jobs:
           $nshVersion = (& nsh --version 2>&1 | Out-String).Trim()
           Write-Host "nsh: $nshVersion ($nshExe)"
           if ($nshVersion -notmatch '^nsh ') { throw "nsh --version 输出异常：$nshVersion" }
+          Write-Host "rustc reaching nsh: $((& rustc --version | Out-String).Trim())"
           exit 0
 
       - name: Package GUI (windows)

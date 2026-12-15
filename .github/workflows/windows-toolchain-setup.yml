@@ -421,18 +421,41 @@ jobs:
             return $min -ge $Minor
           }
 
-          $before = (& rustc --version | Out-String).Trim()
-          Write-Host "before: $before"
-          if (Test-RustcAtLeast $before 1 97) {
-            Write-Host "rustc 已满足 nsh-core 的要求（>= 1.97），跳过升级"
-            exit 0
+          # 这台机器上有**两套** Rust：PATH 上前置的是独立安装
+          # C:\Program Files\Rust stable MSVC 1.93，rustup 的 stable 在
+          # ~/.rustup 下。`rustup update stable` 只更新后者，之后直接
+          # `rustc --version` 仍是 1.93（run 49584877241 实测）。
+          # 所以不能只看裸 rustc：定位 rustup 解析出的 stable bin 目录，
+          # 显式用它，并把该目录写进 GITHUB_PATH 供后续步骤（nsh package）
+          # 使用。
+          Write-Host "--- rustc resolution ---"
+          where.exe rustc 2>&1
+          where.exe cargo 2>&1
+          Write-Host "rustup which rustc: $((& rustup which rustc | Out-String).Trim())"
+
+          $before = (& rustup run stable rustc --version | Out-String).Trim()
+          Write-Host "before (rustup stable): $before"
+          if (-not (Test-RustcAtLeast $before 1 97)) {
+            rustup update stable --no-self-update
+          } else {
+            Write-Host "rustup stable 已满足 nsh-core 的要求（>= 1.97），跳过升级"
           }
-          rustup update stable --no-self-update
-          $after = (& rustc --version | Out-String).Trim()
-          Write-Host "after: $after"
+
+          $stableRustc = (& rustup which rustc | Out-String).Trim()
+          if (-not (Test-Path $stableRustc)) { throw "rustup which rustc 返回的路径不存在：$stableRustc" }
+          $stableBin = Split-Path $stableRustc -Parent
+          Write-Host "stable bin: $stableBin"
+          foreach ($exe in @('rustc.exe', 'cargo.exe')) {
+            if (-not (Test-Path (Join-Path $stableBin $exe))) { throw "$stableBin 缺 $exe" }
+          }
+          $after = (& "$stableBin\rustc.exe" --version | Out-String).Trim()
+          Write-Host "after (explicit): $after"
           if (-not (Test-RustcAtLeast $after 1 97)) {
-            throw "rustc 升级后仍低于 1.97：$after"
+            throw "rustup stable 升级后仍低于 1.97：$after"
           }
+          # 后续步骤优先用这份工具链；nsh package 会调 cargo，必须命中它。
+          $stableBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "RUSTUP_STABLE_BIN=$stableBin" >> $env:GITHUB_ENV
           exit 0
 
       - name: Install nsh (user-level)
