@@ -356,7 +356,7 @@ jobs:
             fi
           done
           actual="$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          echo "dist 文件数: $actual（期望 5）"
+          echo "dist 文件数: ${actual}（期望 5）"
           if [ "$actual" -ne 5 ]; then
             echo "::error::dist 里有多余文件，gh release upload dist/* 会把它们一起传上去"
             ls -la dist
@@ -458,7 +458,7 @@ jobs:
           $expected = $env:MINGW_SHA256.ToLowerInvariant()
           Write-Host "sha256: $actual"
           if ($actual -ne $expected) {
-            throw "MinGW zip SHA256 不匹配：期望 $expected，实际 $actual"
+            throw "MinGW zip SHA256 不匹配：期望 ${expected}，实际 ${actual}"
           }
 
           if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
@@ -468,7 +468,7 @@ jobs:
           # zip 顶层目录名可能随版本变化（mingw64/ 等），直接找 gcc.exe。
           $gcc = Get-ChildItem -Path $dest -Filter gcc.exe -Recurse |
             Select-Object -First 1
-          if ($null -eq $gcc) { throw "解压后找不到 gcc.exe（$dest）" }
+          if ($null -eq $gcc) { throw "解压后找不到 gcc.exe（${dest}）" }
           $bin = $gcc.Directory.FullName
           Write-Host "MinGW bin: $bin"
 
@@ -528,7 +528,7 @@ jobs:
           Write-Host "server --help (exit $serverCode):"
           Write-Host $serverHelp
           if ($serverCode -ne 0 -and $serverCode -ne 2) {
-            throw "server --help 退出码 $serverCode（只允许 0 或 2）"
+            throw "server --help 退出码 ${serverCode}（只允许 0 或 2）"
           }
           if ($serverHelp -notmatch 'usage: r9842-server') {
             throw "server --help 输出缺少稳定标识 'usage: r9842-server'"
@@ -542,7 +542,7 @@ jobs:
             if (-not (Test-Path (Join-Path 'dist' $f))) { throw "dist\$f 缺失" }
           }
           $actual = (Get-ChildItem dist -File).Count
-          Write-Host "dist 文件数: $actual（期望 2）"
+          Write-Host "dist 文件数: ${actual}（期望 2）"
           if ($actual -ne 2) {
             throw "dist 里有多余文件，gh release upload 会把它们一起传上去"
           }
@@ -556,7 +556,7 @@ jobs:
           Get-ChildItem -Path dist -File | ForEach-Object {
             gh release upload $env:GITHUB_REF_NAME $_.FullName --clobber
             if ($LASTEXITCODE -ne 0) {
-              throw "gh release upload 失败：$($_.Name)（退出码 $LASTEXITCODE）"
+              throw "gh release upload 失败：$($_.Name)（退出码 ${LASTEXITCODE}）"
             }
           }
 
