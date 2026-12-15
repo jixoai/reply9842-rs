@@ -411,22 +411,26 @@ jobs:
         if: inputs.install_rustc && env.SANCTIONED_RUNNER == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
+          # 版本比较用 (major, minor) 元组对 (1, 97)，不要拼成 1093 这种
+          # 数字再和 197 比 —— 第一次实现就是这么错的（run 49584358506 里
+          # 1.93 被判成 >= 1.97 并跳过升级）。
+          function Test-RustcAtLeast([string]$VersionText, [int]$Major, [int]$Minor) {
+            if ($VersionText -notmatch 'rustc (\d+)\.(\d+)') { return $false }
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+            if ($maj -ne $Major) { return $maj -gt $Major }
+            return $min -ge $Minor
+          }
+
           $before = (& rustc --version | Out-String).Trim()
           Write-Host "before: $before"
-          $needed = 197
-          # 版本号相对判断：不要写死成 1.97 —— stable 是滚动的，写死会在
-          # 下一次 stable 升级后过期。
-          if ($before -match 'rustc (\d+)\.(\d+)') {
-            $minor = [int]$Matches[1] * 1000 + [int]$Matches[2]
-            if ($minor -ge $needed) {
-              Write-Host "rustc 已满足 nsh-core 的要求（>= 1.97），跳过升级"
-              exit 0
-            }
+          if (Test-RustcAtLeast $before 1 97) {
+            Write-Host "rustc 已满足 nsh-core 的要求（>= 1.97），跳过升级"
+            exit 0
           }
           rustup update stable --no-self-update
           $after = (& rustc --version | Out-String).Trim()
           Write-Host "after: $after"
-          if ($after -notmatch 'rustc (\d+)\.(\d+)' -or ([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt $needed) {
+          if (-not (Test-RustcAtLeast $after 1 97)) {
             throw "rustc 升级后仍低于 1.97：$after"
           }
           exit 0
