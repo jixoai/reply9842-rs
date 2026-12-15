@@ -81,6 +81,12 @@ jobs:
           where pwsh >nul 2>nul
           if errorlevel 1 (
             echo ::error::runner %RUNNER_NAME% 没有 pwsh，拒绝执行（本 job 只允许 win-bfs-01 / win-bfs-02）
+            echo --- pwsh 候选位置 ---
+            if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
+            if exist "C:\Program Files\PowerShell\7-preview\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7-preview\pwsh.exe
+            if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
+            echo --- PATH ---
+            echo %PATH%
             exit /b 1
           )
           echo runner: %RUNNER_NAME%

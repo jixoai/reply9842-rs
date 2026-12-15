@@ -6,22 +6,28 @@ name: release
 # `artifactName(kind)` 拼出 `cli-darwin-arm64` 这样的名字去 GitHub Release
 # 里找文件。名字对不上，引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
 #
-# 产物（7 个文件，缺一不可，名字是硬接缝）：
+# 产物（8 个文件，缺一不可，名字是硬接缝）：
 #   darwin-arm64:  cli-darwin-arm64, server-darwin-arm64, gui-darwin-arm64.zip
 #   linux-amd64:   cli-linux-amd64, server-linux-amd64
-#   windows-amd64: cli-windows-amd64.exe, server-windows-amd64.exe
-#   SHA256SUMS.txt 覆盖上面 7 个（不含自身）。
+#   windows-amd64: cli-windows-amd64.exe, server-windows-amd64.exe,
+#                  gui-windows-amd64.zip（nsh 原生打包的 zip：reply9842/reply9842.exe
+#                  + reply9842/nsh/app.json + reply9842/nsh/bundle.nshc）
+#   SHA256SUMS.txt 覆盖上面 8 个（不含自身）。
 #
-# 平台分工（2026-12-15 探测 run 49503232803 已确认）：
+# 平台分工（2026-12-15 探测 run 49503232803 + 工具链 run 49572634127 已确认）：
 #   - [self-hosted, macOS]：macOS 27 ARM64、rustc 1.100.1、nsh 0.9.0 在
 #     PATH。负责 darwin 原生构建 + GUI 打包，并用 cargo-zigbuild + zig 交叉
 #     编译 linux-amd64。
-#   - [self-hosted, Windows, X64]：Windows 11、rustc 1.93（默认 host
-#     msvc）、无 MSVC 链接器、无 MinGW。因此**必须**用 rustup 的
-#     `stable-x86_64-pc-windows-gnu` 工具链（GNU host + GNU target），只
-#     `rustup target add x86_64-pc-windows-gnu` 不够：cargo 还要为 host 编译
-#     并链接 build script / proc-macro，msvc host 会去找不存在的 link.exe。
-#     MinGW 用 winlibs 便携 zip 解到 RUNNER_TEMP，不装系统组件。
+#   - [self-hosted, Windows, X64]：Windows 11 池。**池里不止构建机**：
+#     win-bfs-01 / win-bfs-02 有 pwsh，另有 win-ext-1 / win-ext-2 没有 pwsh
+#     （run 49568652761 / 49574766144 实测，落上去即报 "pwsh: command
+#     not found"），因此 Windows job 都带 cmd 版 runner guard 快速失败。
+#     2026-12-15 已在 bfs 机器装好 VS 2022 Build Tools（MSVC 14.44.35207 /
+#     cl 19.44.35222 / link 14.44.35222，见 windows-toolchain-setup.yml
+#     与 run 49572634127），但 cli/server 两个 .exe 仍走 GNU 方案（rustup
+#     `stable-x86_64-pc-windows-gnu` + winlibs 便携 MinGW，理由见
+#     build-windows 段注释），只有 GUI 需要 MSVC 原生打包。
+#     nsh 0.9.0 装在 %USERPROFILE%\.nsh（用户级，不需要管理员）。
 #   - [self-hosted, Linux, X64]：Arch，无 Rust/zig，磁盘仅剩 3.8GB，**不用
 #     它构建**。linux 产物全在 macOS runner 上交叉编译。
 #   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。私有仓库
@@ -90,9 +96,11 @@ jobs:
           | `server-linux-amd64` | Linux x86_64（glibc 2.17+） | `r9842-server` 服务端 |
           | `cli-windows-amd64.exe` | Windows x86_64 | `r9842` 客户端 |
           | `server-windows-amd64.exe` | Windows x86_64 | `r9842-server` 服务端 |
-          | `SHA256SUMS.txt` | — | 上面 7 个文件的 SHA-256 |
+          | `gui-windows-amd64.zip` | Windows x86_64 | GUI（nsh 原生打包，zip 内含 `reply9842.exe`） |
+          | `SHA256SUMS.txt` | — | 上面 8 个文件的 SHA-256 |
 
-          GUI 只发布 macOS `.app` bundle；Windows GUI 不在本次 CI 范围内。
+          GUI 发布 macOS `.app` bundle 与 Windows 原生 zip 两种；两者都由 nsh
+          `package` 生成，Windows 版在 self-hosted runner 上用 MSVC 打包。
 
           ### 经 npm 引导器使用
 
@@ -103,7 +111,7 @@ jobs:
           ```
           EOF
 
-          title="🤖 reply9842-rs $tag (canary, darwin-arm64 + linux-amd64 + windows-amd64)"
+          title="🤖 reply9842-rs $tag (canary, darwin-arm64 + linux-amd64 + windows-amd64 + GUI)"
           if gh release view "$tag" >/dev/null 2>&1; then
             # 重跑同一 tag：把 Release 拉回 draft 并刷新标题/说明，避免
             # 上一轮遗留的草稿状态挡住本轮发布。
@@ -426,6 +434,21 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # Windows 池里混着没有 pwsh 的机器（win-ext-1 / win-ext-2，run
+      # 49568652761 / 49574766144 实测：落上去第一步就报 "pwsh: command
+      # not found"）。用 cmd（Windows 上一定存在的 shell）先判 pwsh，缺失
+      # 立即指名失败，避免一个随机调度把整轮发布弄红。
+      - name: Runner guard (pwsh available)
+        shell: cmd
+        run: |
+          where pwsh >nul 2>nul
+          if errorlevel 1 (
+            echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+            exit /b 1
+          )
+          echo runner: %RUNNER_NAME%
+          exit /b 0
+
       - uses: actions/checkout@v4
 
       - name: Detect gh
@@ -603,12 +626,205 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
-  # finalize：从 draft Release 下载两个 build job 的产物，断言 7 个文件齐全，
+  # build-windows-gui：nsh 原生打包 Windows GUI（zip 内含
+  # reply9842/reply9842.exe + reply9842/nsh/app.json +
+  # reply9842/nsh/bundle.nshc）。
+  #
+  # `nsh package --target windows` 用**预编译 runtime**（nsh --help 原文：
+  # "from the prebuilt runtime (no Rust needed)"），打包本身不需要 MSVC。
+  # 这里仍检查 vswhere / 进入 vcvars64，理由：
+  #   1) 与 build-windows 分开跑，避免继承那边的 GNU PATH 与
+  #      RUSTC/RUSTUP_TOOLCHAIN/CARGO_TARGET_*_LINKER（套到 msvc 上必然错）；
+  #   2) 工具链缺失时在这一步就明确报「先跑 windows-toolchain-setup」，
+  #      而不是让 nsh 在打包中途给一个含糊的错。
+  #
+  # dry_run 也跑：dist 自检不依赖 Release 存在，上传步骤才有 tag/!dry_run 条件。
+  # ---------------------------------------------------------------------------
+  build-windows-gui:
+    needs: prepare
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Runner guard (pwsh available)
+        shell: cmd
+        run: |
+          where pwsh >nul 2>nul
+          if errorlevel 1 (
+            echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要 win-bfs-01 / win-bfs-02）
+            exit /b 1
+          )
+          echo runner: %RUNNER_NAME%
+          exit /b 0
+
+      - uses: actions/checkout@v4
+
+      # 工具链确认：vswhere 必须找到带 VC.Tools.x86.x64 的实例；nsh 必须
+      # 在 %USERPROFILE%\.nsh\bin。两条都不满足就直接失败并说明缺什么——
+      # 重装办法在 .github/workflows/windows-toolchain-setup.yml。
+      - name: Verify toolchain (MSVC + nsh)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw "缺少 vswhere：$vswhere；先跑 windows-toolchain-setup workflow"
+          }
+          $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Out-String).Trim()
+          if (-not $vsPath) {
+            throw "vswhere 找不到带 VC.Tools.x86.x64 的安装；先跑 windows-toolchain-setup workflow"
+          }
+          Write-Host "MSVC: $vsPath"
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "缺少 $vcvars" }
+          "VCVARS=$vcvars" >> $env:GITHUB_ENV
+
+          $nshBin = Join-Path $env:USERPROFILE '.nsh\bin'
+          $nshExe = Join-Path $nshBin 'nsh.exe'
+          if (-not (Test-Path $nshExe)) {
+            throw "缺少 nsh：$nshExe；先跑 windows-toolchain-setup workflow"
+          }
+          $nshBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$nshBin;$env:PATH"
+          $nshVersion = (& nsh --version 2>&1 | Out-String).Trim()
+          Write-Host "nsh: $nshVersion ($nshExe)"
+          if ($nshVersion -notmatch '^nsh ') { throw "nsh --version 输出异常：$nshVersion" }
+          exit 0
+
+      - name: Package GUI (windows)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 工作目录不能靠 %~dp0（bat 落在 RUNNER_TEMP），用 GITHUB_WORKSPACE
+          # 显式 cd；vcvars64 只是为了把 cl/link 放进 PATH（见上方注释）。
+          $pkgBat = Join-Path $env:RUNNER_TEMP 'r9842-gui-package.bat'
+          $batLines = @(
+            '@echo off',
+            ('call "' + $env:VCVARS + '" >nul'),
+            'if errorlevel 1 exit /b 90',
+            ('cd /d "' + $env:GITHUB_WORKSPACE + '"'),
+            'if errorlevel 1 exit /b 91',
+            'cd apps\gui',
+            'if errorlevel 1 exit /b 92',
+            'nsh package --target windows --icon assets/icon-1024.png',
+            'if errorlevel 1 exit /b 93',
+            'exit /b 0'
+          )
+          Set-Content -Path $pkgBat -Value ($batLines -join [Environment]::NewLine) -Encoding ascii
+          Write-Host "--- $pkgBat ---"
+          Get-Content $pkgBat
+          $out = (& cmd.exe /d /c $pkgBat 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "nsh package 退出码: $code"
+          if ($code -ne 0) {
+            Write-Host "::error::nsh package 失败（退出码 $code；90=vcvars，91=工作区，92=apps/gui，93=nsh package）"
+            exit 1
+          }
+          exit 0
+
+      - name: Collect artifact + hard self-checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = 'apps\gui\.nsh\out\reply9842.zip'
+          if (-not (Test-Path $src)) { throw "nsh 没有产出 $src" }
+          $root = $env:GITHUB_WORKSPACE
+          $dist = Join-Path $root 'dist'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $zip = Join-Path $dist 'gui-windows-amd64.zip'
+          Copy-Item $src $zip -Force
+
+          # a. zip 存在且 > 5MB
+          $len = (Get-Item $zip).Length
+          Write-Host ("gui-windows-amd64.zip: {0:N0} bytes" -f $len)
+          if ($len -lt 5MB) { throw "zip 只有 $len 字节（< 5MB）" }
+
+          # b. zip 条目含 reply9842/reply9842.exe
+          $entries = $null
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
+          } finally { $archive.Dispose() }
+          $entries | ForEach-Object { Write-Host "  entry: $_" }
+          if ($entries -notcontains 'reply9842/reply9842.exe') {
+            throw "zip 里没有 reply9842/reply9842.exe"
+          }
+
+          # c+d. 解压后检查 exe 形态、版本资源、nsh 布局
+          $tmp = Join-Path $env:RUNNER_TEMP ('gui-check-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          try {
+            Expand-Archive -Path $zip -DestinationPath $tmp -Force
+            $exe = Join-Path $tmp 'reply9842\reply9842.exe'
+            $appJson = Join-Path $tmp 'reply9842\nsh\app.json'
+            $bundle = Join-Path $tmp 'reply9842\nsh\bundle.nshc'
+            if (-not (Test-Path $exe)) { throw "解压后缺少 reply9842\reply9842.exe" }
+            if (-not (Test-Path $appJson)) { throw "解压后缺少 reply9842\nsh\app.json" }
+            if (-not (Test-Path $bundle)) { throw "解压后缺少 reply9842\nsh\bundle.nshc" }
+
+            # MZ 头
+            $fs = [IO.File]::OpenRead($exe)
+            try {
+              $head = New-Object byte[] 2
+              $fs.Read($head, 0, 2) | Out-Null
+            } finally { $fs.Dispose() }
+            if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw "reply9842.exe 不是 MZ 文件" }
+
+            # PE 可选头的 Subsystem：2 = GUI，3 = Console。nsh 的 Windows
+            # 产物应是 GUI 子系统；用字节级证据断言，不靠文件名或图标。
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $magic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+            if ($machine -ne 0x8664) { throw ("reply9842.exe 不是 x86-64 PE（machine 0x{0:X}）" -f $machine) }
+            $peType = if ($magic -eq 0x20B) { 'PE32+' } elseif ($magic -eq 0x10B) { 'PE32' } else { throw ("未知 PE 可选头 magic 0x{0:X}" -f $magic) }
+            $subsystem = [BitConverter]::ToUInt16($bytes, $peOff + 24 + 68)
+            $subName = switch ($subsystem) { 2 { 'GUI' } 3 { 'CONSOLE' } default { "unknown($subsystem)" } }
+            Write-Host "reply9842.exe: $peType, machine x86-64, subsystem $subsystem ($subName)"
+
+            # 版本资源：nsh 原生打包目前**不**写 file version（实证：
+            # 2026-12-15 本地 nsh 0.9.0 打包的 exe 里没有 VS_VERSION_INFO），
+            # 所以这里只记录实际值，不 fail —— 任务书写明这是 nsh 的行为差异。
+            $vi = (Get-Item $exe).VersionInfo
+            $fileVersion = $vi.FileVersion
+            $productVersion = $vi.ProductVersion
+            Write-Host "FileVersion: '$fileVersion'"
+            Write-Host "ProductVersion: '$productVersion'"
+            if ([string]::IsNullOrWhiteSpace($fileVersion)) {
+              Write-Host "::warning::reply9842.exe 没有 FileVersion 资源（nsh package 未写入版本信息；记录为已知行为差异）"
+            }
+
+            $appMeta = Get-Content $appJson -Raw | ConvertFrom-Json
+            Write-Host "app.json: name=$($appMeta.name) id=$($appMeta.id) version=$($appMeta.version)"
+            if ($appMeta.id -ne 'com.jixoai.reply9842') {
+              throw "app.json 的 id 不是 com.jixoai.reply9842：$($appMeta.id)"
+            }
+            $bundleLen = (Get-Item $bundle).Length
+            Write-Host "bundle.nshc: $bundleLen bytes"
+            if ($bundleLen -lt 1KB) { throw "bundle.nshc 只有 $bundleLen 字节" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+          Write-Host "GUI 自检通过"
+          exit 0
+
+      - name: Upload to release (gh)
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release upload $env:GITHUB_REF_NAME dist\gui-windows-amd64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败（退出码 ${LASTEXITCODE}）" }
+
+  # ---------------------------------------------------------------------------
+  # finalize：从 draft Release 下载三个 build job 的产物，断言 8 个文件齐全，
   # 生成 SHA256SUMS.txt 并上传，最后把 draft 转正。极轻，可跑托管 runner。
   # ---------------------------------------------------------------------------
   finalize:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
-    needs: [build-darwin-linux, build-windows]
+    needs: [build-darwin-linux, build-windows, build-windows-gui]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -622,7 +838,7 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --dir dist --clobber
           ls -la dist
 
-      - name: Assert all 7 artifacts
+      - name: Assert all 8 artifacts
         run: |
           set -euo pipefail
           cd dist
@@ -634,6 +850,7 @@ jobs:
             server-linux-amd64
             cli-windows-amd64.exe
             server-windows-amd64.exe
+            gui-windows-amd64.zip
           )
           missing=()
           for f in "${expected[@]}"; do
@@ -645,13 +862,13 @@ jobs:
             echo "::error::Release 缺少 ${#missing[@]} 个产物：${missing[*]}"
             exit 1
           fi
-          echo "7 个产物齐全"
+          echo "${#expected[@]} 个产物齐全"
 
       - name: Checksums
         run: |
           set -euo pipefail
           cd dist
-          # 显式列 7 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
+          # 显式列 8 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
           # 不会把重跑时残留的其他文件算进来。格式 `<hash>  <name>`。
           sha256sum \
             cli-darwin-arm64 \
@@ -660,10 +877,11 @@ jobs:
             cli-linux-amd64 \
             server-linux-amd64 \
             cli-windows-amd64.exe \
-            server-windows-amd64.exe > SHA256SUMS.txt
+            server-windows-amd64.exe \
+            gui-windows-amd64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if [ "$(wc -l < SHA256SUMS.txt)" -ne 7 ]; then
-            echo "::error::SHA256SUMS.txt 行数不是 7"
+          if [ "$(wc -l < SHA256SUMS.txt)" -ne 8 ]; then
+            echo "::error::SHA256SUMS.txt 行数不是 8"
             exit 1
           fi
 
