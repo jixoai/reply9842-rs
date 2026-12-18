@@ -43,6 +43,7 @@ import {
   activeRouteLine,
   pairText,
   probeLine,
+  probeHint,
   probeNoteFullText,
   rateLabel,
   routeMixChips,
@@ -137,6 +138,21 @@ type Route = {
   /// stated fact rather than a silence.
   disabledWhy?: string;
 };
+
+/// The fields a 测试连接 actually dials.
+///
+/// Editing any of them makes a stored probe result describe values that are
+/// no longer in the draft; `enabled` is deliberately absent because a probe
+/// ignores it (a switched-off route is still dialable). The list lives next
+/// to `Route` so a new dial-affecting field is added where it is read.
+const DIAL_FIELDS: readonly (keyof Route)[] = [
+  "id",
+  "kind",
+  "server",
+  "serverName",
+  "proxy",
+  "insecure",
+];
 
 /// The routes the kernel starts with, as **configuration the user can edit**.
 ///
@@ -2508,6 +2524,12 @@ function RouteRow(props: {
   probe: () => ProbeState;
   onDelete: () => void;
 }) {
+  // The long explanation a proxy-path failure carries is folded away: the
+  // row's note must stay one line (#23), but the advice ("check a direct dial
+  // first; put an IP-CIDR rule ahead of MATCH") is the part a user needs to
+  // fix the route. Closed by default so a failure does not push the fields
+  // around, and opened by the one who asked "why".
+  const showHint = signal(false);
   return (
     <View
       testID={`route-${props.route().id}`}
@@ -2685,6 +2707,41 @@ function RouteRow(props: {
       >
         {probeLine(props.probe())}
       </Text>
+      {/* The explanation the row cannot hold. `probeHint` is the kernel's
+          second paragraph — the possible causes and the order to verify them
+          — and it is rendered only when the kernel wrote one. Before this it
+          reached only screen readers, so the one actionable part of a proxy
+          failure was invisible to the person pressing 测试连接. */}
+      {probeHint(props.probe()) ? (
+        <View style={{ paddingBottom: 2 }}>
+          <View
+            role="button"
+            testID={`probe-hint-${props.index()}`}
+            accessibilityLabel="测试连接失败的排查建议"
+            accessibilityState={{ expanded: showHint() }}
+            class="flex-row items-center"
+            style={{ paddingVertical: 3, gap: 4 }}
+            hoverStyle={{ backgroundColor: token("hover") }}
+            onPress={() => showHint.set(!showHint())}
+          >
+            <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
+              {showHint() ? "▾" : "▸"}
+            </Text>
+            <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+              怎么排查
+            </Text>
+          </View>
+          <If when={showHint()}>
+            <Text
+              testID={`probe-hint-body-${props.index()}`}
+              class="text-muted-foreground"
+              style={{ fontSize: 10.5, lineHeight: 15, paddingLeft: 10 }}
+            >
+              {probeHint(props.probe())}
+            </Text>
+          </If>
+        </View>
+      ) : null}
       {props.route().disabledWhy ? (
         <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
           未启用：{props.route().disabledWhy}
@@ -2881,8 +2938,35 @@ function SettingsPane(props: {
 
   /// The draft's routes, replaced immutably so a signal's equality check sees
   /// a change. Every edit goes through here: one write path, one shape.
+  ///
+  /// Two pieces of state are derived from a route's fields, and an edit must
+  /// not leave either describing the values that are no longer there:
+  ///
+  ///  * `disabledWhy` is the **default** row's reason for shipping switched
+  ///    off. Once the user enables the row the sentence is false — the
+  ///    screenshot case was a green switch above 「未启用：…」 — so enabling
+  ///    drops it. Re-disabling later has no replacement sentence; the label
+  ///    would be a guess, and 已停用 already says the state.
+  ///  * a probe result describes the fields it dialled. Editing the kind,
+  ///    server, SNI, proxy or verification leaves the old result on screen
+  ///    as if it were about the new values, which is the same misattribution
+  ///    #22/#23 fixed in the kernel, one layer up. Only `enabled` is exempt:
+  ///    it does not change what a probe dials.
   function edit(index: number, patch: Partial<Route>): void {
-    draftRoutes.set(draftRoutes().map((route, at) => (at === index ? { ...route, ...patch } : route)));
+    const routes = draftRoutes();
+    const before = routes[index];
+    if (!before) return;
+    const withDefaults =
+      patch.enabled === true ? { ...patch, disabledWhy: undefined } : patch;
+    draftRoutes.set(
+      routes.map((route, at) => (at === index ? { ...route, ...withDefaults } : route)),
+    );
+    if (DIAL_FIELDS.some((field) => field in patch)) {
+      const next = { ...probes() };
+      delete next[before.id];
+      if (patch.id !== undefined) delete next[patch.id];
+      probes.set(next);
+    }
   }
 
   /// Runs one 测试连接 for `route`, as the Go `testEditingRoute` does: the

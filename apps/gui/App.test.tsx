@@ -31,6 +31,7 @@ import {
   peakVolumeBucket,
   perMinute,
   probeLine,
+  probeHint,
   probeNoteFullText,
   plotFrame,
   plotY,
@@ -2406,6 +2407,37 @@ test("probeLine states a dial's three outcomes in the Go panel's words", () => {
   ).toBe("通了 · h2 · 握手 120 ms · 往返 40 ms · tcp");
 });
 
+/// `probeHint` is the second paragraph of the kernel's message and nothing
+/// else: the part the one-line note cannot hold (#22/#23).
+///
+/// The first paragraph is the observation and already printed by
+/// `probeLine`. Before this the explanation travelled only in the row's
+/// accessible description, so the actionable advice (check a direct dial
+/// first; put an `IP-CIDR,…/32,DIRECT` rule ahead of `MATCH`) was invisible
+/// on screen. A direct failure has no second paragraph and must not grow an
+/// empty block.
+test("probeHint returns only the explanation a failed probe carries", () => {
+  const twoParagraphs = `${PROXY_TUNNEL_ERR}\n${PROXY_TUNNEL_HINT}`;
+  expect(probeHint({ phase: "failed", message: twoParagraphs })).toBe(PROXY_TUNNEL_HINT);
+  // A Windows newline is folded the same way the note's first paragraph is.
+  expect(probeHint({ phase: "failed", message: "a\r\nb" })).toBe("b");
+  // One paragraph: the kernel wrote no explanation, so there is no block.
+  expect(probeHint({ phase: "failed", message: "tls handshake eof" })).toBe("");
+  // Non-failure states never have one, even if a stray message is present.
+  expect(probeHint({ phase: "testing" })).toBe("");
+  expect(probeHint({ phase: "idle" })).toBe("");
+  expect(
+    probeHint({
+      phase: "ok",
+      protocol: "reply9842/3",
+      handshakeMs: 1,
+      rttMs: 1,
+      transport: "tcp",
+      dcz2: false,
+    }),
+  ).toBe("");
+});
+
 /// `SessionError::ProxyTunnel`'s `Display` is `message\nhint`, and 测试连接 has
 /// one line's worth of height (#23).
 ///
@@ -2505,6 +2537,9 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
     // or more lines; the clamp keeps it at one.
     expect(layout.height).toBeLessThanOrEqual(15);
   }
+  // A one-paragraph failure has no explanation to fold away: the 怎么排查
+  // trigger exists only when `probeHint` has text.
+  expect(app.shows("id:probe-hint-0")).toBe(false);
 });
 
 /// A 测试连接 press runs on the **draft's** fields and its outcome is the
@@ -2540,6 +2575,63 @@ test("测试连接 dials the draft's fields and shows the kernel's answer", asyn
   // never applies an edit.
   expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:1");
   expect(app.texts().join("\n")).toContain("有改动尚未生效");
+});
+
+/// A probe result describes the fields that were dialled, so editing a
+/// dial-affecting field must drop it (#22/#23, one layer above the kernel).
+///
+/// The screenshot case: a red 测试连接 line stayed under a row whose server
+/// (or proxy) the user had just changed, so the old failure read as a verdict
+/// on the new values. Only `enabled` is exempt — a probe ignores it, which is
+/// why a switched-off route is still testable.
+test("editing a dial-affecting field drops the old probe result", async () => {
+  const app = await openSettings();
+  // The failure note is the only probe line with the `失败：` marker; the
+  // disabled rows' reasons say 握手必失败 without it, so the count is a
+  // scoped reading of this row's note.
+  const failures = (): string[] => app.texts().filter((text) => text.includes("失败："));
+  expect(failures()).toEqual([]);
+
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:1");
+  await app.press("id:probe-route-0");
+  await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
+    timeout: 10_000,
+  });
+  expect(failures().length).toBe(1);
+
+  // `enabled` does not change what a probe dials: the result stays.
+  await app.press("id:switch-route-0-enabled");
+  expect(failures().length).toBe(1);
+
+  // The server does: the note goes back to the next action, so a stale
+  // failure cannot pose as the new configuration's verdict.
+  await app.type("id:field-route-0-server", "0");
+  expect(failures()).toEqual([]);
+});
+
+/// Enabling a route that ships disabled retires its 「未启用：…」 sentence.
+///
+/// The default rows carry a `disabledWhy` explaining why this app does not
+/// dial them out of the box. That sentence is about the *switch*, so a user
+/// who turns it on must not read a green switch above 「未启用：…」 — the
+/// screenshot showed exactly that contradiction, and it is a lie about the
+/// state the user just set.
+test("enabling a default-disabled route drops its disabledWhy sentence", async () => {
+  const app = await openSettings();
+  const clash = "未启用：经本机 HTTP 代理连同一台服务器";
+  expect(app.texts().join("\n")).toContain(clash);
+
+  // Route 2 is the shipped Clash row: enabled: false, with a reason.
+  await app.press("id:switch-route-2-enabled");
+  const screen = app.texts().join("\n");
+  // Only the enabled row's sentence is retired: the Go row is still off and
+  // keeps its own reason, which is the proof this is per-route, not a switch
+  // that hides every explanation.
+  expect(screen).not.toContain(clash);
+  expect(screen).toContain("未启用：Go 服务端只支持 reply9842/1、/2");
+  // The field still holds the shipped proxy: enabling is the only edit.
+  expect(app.value("id:field-route-2-proxy")).toBe("http://127.0.0.1:17890");
 });
 
 /// 测试连接 against the **working** shipped route reports one measured
@@ -2855,6 +2947,11 @@ const PROXY_SOCKS5_ERR =
 const PROXY_TUNNEL_ERR =
   "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
   "followed (TLS handshake timed out after 5s)";
+const PROXY_TUNNEL_HINT =
+  "CONNECT 200 only says the proxy accepted the request; it does not prove " +
+  "the flow reached the target. Check in this order: (1) dial the same " +
+  "target with a direct route; (2) put `IP-CIDR,118.26.39.57/32,DIRECT` " +
+  "ahead of `MATCH`; (3) try another node.";
 const PROXY_CONNECT_TIMEOUT_ERR =
   "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
   "did not complete within 10s (the proxy never answered the CONNECT " +

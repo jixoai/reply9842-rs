@@ -2073,6 +2073,24 @@ export function probeNoteFullText(state: ProbeState): string {
   return state.phase === "failed" ? state.message : probeLine(state);
 }
 
+/// The long explanation behind a failed probe, for the collapsible block
+/// under the one-line note (#22/#23).
+///
+/// `SessionError::ProxyTunnel`'s `Display` is `{message}\n{hint}`: the
+/// observation fits the row, and the hint is the part that says what to check
+/// and in what order. Before this the hint existed only in the row's
+/// accessible description, so a sighted user saw a truncated sentence and
+/// never the one piece of advice that makes a proxy failure actionable.
+///
+/// Returns `""` for a one-paragraph message — a direct dial failure, a
+/// success, or the idle/testing states — so the block is rendered only when
+/// the kernel actually wrote an explanation.
+export function probeHint(state: ProbeState): string {
+  if (state.phase !== "failed") return "";
+  const cut = state.message.search(/\r\n|\r|\n/);
+  return cut === -1 ? "" : state.message.slice(cut).trim();
+}
+
 /// Whether the protocol the peer negotiated is a reply9842 tunnel.
 ///
 /// A TLS handshake that completed with a **different** ALPN is a real
