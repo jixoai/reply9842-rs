@@ -137,7 +137,11 @@ jobs:
     runs-on: [self-hosted, macOS]
     timeout-minutes: 90
     steps:
+      # apps/gui/vendor/nsh-solid-glass 是 GUI 的主题/组件来源（git submodule）。
+      # 不拉子模块时 barrel 解析不到，`nsh package` 会直接失败。
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Detect gh
         id: gh
@@ -702,7 +706,10 @@ jobs:
           echo runner: %RUNNER_NAME%
           exit /b 0
 
+      # GUI 构建需要 apps/gui/vendor/nsh-solid-glass（git submodule）。
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # 工具链确认：vswhere 必须找到带 VC.Tools.x86.x64 的实例；nsh 必须
       # 在 %USERPROFILE%\.nsh\bin。两条都不满足就直接失败并说明缺什么——
