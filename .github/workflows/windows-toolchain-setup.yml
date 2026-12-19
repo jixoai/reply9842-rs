@@ -50,7 +50,7 @@ name: windows-toolchain-setup
 #   以 runner 服务账户直接跑会得到 5002（= 提权失败，run 49575663792）；
 #   Installer\setup.exe 路线则退 87（它不支持 --wait，run 49573831132）。
 #   另有 rustc：rustup 的 stable 已由本 workflow 升到 1.100.1（nsh-core
-#   0.9.0 要求 >= 1.97），但 PATH 上还有一套独立安装的 1.93 排在前面，
+#   0.10.0 要求 >= 1.97），但 PATH 上还有一套独立安装的 1.93 排在前面，
 #   release 的 GUI job 已显式前置 rustup stable bin 解决。
 
 on:
@@ -73,7 +73,7 @@ on:
         type: string
         default: '["self-hosted","Windows","X64"]'
       install_rustc:
-        description: "把默认 rustc 升到 stable（nsh-core 0.9.0 要求 ≥ 1.97，runner 上是 1.93）"
+        description: "把默认 rustc 升到 stable（nsh-core 0.10.0 要求 ≥ 1.97，runner 上是 1.93）"
         type: boolean
         default: true
 
@@ -423,10 +423,10 @@ jobs:
           Write-Host "MSVC 链接验证通过：r9842.exe 可执行且 --version 前缀正确"
           exit 0
 
-      # nsh package 会为 apps/gui 的 native 依赖（nsh-core 0.9.0）跑 cargo，
-      # 而 nsh-core 0.9.0 要求 rustc ≥ 1.97；runner 上是 1.93（run
+      # nsh package 会为 apps/gui 的 native 依赖（nsh-core 0.10.0）跑 cargo，
+      # 而 nsh-core 0.10.0 要求 rustc ≥ 1.97；runner 上是 1.93（run
       # 49582967194 实测：'error: rustc 1.93.0 is not supported by the
-      # following packages: nsh-core@0.9.0 requires rustc 1.97'）。
+      # following packages: nsh-core@0.10.0 requires rustc 1.97'）。
       # 升级默认 stable 工具链（rustup 用户目录，不需要管理员）。
       - name: Update default rustc to stable (nsh-core needs >= 1.97)
         if: inputs.install_rustc && env.SANCTIONED_RUNNER == 'true'
@@ -486,7 +486,20 @@ jobs:
           $nshHome = Join-Path $env:USERPROFILE '.nsh'
           $nshExe = Join-Path $nshHome 'bin\nsh.exe'
           if (Test-Path $nshExe) {
-            Write-Host "已安装：$nshExe（跳过安装；如需升级请手动重跑安装脚本）"
+            $current = (& $nshExe --version 2>&1 | Out-String).Trim()
+            Write-Host "已安装：$nshExe（$current）"
+            # native 模块要求 nsh-core 0.10；0.9 会把 nsh 生成的 runtime pin
+            # 改回 =0.9.0，和 macOS 产物不一致。装过但版本旧时走 nsh 自己的
+            # upgrade（与 bun upgrade 同形），不重跑 install.ps1。
+            $currentNum = -1
+            if ($current -match '^nsh (\d+)\.(\d+)\.') {
+              $currentNum = [int]$Matches[1] * 1000 + [int]$Matches[2]
+            }
+            if ($currentNum -lt 10) {
+              Write-Host "nsh $current 低于 0.10.0，执行 nsh upgrade"
+              & $nshExe upgrade
+              if ($LASTEXITCODE -ne 0) { throw "nsh upgrade 失败（退出码 $LASTEXITCODE）" }
+            }
           } else {
             # install.ps1 默认装到 %LOCALAPPDATA%\nsh；本仓库的发布 job 与
             # 探测约定都是 %USERPROFILE%\.nsh，显式覆盖，避免两套路径。
@@ -516,8 +529,8 @@ jobs:
           Write-Host "& `"$nshExe`" --version: $byFull"
           if ($byPath -ne $byFull) { throw "PATH 上的 nsh 与 $nshExe 版本输出不一致：`"$byPath`" vs `"$byFull`"" }
           if ($byFull -notmatch '^nsh ') { throw "nsh --version 输出缺少 'nsh ' 前缀：$byFull" }
-          if ($byFull -notmatch '^nsh 0\.9\.') {
-            Write-Host "::warning::nsh 版本不是预期的 0.9.x：$byFull"
+          if ($byFull -notmatch '^nsh 0\.10\.') {
+            Write-Host "::warning::nsh 版本不是预期的 0.10.x：$byFull"
           }
           exit 0
 

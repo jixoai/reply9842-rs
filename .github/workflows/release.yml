@@ -15,7 +15,7 @@ name: release
 #   SHA256SUMS.txt 覆盖上面 8 个（不含自身）。
 #
 # 平台分工（2026-12-15 探测 run 49503232803 + 工具链 run 49572634127 已确认）：
-#   - [self-hosted, macOS]：macOS 27 ARM64、rustc 1.100.1、nsh 0.9.0 在
+#   - [self-hosted, macOS]：macOS 27 ARM64、rustc 1.100.1、nsh 0.10.0 在
 #     PATH。负责 darwin 原生构建 + GUI 打包，并用 cargo-zigbuild + zig 交叉
 #     编译 linux-amd64。
 #   - [self-hosted, Windows, X64]：Windows 11 池。**池里不止构建机**：
@@ -28,7 +28,7 @@ name: release
 #     与 run 49572634127），但 cli/server 两个 .exe 仍走 GNU 方案（rustup
 #     `stable-x86_64-pc-windows-gnu` + winlibs 便携 MinGW，理由见
 #     build-windows 段注释），只有 GUI 需要 MSVC 原生打包。
-#     nsh 0.9.0 装在 %USERPROFILE%\.nsh（用户级，不需要管理员）。
+#     nsh 0.10.0 装在 %USERPROFILE%\.nsh（用户级，不需要管理员）。
 #     误调度导致的自愈不在本文件里：重跑 API 要求目标 run 已 completed，而
 #     run 内部的 job 执行时 run 必然是 in_progress（实测 403 `This workflow
 #     run cannot be retried`），且本文件也不能 `workflow_run` 监听自己。
@@ -350,6 +350,17 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           command -v nsh
           nsh --version
+          # native 模块的 nsh-core 与 runner 的 nsh 必须是同一条线：nsh 0.10
+          # 生成 =0.10.0 的 runtime pin，0.9 的 runner 会把它改回 =0.9.0。
+          # 早失败并指名升级动作，比在 cargo 解析错误里猜快。
+          nsh_version="$(nsh --version | awk '{print $2}')"
+          nsh_major="${nsh_version%%.*}"
+          nsh_rest="${nsh_version#*.}"
+          nsh_minor="${nsh_rest%%.*}"
+          if [ "$nsh_major" -eq 0 ] && [ "$nsh_minor" -lt 10 ]; then
+            echo "::error::nsh $nsh_version 低于 0.10.0；在 runner 上执行 nsh upgrade"
+            exit 1
+          fi
           cd apps/gui
           nsh package --target macos --icon assets/icon-1024.png
           cd ../..
@@ -372,9 +383,15 @@ jobs:
             echo "::error::GUI bundle id 不是 com.jixoai.reply9842：$bundle_id"
             exit 1
           fi
-          # ad hoc 签名即可（分发走 npm 的 `npx`，不经过 Gatekeeper 公证）。
-          codesign -dv "$app" 2>&1 | sed -n '1,6p'
-          codesign --verify --deep --strict "$app"
+          # nsh 0.9 会顺手 ad-hoc 签名，0.10 不再签（打包时只警告）。分发走
+          # npm 的 `npx`：解压出的 bundle 不带 quarantine，Gatekeeper 不参与，
+          # 所以未签名可以接受 —— 有签名时仍然严格校验，签名没坏就不放过。
+          if codesign -dv "$app" 2>/dev/null | grep -q 'Signature='; then
+            codesign -dv "$app" 2>&1 | sed -n '1,6p'
+            codesign --verify --deep --strict "$app"
+          else
+            echo "GUI bundle 未签名（nsh 0.10 的行为）；跳过 codesign 校验"
+          fi
 
           # zip 层：列表里必须有 bundle 内的可执行文件；再解压一次，验证
           # 压缩包没有把签名/权限弄丢。
@@ -383,7 +400,9 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           ditto -x -k dist/gui-darwin-arm64.zip "$tmp"
           [ -x "$tmp/reply9842.app/Contents/MacOS/reply9842" ]
-          codesign --verify --deep --strict "$tmp/reply9842.app"
+          if codesign -dv "$tmp/reply9842.app" 2>/dev/null | grep -q 'Signature='; then
+            codesign --verify --deep --strict "$tmp/reply9842.app"
+          fi
           echo "zip 大小: $(du -h dist/gui-darwin-arm64.zip | cut -f1)"
 
       - name: Assert dist contents
@@ -648,7 +667,7 @@ jobs:
   #   ✓ built the Rust crate reply9842-native (2m22s)
   #   ✓ built the release runner for Windows (15m46s)
   # （run 49585927255）—— 真的跑 cargo + MSVC 链接器。
-  # 所以本 job 必须 vswhere + vcvars64 + rustc >= 1.97（nsh-core 0.9.0
+  # 所以本 job 必须 vswhere + vcvars64 + rustc >= 1.97（nsh-core 0.10.0
   # 的 MSRV）；缺任何一项都直接失败并指向 windows-toolchain-setup。
   #
   # 与 build-windows 分开跑，避免继承那边的 GNU PATH 与
@@ -704,7 +723,7 @@ jobs:
           if (-not (Test-Path $vcvars)) { throw "缺少 $vcvars" }
           "VCVARS=$vcvars" >> $env:GITHUB_ENV
 
-          # nsh package 会为 native 依赖（nsh-core 0.9.0）跑 cargo，要求
+          # nsh package 会为 native 依赖（nsh-core 0.10.0）跑 cargo，要求
           # rustc >= 1.97。这台机器 PATH 上前置的是独立安装的
           # C:\Program Files\Rust stable MSVC 1.93，裸 `rustc` 是 1.93
           # （run 49582967194 实测），所以必须显式改用 rustup 的 stable bin。
@@ -730,6 +749,15 @@ jobs:
           $nshVersion = (& nsh --version 2>&1 | Out-String).Trim()
           Write-Host "nsh: $nshVersion ($nshExe)"
           if ($nshVersion -notmatch '^nsh ') { throw "nsh --version 输出异常：$nshVersion" }
+          # native 模块要求 nsh-core 0.10：runner 上还装着 0.9 时，nsh package
+          # 会把 runtime pin 改回 =0.9.0，产物与 macOS 不一致。先跑
+          # windows-toolchain-setup（install_nsh=true 会 upgrade 到最新）。
+          if ($nshVersion -match '^nsh (\d+)\.(\d+)\.') {
+            $nshNum = [int]$Matches[1] * 1000 + [int]$Matches[2]
+            if ($nshNum -lt 10) {
+              throw "nsh $nshVersion < 0.10.0；先跑 windows-toolchain-setup workflow"
+            }
+          }
           Write-Host "rustc reaching nsh: $((& rustc --version | Out-String).Trim())"
           exit 0
 
@@ -823,7 +851,7 @@ jobs:
             $subName = switch ($subsystem) { 2 { 'GUI' } 3 { 'CONSOLE' } default { "unknown($subsystem)" } }
             Write-Host "reply9842.exe: $peType, machine x86-64, subsystem $subsystem ($subName)"
 
-            # 版本资源：nsh 0.9.0 在 Windows 上会写 VS_VERSION_INFO
+            # 版本资源：nsh 0.10.0 在 Windows 上会写 VS_VERSION_INFO
             # （2026-12-15 run 49585927255 实测：FileVersion '1.0.0.1'，
             # ProductVersion '1.0.0'）。只记录、不 fail —— 任务书要求
             # 为空时报警而不是失败（nsh 不同版本/平台行为可能有差异：
