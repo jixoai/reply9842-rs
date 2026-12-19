@@ -582,7 +582,7 @@ test("the footer's transport is what the last request actually used", () => {
 ///    percentage, and the ratio lives in the settings tab's request rows
 ///    where a reader can see which request produced it.
 test("a measured request puts its byte pair on the panel's first card", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const before = app.texts().join("\n");
   // Before any request: no chart line, and the card says what it waits for.
   expect(before).toContain("等待第一个请求经过本地代理");
@@ -612,7 +612,7 @@ test("a measured request puts its byte pair on the panel's first card", async ()
 /// request list), so this test presses 设置 and reads the same three cases
 /// there.
 test("the request rows keep a hit, a miss and an overhead apart", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(2)]);
@@ -653,7 +653,7 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
 /// and the row's verdict is `未压缩` — rather than the old 多花 266 B, which
 /// counted a frame header the server never booked.
 test("an unencoded request reads as no movement, not an overhead", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(0, {
       upRaw: 72,
@@ -689,7 +689,7 @@ test("an unencoded request reads as no movement, not an overhead", async () => {
 /// a chart that moved below the footer would still "be on screen", and the
 /// Owner's complaint was about the order the reader meets things in.
 test("the panel is two charts, in the Go panel's order and nothing else", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const texts = app.texts();
   const screen = texts.join("\n");
 
@@ -729,7 +729,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 /// constant: the two cards' boxes on screen must be within a few points of
 /// each other, and both must be taller than the old fixed 128pt plot.
 test("the two cards are the same height, and so are their plots", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   // One request, so both charts have something to draw: the Go contract is
   // about the drawn plots, not just the cards around them.
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
@@ -787,7 +787,7 @@ test("the two cards are the same height, and so are their plots", async () => {
 /// The route mix is not drawn with one route: it answers "who carried it",
 /// and one 100% chip answers nothing (the Go `routeMixStrip`'s early return).
 test("the route mix strip is absent on a single-route system", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.wait(1200);
   expect(app.shows("id:route-mix")).toBe(false);
@@ -796,7 +796,7 @@ test("the route mix strip is absent on a single-route system", async () => {
 
 /// With two routes in the window, the strip names both and their shares.
 test("the route mix strip names every route that carried bytes", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(1, { route: "Rust 28444", upWire: 1_801 }),
   ]);
@@ -816,7 +816,7 @@ test("the route mix strip names every route that carried bytes", async () => {
 
 /// The power button stops and restarts the kernel; the footer follows.
 test("the power button stops and restarts the kernel, and the footer follows", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   expect(app.texts().join("\n")).toContain("运行中");
 
   await app.press("停止");
@@ -832,7 +832,7 @@ test("the power button stops and restarts the kernel, and the footer follows", a
 /// for nothing: a reader who just pressed stop must still be able to point a
 /// client at this app.
 test("the address chip names the bound port, or the requested one when stopped", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const chipOf = () => app.texts().find((text) => /^\d+\.\d+\.\d+\.\d+:\d+$/.test(text)) ?? "";
   const running = chipOf();
   expect(running).toMatch(/^127\.0\.0\.1:\d+$/);
@@ -842,7 +842,7 @@ test("the address chip names the bound port, or the requested one when stopped",
 
 /// The footer's uptime is the kernel's clock and advances by itself.
 test("the footer's uptime is the kernel's clock and advances", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const footer = () => app.texts().find((text) => text.startsWith("运行中 ")) ?? "";
   const before = footer();
   expect(before).toMatch(/运行中 \d{2}:\d{2}/);
@@ -852,7 +852,7 @@ test("the footer's uptime is the kernel's clock and advances", async () => {
 
 /// The tabs switch, and the settings tab holds what left the panel.
 test("the tab strip switches between panel and settings", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   expect(app.texts().join("\n")).toContain("上行体积对比");
 
   await app.press("设置");
@@ -879,7 +879,7 @@ test("the tab strip switches between panel and settings", async () => {
 /// The panel's two charts keep their clarity work — the captions, the clock
 /// axis and the latency scale — while the structure changed around them.
 test("the charts keep their captions, clocks and latency scale", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(1, { downWire: 4_000, downRaw: 8_000, msTotal: 120 }),
   ]);
@@ -925,7 +925,7 @@ const PROXY_HINT =
 /// test. What matters is that the row's own node is the short line, that the
 /// long line is a separate node in 诊断, and that no node glues them together.
 test("a long failure explanation stays out of the row and shows in 诊断 and on hover", async () => {
-  const app = await open("./App.tsx", { platform: "macos" });
+  const app = await openApp({ platform: "macos" });
   await app.press("设置");
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(2, { ok: false, upWire: 0, err: PROXY_SHORT_ERR, errHint: PROXY_HINT }),
@@ -962,7 +962,7 @@ test("a long failure explanation stays out of the row and shows in 诊断 and on
 /// A failed request is a row in 设置 and an attempt in the panel's totals —
 /// and it is not the client's start failure.
 test("a failed request is in the request rows, not a start failure", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.press("设置");
   expect(app.texts().join("\n")).not.toContain("最近失败");
 
@@ -1006,7 +1006,7 @@ const DEMO_NUMERALS = [
 ];
 
 test("no demo numeral is on screen: only a live figure", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const texts = app.texts();
   for (const demo of DEMO_NUMERALS) {
     expect(texts).not.toContain(demo);
@@ -1352,7 +1352,7 @@ test("the chart ignores a failed request's bytes and keeps its attempt", () => {
 /// An empty chart says what it is waiting for, and shows no legend: a legend
 /// explains marks, and there are none.
 test("the volume chart's empty state words the case and shows no legend", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const texts = app.texts();
   const screen = texts.join("\n");
   expect(screen).toContain("上行体积对比");
@@ -1376,7 +1376,7 @@ test("the volume chart's empty state words the case and shows no legend", async 
 /// green the bars are painted with and `up-bar` the blue, so a legend that
 /// drifted to another colour pair fails here.
 test("a request with a body draws the legend and the window's totals", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.wait(1200);
@@ -1400,7 +1400,7 @@ test("a request with a body draws the legend and the window's totals", async () 
 /// A body that grew on the wire is still a column, and its column has no green
 /// segment to show — the honest reading, since nothing was saved.
 test("an inflated body draws a column with no saved segment", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(1, { upRaw: 72, upWire: 338, requestEncoding: "identity", deltaReusedBytes: 0 }),
   ]);
@@ -1417,7 +1417,7 @@ test("an inflated body draws a column with no saved segment", async () => {
 /// broken line looks like a rendering failure unless the same place says what
 /// the break means.
 test("the latency line says 断点=无样本 only when it really breaks", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   // Two requests an hour apart cannot both be in the window; two in the same
   // slot are one sample, so no gap. The gap case is covered by the unit test
   // on `latencyHasGaps`; here the screen must at least not claim one.
@@ -1764,7 +1764,7 @@ test("emptyTrafficNote names the case it is in", () => {
 /// Both cards are on the first screen, in the Go panel's order, each with its
 /// title, its caption and its own legend.
 test("both chart cards are on screen with their captions", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const texts = app.texts();
   const screen = texts.join("\n");
 
@@ -1806,7 +1806,7 @@ test("both chart cards are on screen with their captions", async () => {
 /// With traffic, both cards draw their legends and both print a real clock
 /// axis; the traffic card's latency scale is a number, not a dash.
 test("both charts draw legends, clocks and a latency scale", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   // A request with both directions and a measured round trip, so the traffic
   // card has a column and a line sample.
   await app.fake("reply9842-native/accumulator", "push", [
@@ -2154,7 +2154,7 @@ test("a stopped menu offers 启动, and 开机启动 mirrors the system", () => 
 /// first (through the native `push` fake), then the facts the tray would get
 /// for the same state.
 test("the tray title and the panel agree about the run's saving", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(2)]);
@@ -2185,7 +2185,7 @@ test("the tray title and the panel agree about the run's saving", async () => {
 test("closing the window leaves the app running, with the tray still there", async () => {
   // A desktop platform on purpose: the headless default is a phone, whose one
   // surface is not a window (`app.window` has nothing to report).
-  const app = await open("./App.tsx", { platform: "macos" });
+  const app = await openApp({ platform: "macos" });
   expect(app.quit()).toBe(false);
   await app.window("main").pressClose();
   await app.wait(50);
@@ -2207,13 +2207,25 @@ test("closing the window leaves the app running, with the tray still there", asy
 // kernel's own configuration changes. A test that only counted inputs would
 // repeat the defect with a different costume.
 
+/// Open the app at a desktop width.
+///
+/// `NativeShell` is a responsive layout: below 600 pt it is a phone shell
+/// (bottom nav, no status line) and below 960 pt a drawer. The headless
+/// default is narrower than either, which would make every assertion about
+/// the sidebar, the status footer or a 设置 press read a layout the desktop
+/// app never shows. Tests that need the phone or drawer shape can pass
+/// `width` explicitly.
+function openApp(options: Parameters<typeof open>[1] = {}) {
+  return open("./App.tsx", { width: 1100, height: 900, ...options });
+}
+
 /// A fresh app on the settings tab, with the route draft at its defaults.
 ///
 /// The draft is module state (one listener, one app's lifetime), so a test
 /// that edits it puts it back: `取消` restores the defaults and goes back to
 /// the panel, which is also the behaviour a user relies on.
 async function openSettings(): Promise<Awaited<ReturnType<typeof open>>> {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   await app.press("设置");
   return app;
 }
@@ -3275,7 +3287,7 @@ test("a failed request is never counted as a replay hit", () => {
 /// and are equal height. This card is a **fixed row** above them, so it may
 /// not push either chart down on its own or take a share of their height.
 test("the health card is on the panel between the route strip and the charts", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   const texts = app.texts();
   const screen = texts.join("\n");
 
@@ -3303,7 +3315,7 @@ test("the health card is on the panel between the route strip and the charts", a
 /// `listener.requestsCompleted` / `requestsFailed` → `healthTotals` → the
 /// JSX, which is the only path the real kernel takes.
 test("a success and a failed request put their counts on the health card", async () => {
-  const app = await open("./App.tsx");
+  const app = await openApp();
   expect(app.texts().join("\n")).toContain("还没有请求");
 
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
@@ -3327,7 +3339,7 @@ test("a success and a failed request put their counts on the health card", async
 /// `Tooltip` only shows on a desktop pointer, so the test opens a desktop
 /// platform and hovers the described element, as a user would.
 test("hovering the health card shows the fine detail in a tooltip", async () => {
-  const app = await open("./App.tsx", { platform: "macos" });
+  const app = await openApp({ platform: "macos" });
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(2, { ok: false, upWire: 0, err: "tls handshake eof" }),

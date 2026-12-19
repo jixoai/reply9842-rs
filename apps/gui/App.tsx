@@ -3,18 +3,21 @@ import {
   effect,
   mount,
   Scroll,
+  setColorScheme,
   signal,
   Storage,
   Text,
   token,
   View,
+  windowSize,
   Canvas,
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
-import { Input, Select, Switch, Tab, Tabs, Tooltip } from "nsh/base";
+import { Input, Select, Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
+import { NativeShell, type ShellItem } from "./solid-glass";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
 import {
@@ -152,6 +155,30 @@ const DIAL_FIELDS: readonly (keyof Route)[] = [
   "serverName",
   "proxy",
   "insecure",
+];
+
+/// The sidebar's two destinations, for `NativeShell`.
+///
+/// The ids are the existing tab signal's values, so `activeId` / `onNavigate`
+/// and every test that presses 「面板」/「设置」 keep meaning the same view.
+/// The group label is the shell's section heading; one group is enough for
+/// two rows, and a second appears only when there is a real second family
+/// (请求流 / 诊断 are still settings sections, not pages).
+const SHELL_ITEMS: readonly ShellItem[] = [
+  {
+    id: "panel",
+    title: "面板",
+    icon: "activity",
+    group: "工作台",
+    detail: "流量、延迟与线路健康",
+  },
+  {
+    id: "settings",
+    title: "设置",
+    icon: "sliders-horizontal",
+    group: "工作台",
+    detail: "线路、请求流与诊断",
+  },
 ];
 
 /// The routes the kernel starts with, as **configuration the user can edit**.
@@ -642,56 +669,6 @@ function IconButton(props: {
       >
         {props.glyph}
       </Text>
-    </View>
-  );
-}
-
-/// Segmented pill tabs: a sunken track with the selected segment lifted.
-///
-/// `Tabs` owns the behaviour (roles, arrow keys, the indicator); only the look
-/// lives here.
-function Segmented(props: {
-  items: { id: string; label: string }[];
-  selected: () => string;
-  onSelect: (id: string) => void;
-  label: string;
-}) {
-  return (
-    <View
-      class="rounded-(--radius-pill)"
-      style={{
-        padding: 2,
-        backgroundColor: token("muted"),
-        borderWidth: 1,
-        borderColor: token("border"),
-      }}
-    >
-      <Tabs
-        orientation="horizontal"
-        accessibilityLabel={props.label}
-        class="flex-row"
-        indicatorStyle={{
-          top: 2,
-          bottom: 2,
-          borderRadius: 999,
-          backgroundColor: token("selected"),
-        }}
-      >
-        {props.items.map((item) => (
-          <Tab
-            selected={props.selected() === item.id}
-            onPress={() => props.onSelect(item.id)}
-            style={{ paddingHorizontal: 11, paddingVertical: 4 }}
-          >
-            <Text
-              class={props.selected() === item.id ? "text-foreground" : "text-muted-foreground"}
-              style={{ fontSize: 11.5, fontWeight: props.selected() === item.id ? 600 : 400 }}
-            >
-              {item.label}
-            </Text>
-          </Tab>
-        ))}
-      </Tabs>
     </View>
   );
 }
@@ -1908,11 +1885,20 @@ function HostChip() {
 ///  * **requests / failures** — the count belongs on this line because it is
 ///    a whole-run fact, not a window reading; the window's own count is in
 ///    the charts' summary lines, where Go puts it.
-function Footer() {
+/// `bare` is the status-bar slot of `NativeShell`: the shell draws the
+/// separator and padding, so the footer must not draw a second one. The facts
+/// (state, transport, rate, requests, version) are the same either way.
+function Footer(props: { bare?: boolean }) {
   return (
     <View
-      class="flex-row items-center border-t"
-      style={{ height: 32, paddingHorizontal: 16, gap: 4, borderTopColor: token("header-border") }}
+      class="flex-row items-center"
+      style={{
+        height: props.bare ? undefined : 32,
+        paddingHorizontal: props.bare ? 0 : 16,
+        gap: 4,
+        borderTopWidth: props.bare ? 0 : 1,
+        borderTopColor: token("header-border"),
+      }}
     >
       {/* All three reads are inside the JSX: a footer that computed its state
           in the component body would freeze at the frame it first rendered —
@@ -3761,7 +3747,20 @@ function Panel() {
   return (
     <View
       testID="panel"
-      style={{ flex: 1, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 14, gap: 10 }}
+      style={{
+        flex: 1,
+        // `NativeShell` scrolls its content, so this column has no bounded
+        // height to flex into: without a floor the two chart cards collapse to
+        // their content and leave the lower half of the window empty. The
+        // floor is the window minus the chrome the shell draws (44 title bar
+        // + 32 status bar + the content padding), so the cards fill a normal
+        // window and the page scrolls only when it is genuinely short.
+        minHeight: Math.max(520, windowSize().height - 170),
+        paddingHorizontal: 16,
+        paddingTop: 16,
+        paddingBottom: 14,
+        gap: 10,
+      }}
     >
       {/* `If` (a global, like `Each`) renders nothing at all when the
           condition is false — not an empty row. That matters here: the panel
@@ -3983,76 +3982,54 @@ function App() {
       id="main"
       open={windowOpen()}
       onOpenChange={(event) => windowOpen.set(event.open)}
-      defaultSize={{ width: 860, height: 900 }}
-      minSize={{ width: 640, height: 560 }}
-      titleBar={{ style: "hidden", height: 46 }}
+      defaultSize={{ width: 1040, height: 900 }}
+      minSize={{ width: 720, height: 560 }}
+      titleBar={{ style: "hidden", height: 44 }}
       transparent
       backdrop="window"
     >
-      <View
-        class="flex-1"
-        style={{ position: "relative", backgroundColor: token("background") }}
-        macos={{
-          backdrop: { material: "underWindowBackground", blending: "behindWindow" },
-        }}
+      {/* The native-app shell from the Solid Glass layer (`NativeShell`): the
+          sidebar carries the two destinations, the toolbar carries the address
+          chip and the power switch, and the status line is the footer's facts.
+          The shell draws the window chrome itself, so the old hand-built
+          title bar and tab strip are gone. */}
+      <NativeShell
+        items={SHELL_ITEMS}
+        activeId={tab()}
+        onNavigate={(id) => tab.set(id === "settings" ? "settings" : "panel")}
+        brand={{ name: "reply9842", subtitle: "隧道客户端", glyph: "R" }}
+        // The panel is a dark, measurement-first screen (the Go panel's
+        // material); a light/dark toggle in the chrome would offer an
+        // appearance this app has never shipped or tested.
+        appearanceToggle={false}
+        headerActions={
+          <View class="flex-row items-center" style={{ gap: 8 }}>
+            <HostChip />
+            <IconButton
+              glyph={running() ? "■" : "▶"}
+              label={running() ? "停止" : "启动"}
+              primary={running()}
+              size={26}
+              onPress={toggleKernel}
+            />
+          </View>
+        }
+        statusBar={<Footer bare />}
       >
-        {/* Title bar, the Go `titleBar` (`view.go:128`): brand, the tab strip,
-            then the address chip and the run switch on the right. No system
-            frame, so this row is the drag handle; the traffic lights sit in
-            the 46 points the hidden title bar reserves. */}
-        <View
-          class="flex-row items-center border-b"
-          desktop={{ windowDrag: true }}
-          style={{
-            height: 46,
-            // 78 = the 16pt content inset the Go `titleBar` uses plus the 62pt
-            // the hidden title bar reserves for the traffic lights. With 62
-            // alone the green light landed on the brand's first glyph.
-            paddingLeft: 78,
-            paddingRight: 14,
-            borderBottomColor: token("header-border"),
-            gap: 8,
-          }}
-        >
-          <Text class="text-foreground" style={{ fontSize: 12.5, fontWeight: 600 }}>
-            reply9842
-          </Text>
-
-          <View class="flex-1" />
-
-          <Segmented
-            items={[
-              { id: "panel", label: "面板" },
-              { id: "settings", label: "设置" },
-            ]}
-            selected={tab}
-            onSelect={(id) => tab.set(id as "panel" | "settings")}
-            label="视图切换"
-          />
-          {/* The Go `hostChip` (`view.go:212`) sits beside the tabs, and the
-              `runToggle` (`view.go:277`) to its right — the same order, so a
-              reader comparing the two GUIs finds the same three controls in
-              the same corner. */}
-          <HostChip />
-          <IconButton
-            glyph={running() ? "■" : "▶"}
-            label={running() ? "停止" : "启动"}
-            primary={running()}
-            size={26}
-            onPress={toggleKernel}
-          />
-        </View>
-
-        {tab() === "panel" ? (
+        <If when={tab() === "panel"}>
           <Panel />
-        ) : (
+        </If>
+        <If when={tab() === "settings"}>
           <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />
-        )}
-
-        <Footer />
-      </View>
+        </If>
+      </NativeShell>
     </Window>
   );
 }
 
+// The panel is a dark instrument: the Go panel's material, and the only
+// appearance this app has designed and tested. `nsh.json` already asks for
+// dark, but `NativeShell` follows `colorScheme()`, which starts from the
+// system — on a light Mac the chrome came up light around dark chart cards.
+setColorScheme("dark");
 mount(App);

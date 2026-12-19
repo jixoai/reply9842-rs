@@ -1,0 +1,3 @@
+[submodule "apps/gui/vendor/nsh-solid-glass"]
+	path = apps/gui/vendor/nsh-solid-glass
+	url = https://github.com/jixoai/nsh-solid-glass.git

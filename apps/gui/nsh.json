@@ -5,6 +5,13 @@
   "build": 1,
   "theme": "theme.json",
   "appearance": "dark",
+  "window": {
+    "title": "reply9842",
+    "defaultSize": { "width": 1040, "height": 900 },
+    "minSize": { "width": 720, "height": 560 },
+    "transparent": true,
+    "titleBar": { "style": "hidden", "height": 44 }
+  },
   "dependencies": {
     "reply9842-native": {
       "path": "ext/reply9842-native"
