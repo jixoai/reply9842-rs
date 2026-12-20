@@ -67,7 +67,7 @@ pub const HOP_BY_HOP: [&str; 9] = [
 ];
 
 /// A normalized request, ready to become a wire `REQUEST` frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NormalizedRequest {
     /// Method as a validated RFC 9110 token.
     pub method: String,
@@ -129,10 +129,47 @@ impl Rejection {
 }
 
 /// Who owns the `Host` decision.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Normalizer {
     upstream_host: String,
     inject_headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Normalizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Normalizer")
+            .field("upstream_host", &self.upstream_host)
+            .field(
+                "inject_headers",
+                &self
+                    .inject_headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for NormalizedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Request headers can carry injected upstream credentials; never print
+        // values, only names and non-header metadata.
+        f.debug_struct("NormalizedRequest")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .iter()
+                    .map(|header| header.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .field("content_type", &self.content_type)
+            .finish()
+    }
 }
 
 impl Normalizer {
@@ -447,5 +484,10 @@ mod tests {
             normalized.headers.get("content-type"),
             Some("application/json")
         );
+        // Debug never prints injected values.
+        let debug = format!("{normalizer:?} {normalized:?}");
+        assert!(debug.contains("Authorization"));
+        assert!(!debug.contains("Bearer token-api-key"));
+        assert!(!debug.contains("token-api-key"));
     }
 }
