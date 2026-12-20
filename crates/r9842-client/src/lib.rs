@@ -326,6 +326,7 @@ mod tests {
             history_bytes: 0,
             local_addr: None,
             routes: Vec::new(),
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         }
     }

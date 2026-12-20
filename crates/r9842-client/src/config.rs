@@ -510,6 +510,27 @@ fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     }
 }
 
+/// RFC 9110 token byte allowed in an injected header name.
+fn is_header_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+    ) || byte.is_ascii_alphanumeric()
+}
+
 /// Everything the kernel needs; owned by the host application.
 #[derive(Clone)]
 pub struct Config {
@@ -554,6 +575,12 @@ pub struct Config {
     pub local_addr: Option<String>,
     /// Ordered routes; empty means one direct route to `server`.
     pub routes: Vec<RouteConfig>,
+    /// Extra request headers injected after normalization (for example the
+    /// Token API's Magpie API key). A name listed here replaces any client
+    /// value of the same name (case-insensitively); `Host` and hop-by-hop
+    /// headers are refused at normalization. Values may be secrets and are
+    /// never logged.
+    pub inject_headers: Vec<(String, String)>,
     /// Lazily loaded secret provider (token, proxy credentials).
     ///
     /// Never logged. Phase 1 only uses it to keep host wiring stable; the
@@ -577,6 +604,14 @@ impl fmt::Debug for Config {
             .field("history_bytes", &self.history_bytes)
             .field("local_addr", &self.local_addr)
             .field("routes", &self.routes)
+            .field(
+                "inject_headers",
+                &self
+                    .inject_headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -596,6 +631,7 @@ impl Config {
             history_bytes: 0,
             local_addr: None,
             routes: Vec::new(),
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         }
     }
@@ -622,6 +658,45 @@ impl Config {
     /// history directory.
     pub fn normalize(mut self) -> Result<Self, crate::ClientError> {
         self.features.validate(&self.history_dir)?;
+        for (name, value) in &self.inject_headers {
+            if name.trim().is_empty() || !name.bytes().all(is_header_token_byte) {
+                return Err(crate::ClientError::Config {
+                    message: format!(
+                        "inject_headers name {name:?} is not a valid HTTP header name"
+                    ),
+                });
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower == "host"
+                || matches!(
+                    lower.as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "proxy-authenticate"
+                        | "proxy-authorization"
+                        | "te"
+                        | "trailer"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "content-length"
+                )
+            {
+                return Err(crate::ClientError::Config {
+                    message: format!("inject_headers may not set {name:?}"),
+                });
+            }
+            if value
+                .bytes()
+                .any(|byte| byte < 0x20 && byte != b'\t' || byte == 0x7f)
+                || value.starts_with([' ', '\t'])
+            {
+                return Err(crate::ClientError::Config {
+                    message: format!(
+                        "inject_headers value for {name:?} is not a valid header value"
+                    ),
+                });
+            }
+        }
         let local_addr = parse_local_addr(self.local_addr.as_deref())?;
         // `Some("")` and `Some("   ")` both mean unset; normalizing them to
         // `None` is what makes an absent flag byte-identical to today's

@@ -132,6 +132,7 @@ impl Rejection {
 #[derive(Debug, Clone)]
 pub struct Normalizer {
     upstream_host: String,
+    inject_headers: Vec<(String, String)>,
 }
 
 impl Normalizer {
@@ -139,7 +140,15 @@ impl Normalizer {
     pub fn new(upstream_host: impl Into<String>) -> Self {
         Self {
             upstream_host: upstream_host.into(),
+            inject_headers: Vec::new(),
         }
+    }
+
+    /// Adds request headers applied after filtering (`Config::inject_headers`).
+    #[must_use]
+    pub fn with_inject_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.inject_headers = headers;
+        self
     }
 
     /// The `Host` value this normalizer always emits.
@@ -177,7 +186,14 @@ impl Normalizer {
                 target: target.as_str().to_owned(),
             });
         }
-        let filtered = filter_headers(headers, &self.upstream_host);
+        let mut filtered = filter_headers(headers, &self.upstream_host);
+        for (name, value) in &self.inject_headers {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            filtered.remove_all(name);
+            filtered.push(name.clone(), value.clone());
+        }
 
         let request = Request {
             request_id: 1,
@@ -396,6 +412,40 @@ mod tests {
         assert_eq!(
             normalized.headers.get("host"),
             Some("magpie.aiweb.xin:28443")
+        );
+    }
+
+    #[test]
+    fn injected_headers_replace_client_values() {
+        let normalizer = Normalizer::new("magpie.aiweb.xin:28443").with_inject_headers(vec![
+            (
+                "Authorization".to_owned(),
+                "Bearer token-api-key".to_owned(),
+            ),
+            ("x-api-key".to_owned(), "token-api-key".to_owned()),
+        ]);
+        let normalized = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages"),
+                &headers(&[
+                    ("Authorization", "Bearer client-value"),
+                    ("Authorization", "Bearer second"),
+                    ("x-api-key", "client-key"),
+                    ("Content-Type", "application/json"),
+                ]),
+                b"{}".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(
+            normalized.headers.get("authorization"),
+            Some("Bearer token-api-key")
+        );
+        assert_eq!(normalized.headers.get_all("authorization").count(), 1);
+        assert_eq!(normalized.headers.get("x-api-key"), Some("token-api-key"));
+        assert_eq!(
+            normalized.headers.get("content-type"),
+            Some("application/json")
         );
     }
 }

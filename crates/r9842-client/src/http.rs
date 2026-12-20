@@ -122,7 +122,10 @@ impl HttpListener {
     /// `shutdown().await` blocked forever. Connections still live when the
     /// deadline passes are aborted.
     pub async fn serve(self, engine: Arc<Engine>, mut shutdown: watch::Receiver<bool>) {
-        let normalizer = Arc::new(Normalizer::new(engine.config.upstream_host()));
+        let normalizer = Arc::new(
+            Normalizer::new(engine.config.upstream_host())
+                .with_inject_headers(engine.config.inject_headers.clone()),
+        );
         let request_ids = Arc::clone(&engine.request_ids);
         let mut connections = JoinSet::new();
 

@@ -1362,6 +1362,7 @@ mod tests {
             history_bytes: 0,
             local_addr: None,
             routes: vec![route.clone()],
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         };
         let policy = Arc::new(RoutePolicy::new(&[route]).expect("policy builds"));
@@ -1583,6 +1584,7 @@ mod tests {
             history_bytes: 0,
             local_addr: None,
             routes: vec![route.clone()],
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         };
         let policy = Arc::new(crate::RoutePolicy::new(&[route]).expect("policy builds"));
@@ -1720,6 +1722,7 @@ mod tests {
             history_bytes: 0,
             local_addr: None,
             routes: routes.clone(),
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         };
         let policy = Arc::new(crate::RoutePolicy::new(&routes).expect("policy builds"));
