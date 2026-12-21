@@ -124,7 +124,8 @@ impl HttpListener {
     pub async fn serve(self, engine: Arc<Engine>, mut shutdown: watch::Receiver<bool>) {
         let normalizer = Arc::new(
             Normalizer::new(engine.config.upstream_host())
-                .with_inject_headers(engine.config.inject_headers.clone()),
+                .with_inject_headers(engine.config.inject_headers.clone())
+                .with_local_api_key(engine.config.local_api_key.clone()),
         );
         let request_ids = Arc::clone(&engine.request_ids);
         let mut connections = JoinSet::new();
@@ -239,6 +240,28 @@ async fn handle(
 ) -> HttpResponse<BoxedBody> {
     let method = request.method().as_str().to_owned();
     let target = request.uri().to_string();
+
+    // Authentication runs over the headers only, before the request body is
+    // read, so an unauthenticated caller cannot make the listener buffer a
+    // body or trigger any tunnel work. It is also checked before target
+    // validation: an unauthenticated caller learns nothing about the target.
+    if normalizer.requires_local_api_key() {
+        let authorized = normalizer.authorize(
+            request
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_bytes())),
+        );
+        if !authorized {
+            return reject(
+                &engine,
+                request_id,
+                &method,
+                &target,
+                Rejection::Unauthorized,
+            );
+        }
+    }
 
     // Reject non-origin-form targets before reading the body so a proxy-style
     // client cannot make the tunnel dial an arbitrary authority. This is the

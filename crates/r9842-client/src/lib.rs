@@ -320,6 +320,7 @@ mod tests {
             server: "127.0.0.1:1".to_owned(),
             server_name: None,
             auth_token: None,
+            local_api_key: None,
             transport: TransportKind::Auto,
             features: FeaturePolicy::plain(),
             history_dir: PathBuf::new(),

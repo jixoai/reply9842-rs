@@ -101,6 +101,10 @@ pub enum Rejection {
         /// Human-readable description.
         message: String,
     },
+    /// The local listener requires an API key and the request did not present it.
+    ///
+    /// The message is deliberately fixed: it never includes the expected key.
+    Unauthorized,
 }
 
 impl Rejection {
@@ -110,6 +114,7 @@ impl Rejection {
         match self {
             Self::BodyTooLarge { .. } => 413,
             Self::AbsoluteForm { .. } | Self::InvalidSyntax { .. } => 400,
+            Self::Unauthorized => 401,
         }
     }
 
@@ -124,8 +129,85 @@ impl Rejection {
                 format!("request body of {size} bytes exceeds the {limit}-byte limit")
             }
             Self::InvalidSyntax { message } => message.clone(),
+            Self::Unauthorized => "unauthorized: invalid or missing local API key".to_owned(),
         }
     }
+}
+
+/// Trims optional whitespace (SP / HTAB) from an HTTP header value.
+fn trim_ows(value: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    while start < end && matches!(value[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(value[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    &value[start..end]
+}
+
+/// Constant-time byte-slice equality.
+///
+/// Length is not secret (expected and presented key lengths are fixed and
+/// observable on the wire), but every compared byte is folded into the same
+/// accumulator so a differing byte position does not cause an early return.
+fn constant_time_eq(expected: &[u8], presented: &[u8]) -> bool {
+    let max_len = expected.len().max(presented.len());
+    let mut diff = u8::from(expected.len() != presented.len());
+    for index in 0..max_len {
+        let a = expected.get(index).copied().unwrap_or(0);
+        let b = presented.get(index).copied().unwrap_or(0);
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Extracts the token from an `Authorization: Bearer <token>` value.
+///
+/// The `Bearer` scheme is matched ASCII case-insensitively and must be followed
+/// by at least one space or tab. Returns `None` for other schemes, malformed
+/// values or an empty token.
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let value = trim_ows(value);
+    let (scheme, rest) = value.split_at_checked(6)?;
+    if !scheme.eq_ignore_ascii_case(b"bearer") {
+        return None;
+    }
+    let rest = rest
+        .strip_prefix(b" ")
+        .or_else(|| rest.strip_prefix(b"\t"))?;
+    let token = trim_ows(rest);
+    (!token.is_empty()).then_some(token)
+}
+
+/// Whether any header line presents `expected` as a local API key.
+///
+/// Accepted spellings are `Authorization: Bearer <key>` (case-insensitive
+/// scheme and header name) and `x-api-key: <key>` (case-insensitive header
+/// name). Comparison is constant-time and an empty presented token never
+/// matches. Any one matching credential line is sufficient.
+#[must_use]
+pub fn local_api_key_accepted<'a, I>(expected: &str, headers: I) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
+    let expected = expected.as_bytes();
+    let mut matched = false;
+    for (name, value) in headers {
+        let candidate = if name.eq_ignore_ascii_case("authorization") {
+            bearer_token(value)
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            let token = trim_ows(value);
+            (!token.is_empty()).then_some(token)
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate {
+            matched |= constant_time_eq(expected, candidate);
+        }
+    }
+    matched
 }
 
 /// Who owns the `Host` decision.
@@ -133,6 +215,7 @@ impl Rejection {
 pub struct Normalizer {
     upstream_host: String,
     inject_headers: Vec<(String, String)>,
+    local_api_key: Option<String>,
 }
 
 impl std::fmt::Debug for Normalizer {
@@ -146,6 +229,10 @@ impl std::fmt::Debug for Normalizer {
                     .iter()
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
+            )
+            .field(
+                "local_api_key",
+                &self.local_api_key.as_ref().map(|_| "<redacted>"),
             )
             .finish()
     }
@@ -178,6 +265,7 @@ impl Normalizer {
         Self {
             upstream_host: upstream_host.into(),
             inject_headers: Vec::new(),
+            local_api_key: None,
         }
     }
 
@@ -186,6 +274,38 @@ impl Normalizer {
     pub fn with_inject_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.inject_headers = headers;
         self
+    }
+
+    /// Configures the local listener API key (`Config::local_api_key`).
+    ///
+    /// When `Some`, [`Normalizer::authorize`] requires it on every request and
+    /// [`Normalizer::normalize`] strips incoming `authorization` and `x-api-key`
+    /// headers before applying injected upstream headers.
+    #[must_use]
+    pub fn with_local_api_key(mut self, key: Option<String>) -> Self {
+        self.local_api_key = key;
+        self
+    }
+
+    /// Whether a local API key is configured.
+    #[must_use]
+    pub fn requires_local_api_key(&self) -> bool {
+        self.local_api_key.is_some()
+    }
+
+    /// Checks whether `headers` authenticate a local request.
+    ///
+    /// Always `true` when no local API key is configured. With a key, accepts
+    /// `Authorization: Bearer <key>` or `x-api-key: <key>` (header names and
+    /// Bearer scheme ASCII case-insensitive, constant-time comparison).
+    pub fn authorize<'a, I>(&self, headers: I) -> bool
+    where
+        I: IntoIterator<Item = (&'a str, &'a [u8])>,
+    {
+        match &self.local_api_key {
+            None => true,
+            Some(expected) => local_api_key_accepted(expected, headers),
+        }
     }
 
     /// The `Host` value this normalizer always emits.
@@ -224,6 +344,14 @@ impl Normalizer {
             });
         }
         let mut filtered = filter_headers(headers, &self.upstream_host);
+        // A configured local API key is a credential for this listener only:
+        // never let it reach the upstream. Strip it (and any caller-supplied
+        // upstream credential on the same headers) before injected upstream
+        // headers are applied, so `inject_headers` still wins.
+        if self.local_api_key.is_some() {
+            filtered.remove_all("authorization");
+            filtered.remove_all("x-api-key");
+        }
         for (name, value) in &self.inject_headers {
             if name.eq_ignore_ascii_case("host") {
                 continue;
@@ -450,6 +578,125 @@ mod tests {
             normalized.headers.get("host"),
             Some("magpie.aiweb.xin:28443")
         );
+    }
+
+    #[test]
+    fn local_api_key_accepts_bearer_and_x_api_key_forms() {
+        let key = "sk-local-secret";
+        let normalizer = Normalizer::new("h:1").with_local_api_key(Some(key.to_owned()));
+        assert!(normalizer.requires_local_api_key());
+
+        let accepted = [
+            headers(&[("Authorization", "Bearer sk-local-secret")]),
+            headers(&[("authorization", "bearer sk-local-secret")]),
+            headers(&[("AUTHORIZATION", "BEARER sk-local-secret")]),
+            headers(&[("Authorization", "  Bearer\tsk-local-secret  ")]),
+            headers(&[("x-api-key", "sk-local-secret")]),
+            headers(&[("X-API-KEY", " sk-local-secret ")]),
+            headers(&[
+                ("Authorization", "Bearer sk-local-secret"),
+                ("x-api-key", "sk-local-secret"),
+            ]),
+        ];
+        for input in accepted {
+            assert!(
+                normalizer.authorize(input.iter().map(|h| (h.name.as_str(), h.value.as_bytes()))),
+                "input {input:?}"
+            );
+        }
+
+        let rejected = [
+            headers(&[]),
+            headers(&[("Authorization", "Bearer wrong")]),
+            headers(&[("Authorization", "Basic sk-local-secret")]),
+            headers(&[("Authorization", "Bearer sk-local-secre")]),
+            headers(&[("Authorization", "Bearer sk-local-secret-extra")]),
+            headers(&[("Authorization", "Bearer    ")]),
+            headers(&[("x-api-key", "")]),
+            headers(&[("x-api-key", "wrong")]),
+            headers(&[("Authorization", "Basic still-wrong")]),
+        ];
+        for input in rejected {
+            assert!(
+                !normalizer.authorize(input.iter().map(|h| (h.name.as_str(), h.value.as_bytes()))),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_api_key_none_accepts_everything() {
+        let normalizer = Normalizer::new("h:1");
+        assert!(!normalizer.requires_local_api_key());
+        let input = headers(&[]);
+        assert!(normalizer.authorize(input.iter().map(|h| (h.name.as_str(), h.value.as_bytes()))));
+    }
+
+    #[test]
+    fn configured_local_api_key_is_stripped_before_injected_headers() {
+        let normalizer = Normalizer::new("h:1")
+            .with_local_api_key(Some("local-secret".to_owned()))
+            .with_inject_headers(vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer upstream-secret".to_owned(),
+                ),
+                ("x-api-key".to_owned(), "upstream-key".to_owned()),
+            ]);
+        let normalized = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages"),
+                &headers(&[
+                    ("Authorization", "Bearer local-secret"),
+                    ("X-Api-Key", "local-secret"),
+                    ("Content-Type", "application/json"),
+                ]),
+                b"{}".to_vec(),
+            )
+            .expect("normalizes");
+        assert_eq!(
+            normalized.headers.get("authorization"),
+            Some("Bearer upstream-secret")
+        );
+        assert_eq!(normalized.headers.get_all("authorization").count(), 1);
+        assert_eq!(normalized.headers.get("x-api-key"), Some("upstream-key"));
+        for header in normalized.headers.iter() {
+            assert!(
+                !header.value.contains("local-secret"),
+                "local key leaked into {}: {:?}",
+                header.name,
+                header.value
+            );
+        }
+        // Debug of the normalizer stays redacted too.
+        let debug = format!("{normalizer:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("local-secret"));
+    }
+
+    /// When no local key is configured, existing credential passthrough is
+    /// unchanged: a client `Authorization` / `X-Api-Key` is forwarded unless an
+    /// injected header replaces it.
+    #[test]
+    fn without_local_api_key_client_credentials_pass_through() {
+        let normalizer = Normalizer::new("h:1");
+        let normalized = normalizer
+            .normalize(
+                "POST",
+                &Target::parse("/v1/messages"),
+                &headers(&[
+                    ("Authorization", "Bearer client-value"),
+                    ("X-Api-Key", "client-key"),
+                ]),
+                b"{}".to_vec(),
+            )
+            .expect("normalizes");
+        assert_eq!(
+            normalized.headers.get("authorization"),
+            Some("Bearer client-value")
+        );
+        assert_eq!(normalized.headers.get("x-api-key"), Some("client-key"));
     }
 
     #[test]

@@ -69,6 +69,7 @@ fn config_for(
         server: format!("localhost:{}", server.port()),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features,
         history_dir: history,
@@ -78,6 +79,7 @@ fn config_for(
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))
         }],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }

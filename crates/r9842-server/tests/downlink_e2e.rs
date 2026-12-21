@@ -103,12 +103,14 @@ fn client_config(server: SocketAddr, features: FeaturePolicy) -> Config {
         server: format!("localhost:{}", server.port()),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features,
         history_dir: Default::default(),
         history_bytes: 0,
         local_addr: None,
         routes: vec![route],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }

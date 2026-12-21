@@ -60,6 +60,7 @@ fn config_for(server: SocketAddr, features: FeaturePolicy) -> Config {
         server: format!("localhost:{}", server.port()),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features,
         history_dir: PathBuf::new(),
@@ -69,6 +70,7 @@ fn config_for(server: SocketAddr, features: FeaturePolicy) -> Config {
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))
         }],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }
@@ -86,12 +88,14 @@ fn config_without_routes() -> Config {
         server: "127.0.0.1:1".to_owned(),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features: FeaturePolicy::resume_only(),
         history_dir: PathBuf::new(),
         history_bytes: 0,
         local_addr: None,
         routes: Vec::new(),
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }
@@ -368,6 +372,7 @@ async fn a_refused_dial_is_not_retried_as_transient() {
         server: format!("localhost:{port}"),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features: FeaturePolicy::resume_only(),
         history_dir: PathBuf::new(),
@@ -377,6 +382,7 @@ async fn a_refused_dial_is_not_retried_as_transient() {
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{port}"))
         }],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     };
     let sink = Arc::new(CollectSink::default());
@@ -448,6 +454,7 @@ async fn an_exhausted_local_address_is_retried_with_backoff() {
             server: format!("localhost:{}", server.addr.port()),
             server_name: Some("localhost".to_owned()),
             auth_token: None,
+            local_api_key: None,
             transport: TransportKind::Tcp,
             features: FeaturePolicy::resume_only(),
             history_dir: PathBuf::new(),
@@ -458,6 +465,7 @@ async fn an_exhausted_local_address_is_retried_with_backoff() {
                 format!("127.0.0.1:{}", server.addr.port()),
                 unassigned,
             )],
+            inject_headers: Vec::new(),
             secrets: Arc::new(|| None),
         },
         Arc::new(CollectSink::default()),

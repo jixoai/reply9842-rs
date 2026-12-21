@@ -482,6 +482,28 @@ fn parse_local_addr(value: Option<&str>) -> Result<Option<std::net::IpAddr>, cra
     Err(invalid())
 }
 
+/// Validates and normalizes [`Config::local_api_key`].
+///
+/// Whitespace-only values mean "unset" (`None`). A non-empty key is preserved
+/// byte-for-byte, except that control characters (including CR/LF and DEL) are
+/// rejected: a key containing them could never be sent in an HTTP header cleanly
+/// and would make the listener impossible to satisfy. Error messages are fixed
+/// and never include the key value.
+fn normalize_local_api_key(value: Option<&str>) -> Result<Option<String>, crate::ClientError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(crate::ClientError::Config {
+            message: "local_api_key must not contain control characters".to_owned(),
+        });
+    }
+    Ok(Some(raw.to_owned()))
+}
+
 /// Splits `host:port` while keeping bracketed IPv6 literals intact.
 fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     let authority = authority.trim();
@@ -543,6 +565,16 @@ pub struct Config {
     pub server_name: Option<String>,
     /// Tunnel auth token carried in `HELLO`.
     pub auth_token: Option<Vec<u8>>,
+    /// Optional API key required from local HTTP clients.
+    ///
+    /// When `Some`, every incoming request must present this exact key in
+    /// `Authorization: Bearer <key>` or `x-api-key: <key>`; missing or
+    /// mismatched credentials receive HTTP 401. Accepted requests have their
+    /// incoming `authorization` and `x-api-key` headers stripped before
+    /// [`Config::inject_headers`] are applied, so the local key never reaches
+    /// upstream. `None` (and whitespace-only input after [`Config::normalize`])
+    /// preserves the unauthenticated listener behavior. Never logged.
+    pub local_api_key: Option<String>,
     /// Transport selection for the default route.
     pub transport: TransportKind,
     /// Runtime feature switches.
@@ -598,6 +630,10 @@ impl fmt::Debug for Config {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "local_api_key",
+                &self.local_api_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("transport", &self.transport)
             .field("features", &self.features)
             .field("history_dir", &self.history_dir)
@@ -625,6 +661,7 @@ impl Config {
             server: server.into(),
             server_name: None,
             auth_token: None,
+            local_api_key: None,
             transport: TransportKind::Auto,
             features: FeaturePolicy::default(),
             history_dir: PathBuf::new(),
@@ -657,6 +694,7 @@ impl Config {
     /// unparsable [`Config::local_addr`], or a `delta = On` policy without a
     /// history directory.
     pub fn normalize(mut self) -> Result<Self, crate::ClientError> {
+        self.local_api_key = normalize_local_api_key(self.local_api_key.as_deref())?;
         self.features.validate(&self.history_dir)?;
         for (name, value) in &self.inject_headers {
             if name.trim().is_empty() || !name.bytes().all(is_header_token_byte) {
@@ -888,6 +926,60 @@ mod tests {
             message.contains("192.168.1.106"),
             "the message must show a valid spelling: {message}"
         );
+    }
+
+    /// `local_api_key` is optional: absent and whitespace-only normalize to
+    /// `None`, a real key is preserved, and control characters are a config
+    /// error that never quotes the key.
+    #[test]
+    fn local_api_key_normalization_and_validation() {
+        for value in [None, Some(String::new()), Some("  \t ".to_owned())] {
+            let mut config = base_config();
+            config.local_api_key = value.clone();
+            let normalized = config.normalize().expect("normalizes");
+            assert_eq!(normalized.local_api_key, None, "input {value:?}");
+        }
+
+        for value in ["sk-local", " key with spaces ", "秘密-key"] {
+            let mut config = base_config();
+            config.local_api_key = Some(value.to_owned());
+            let normalized = config.normalize().expect("normalizes");
+            assert_eq!(normalized.local_api_key.as_deref(), Some(value));
+        }
+
+        for bad in [
+            "sk-secret\n",
+            "sk-secret\r\n",
+            "sk-secret\u{7f}",
+            "sk-\t-secret",
+        ] {
+            let mut config = base_config();
+            config.local_api_key = Some(bad.to_owned());
+            let error = config
+                .normalize()
+                .expect_err("control chars must be rejected");
+            assert!(
+                matches!(error, crate::ClientError::Config { .. }),
+                "expected Config, got {error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("local_api_key"), "{message}");
+            assert!(
+                !message.contains("sk-secret") && !message.contains(bad.trim()),
+                "error must not echo the key: {message}"
+            );
+        }
+    }
+
+    /// `Debug` prints the key names but never a `local_api_key` value.
+    #[test]
+    fn debug_redacts_local_api_key() {
+        let mut config = base_config();
+        config.local_api_key = Some("sk-local-secret-value".to_owned());
+        let debug = format!("{config:?}");
+        assert!(debug.contains("local_api_key"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("sk-local-secret-value"), "{debug}");
     }
 
     /// `None`, `Some("")` and whitespace all mean "unset", and an unset value

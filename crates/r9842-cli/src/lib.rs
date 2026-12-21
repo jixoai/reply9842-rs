@@ -192,6 +192,7 @@ mod tests {
             server: "127.0.0.1:1".to_owned(),
             server_name: Some("localhost".to_owned()),
             auth_token: None,
+            local_api_key: None,
             transport: TransportKind::Tcp,
             features: FeaturePolicy::default(),
             history_dir: std::path::PathBuf::new(),
@@ -204,6 +205,7 @@ mod tests {
                     ..RouteConfig::direct(*id, "127.0.0.1:1")
                 })
                 .collect(),
+            inject_headers: Vec::new(),
             secrets: std::sync::Arc::new(|| None),
         }
     }

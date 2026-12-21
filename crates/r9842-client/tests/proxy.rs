@@ -60,12 +60,14 @@ fn config_for(route: &RouteConfig) -> Config {
         server: route.server.clone(),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features: FeaturePolicy::resume_only(),
         history_dir: PathBuf::new(),
         history_bytes: 0,
         local_addr: None,
         routes: vec![route.clone()],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }

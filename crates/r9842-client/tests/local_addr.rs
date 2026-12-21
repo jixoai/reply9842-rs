@@ -35,6 +35,7 @@ fn config(server: SocketAddr, transport: TransportKind, local_addr: Option<&str>
         server: format!("localhost:{}", server.port()),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport,
         features: FeaturePolicy::plain(),
         history_dir: PathBuf::new(),
@@ -44,6 +45,7 @@ fn config(server: SocketAddr, transport: TransportKind, local_addr: Option<&str>
             insecure: true,
             ..RouteConfig::direct("route-a", format!("127.0.0.1:{}", server.port()))
         }],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }

@@ -44,6 +44,7 @@ fn config_for(_server: SocketAddr, features: FeaturePolicy, route_id: &str, port
         server: format!("localhost:{port}"),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features,
         history_dir: Default::default(),
@@ -53,6 +54,7 @@ fn config_for(_server: SocketAddr, features: FeaturePolicy, route_id: &str, port
             insecure: true,
             ..RouteConfig::direct(route_id, format!("127.0.0.1:{port}"))
         }],
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }

@@ -54,12 +54,14 @@ fn config_for(server: SocketAddr, features: FeaturePolicy, routes: Vec<RouteConf
         server: format!("localhost:{}", server.port()),
         server_name: Some("localhost".to_owned()),
         auth_token: None,
+        local_api_key: None,
         transport: TransportKind::Tcp,
         features,
         history_dir: Default::default(),
         history_bytes: 0,
         local_addr: None,
         routes,
+        inject_headers: Vec::new(),
         secrets: Arc::new(|| None),
     }
 }
@@ -687,6 +689,166 @@ async fn head_committed_then_reset_never_reissues_on_another_route() {
     assert_port_closed(addr).await;
     server_a.stop().await;
     server_b.stop().await;
+}
+
+/// Local API key: no key configured preserves the existing unauthenticated
+/// behavior (all other e2e tests run with `local_api_key = None`), while a
+/// configured key gates the listener and never reaches the tunnel.
+#[tokio::test]
+async fn local_api_key_auth_gates_requests_and_is_never_forwarded() {
+    let server = FakeServer::start(|_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"ok"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+
+    let mut cfg = config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr));
+    cfg.local_api_key = Some("local-secret-key".to_owned());
+    cfg.inject_headers = vec![
+        (
+            "Authorization".to_owned(),
+            "Bearer upstream-secret".to_owned(),
+        ),
+        ("x-api-key".to_owned(), "upstream-key".to_owned()),
+    ];
+    let handle = Client::start(cfg, sink.clone())
+        .await
+        .expect("client starts");
+    let addr = handle.local_addr();
+
+    // Missing key -> 401 with a fixed body that never echoes the expected key.
+    let response = raw_http(
+        addr,
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 401, "raw: {:?}", response.raw);
+    assert_eq!(
+        response.body,
+        b"unauthorized: invalid or missing local API key".to_vec()
+    );
+    assert!(
+        !response
+            .raw
+            .windows(b"local-secret-key".len())
+            .any(|w| w == b"local-secret-key"),
+        "401 body must not echo the expected key: {:?}",
+        response.raw
+    );
+
+    // Wrong key -> 401.
+    let response = raw_http(
+        addr,
+        "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer wrong-key\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 401, "raw: {:?}", response.raw);
+
+    // No key has reached the tunnel yet.
+    assert!(
+        server.snapshot().requests.is_empty(),
+        "unauthenticated requests must never reach the tunnel"
+    );
+
+    // Bearer (case-insensitive scheme) accepted; upstream receives injected
+    // headers and never the local key.
+    let response = raw_http(
+        addr,
+        "POST /v1/messages HTTP/1.1\r\nAuthorization: bearer local-secret-key\r\nX-Custom: keep\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"ok");
+
+    // x-api-key accepted too.
+    let response = raw_http(
+        addr,
+        "POST /v1/messages HTTP/1.1\r\nx-api-key: local-secret-key\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"ok");
+
+    let requests = server.snapshot().requests;
+    assert_eq!(
+        requests.len(),
+        2,
+        "only the two authorized requests reach the tunnel"
+    );
+    for request in &requests {
+        assert_eq!(
+            request.headers.get("authorization"),
+            Some("Bearer upstream-secret"),
+            "injected upstream Authorization must be present"
+        );
+        assert_eq!(
+            request.headers.get("x-api-key"),
+            Some("upstream-key"),
+            "injected upstream x-api-key must be present"
+        );
+        for header in request.headers.iter() {
+            assert!(
+                !header.value.contains("local-secret-key"),
+                "local key leaked upstream in {}: {:?}",
+                header.name,
+                header.value
+            );
+        }
+    }
+    assert_eq!(requests[0].headers.get("x-custom"), Some("keep"));
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// When no local key is configured, incoming credential headers pass through
+/// unchanged (and injected headers, if any, still apply).
+#[tokio::test]
+async fn no_local_api_key_preserves_credential_passthrough() {
+    let server = FakeServer::start(|_| {
+        vec![Step::ServeRepeatedly(Response::ok(vec![
+            Bytes::from_static(b"ok"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes_for(server.addr)),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer client-value\r\nx-api-key: client-key\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+
+    let requests = server.snapshot().requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("authorization"),
+        Some("Bearer client-value")
+    );
+    assert_eq!(requests[0].headers.get("x-api-key"), Some("client-key"));
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
 }
 
 #[tokio::test]
