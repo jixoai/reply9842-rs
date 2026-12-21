@@ -659,6 +659,11 @@ async fn dial_tcp(
                 ),
             },
         },
+        RouteTarget::Service { .. } => {
+            return Err(SessionError::Protocol(
+                "service-direct route does not use the reply9842 tunnel".to_owned(),
+            ));
+        }
         RouteTarget::Proxy { proxy } => {
             // A URL this build cannot parse never reaches a wire, and it is
             // the **proxy route's** own configuration that is wrong: it is not
@@ -705,6 +710,7 @@ async fn dial_quic(
     // remove (see `Dialer.LocalAddr` in internal/transport/tunnel.go).
     let source = match &route.target {
         RouteTarget::Direct { local_addr } => local_addr.or(cfg.local_addr_ip()),
+        RouteTarget::Service { local_addr } => local_addr.or(cfg.local_addr_ip()),
         RouteTarget::Proxy { .. } => {
             // A proxy route never binds: CONNECT is a TCP tunnel opened by the
             // proxy process. QUIC cannot go through an HTTP/SOCKS proxy at all,
@@ -750,7 +756,9 @@ async fn dial_quic(
     // build: say why the dial cannot proceed, naming the fix, instead of
     // letting the generic "not compiled in" message hide the setting.
     let has_source = match &route.target {
-        RouteTarget::Direct { local_addr } => local_addr.is_some() || cfg.local_addr_ip().is_some(),
+        RouteTarget::Direct { local_addr } | RouteTarget::Service { local_addr } => {
+            local_addr.is_some() || cfg.local_addr_ip().is_some()
+        }
         RouteTarget::Proxy { .. } => cfg.local_addr_ip().is_some(),
     };
     if has_source {

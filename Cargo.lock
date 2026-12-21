@@ -605,11 +605,13 @@ dependencies = [
  "r9842-transport",
  "r9842-wire",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

@@ -299,6 +299,15 @@ pub enum RouteTarget {
         /// [`r9842_transport::proxy::ProxySpec::parse`].
         proxy: String,
     },
+    /// 服务直连: speak plain HTTPS (ALPN `http/1.1`) to the upstream service
+    /// (for example an EdgeOne-fronted API) without the reply9842 tunnel.
+    ///
+    /// This is the fallback line when the tunnel route is unreachable; the
+    /// request is forwarded as normalized HTTP over TLS to `server`.
+    Service {
+        /// Optional source IP to bind before connecting.
+        local_addr: Option<std::net::IpAddr>,
+    },
 }
 
 impl RouteTarget {
@@ -308,6 +317,7 @@ impl RouteTarget {
         match self {
             Self::Direct { .. } => "direct",
             Self::Proxy { .. } => "proxy",
+            Self::Service { .. } => "service",
         }
     }
 }
@@ -382,6 +392,15 @@ impl RouteConfig {
         }
     }
 
+    /// Creates an enabled service-direct route (HTTPS upstream, no tunnel).
+    #[must_use]
+    pub fn service(id: impl Into<String>, server: impl Into<String>) -> Self {
+        Self {
+            target: RouteTarget::Service { local_addr: None },
+            ..Self::direct(id, server)
+        }
+    }
+
     /// Splits `server` into host and port; port defaults to 28443.
     ///
     /// # Errors
@@ -411,6 +430,27 @@ impl RouteConfig {
             None => DEFAULT_TUNNEL_PORT,
         };
         Ok((host, port))
+    }
+
+    /// Authority used as the `Host` header for a service-direct route.
+    ///
+    /// `serverName` when configured, otherwise the host part of `server`.
+    /// Default ports are omitted (`https` 443 / `http` 80) so the vhost
+    /// matches what a browser or edge expects.
+    #[must_use]
+    pub fn service_authority(&self) -> String {
+        let (host, port) = split_host_port(&self.server).unwrap_or((self.server.clone(), None));
+        let authority_host = self
+            .server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(host);
+        match port {
+            Some(port) if port != 443 && port != 80 => format!("{authority_host}:{port}"),
+            _ => authority_host,
+        }
     }
 
     /// TLS SNI name: the explicit `server_name`, else the host part.
@@ -766,13 +806,24 @@ impl Config {
                     message: format!("route `{}`: weight must be positive and finite", route.id),
                 });
             }
-            if let RouteTarget::Direct { local_addr: none } = &route.target
-                && none.is_none()
-                && let Some(ip) = local_addr
-            {
-                route.target = RouteTarget::Direct {
-                    local_addr: Some(ip),
-                };
+            match &route.target {
+                RouteTarget::Direct { local_addr: none }
+                | RouteTarget::Service { local_addr: none }
+                    if none.is_none() =>
+                {
+                    if let Some(ip) = local_addr {
+                        route.target = match &route.target {
+                            RouteTarget::Direct { .. } => RouteTarget::Direct {
+                                local_addr: Some(ip),
+                            },
+                            RouteTarget::Service { .. } => RouteTarget::Service {
+                                local_addr: Some(ip),
+                            },
+                            RouteTarget::Proxy { .. } => unreachable!(),
+                        };
+                    }
+                }
+                _ => {}
             }
             route.host_port()?;
             route.sni()?;
@@ -822,7 +873,7 @@ mod tests {
 
     fn direct_route_local_addr(config: &Config, index: usize) -> Option<std::net::IpAddr> {
         match &config.routes[index].target {
-            RouteTarget::Direct { local_addr } => *local_addr,
+            RouteTarget::Direct { local_addr } | RouteTarget::Service { local_addr } => *local_addr,
             RouteTarget::Proxy { .. } => panic!("route {index} is a proxy route"),
         }
     }
@@ -931,6 +982,21 @@ mod tests {
     /// `local_api_key` is optional: absent and whitespace-only normalize to
     /// `None`, a real key is preserved, and control characters are a config
     /// error that never quotes the key.
+    #[test]
+    fn service_route_authority_uses_server_name_and_omits_default_ports() {
+        let mut route = RouteConfig::service("edge", "magpie.aiweb.xin:443");
+        assert_eq!(route.target.kind_str(), "service");
+        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+        route.server_name = Some("magpie.aiweb.xin".to_owned());
+        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+        route.server = "154.81.12.236:443".to_owned();
+        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+        route.server_name = None;
+        assert_eq!(route.service_authority(), "154.81.12.236");
+        route.server = "127.0.0.1:18443".to_owned();
+        assert_eq!(route.service_authority(), "127.0.0.1:18443");
+    }
+
     #[test]
     fn local_api_key_normalization_and_validation() {
         for value in [None, Some(String::new()), Some("  \t ".to_owned())] {

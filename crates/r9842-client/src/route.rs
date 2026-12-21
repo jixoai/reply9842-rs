@@ -585,87 +585,105 @@ impl RoutePolicy {
         excluded: &[usize],
         now: Instant,
     ) -> Result<Choice, crate::ClientError> {
-        let mut probe: Option<(usize, f64)> = None;
-        let mut best: Option<(usize, f64)> = None;
+        // Service-direct routes (`RouteTarget::Service`) are backup lines:
+        // they are only selected when every non-service route is excluded for
+        // this request (failed or unavailable). A healthy primary tunnel route
+        // therefore keeps owning traffic, and the service line takes over as
+        // soon as the primary fails before the response head.
+        for fallback_pass in [false, true] {
+            let mut probe: Option<(usize, f64)> = None;
+            let mut best: Option<(usize, f64)> = None;
 
-        for (index, candidate) in self.candidates.iter().enumerate() {
-            if excluded.contains(&index) {
-                continue;
-            }
-            let health = match candidate.health.lock() {
-                Ok(health) => health,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if !health.proven
-                && health
-                    .last_probe
-                    .map(|last| now.duration_since(last))
-                    .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
-            {
-                if probe
-                    .map(|(_, estimate)| estimate)
-                    .is_none_or(|estimate| health.estimate(bytes) < estimate)
-                {
-                    probe = Some((index, health.estimate(bytes)));
+            for (index, candidate) in self.candidates.iter().enumerate() {
+                if excluded.contains(&index) {
+                    continue;
                 }
-                continue;
+                let is_fallback = matches!(
+                    candidate.config.target,
+                    crate::config::RouteTarget::Service { .. }
+                );
+                if is_fallback != fallback_pass {
+                    continue;
+                }
+                let health = match candidate.health.lock() {
+                    Ok(health) => health,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !health.proven
+                    && health
+                        .last_probe
+                        .map(|last| now.duration_since(last))
+                        .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
+                {
+                    if probe
+                        .map(|(_, estimate)| estimate)
+                        .is_none_or(|estimate| health.estimate(bytes) < estimate)
+                    {
+                        probe = Some((index, health.estimate(bytes)));
+                    }
+                    continue;
+                }
+                let estimate = health.estimate(bytes) * health.penalty(now);
+                if best
+                    .map(|(_, value)| value)
+                    .is_none_or(|value| estimate < value)
+                {
+                    best = Some((index, estimate));
+                }
             }
-            let estimate = health.estimate(bytes) * health.penalty(now);
-            if best
-                .map(|(_, value)| value)
-                .is_none_or(|value| estimate < value)
-            {
-                best = Some((index, estimate));
+
+            if let Some((index, _)) = probe {
+                let candidate = &self.candidates[index];
+                if let Ok(mut health) = candidate.health.lock() {
+                    health.last_probe = Some(now);
+                    health.last_used = Some(now);
+                }
+                return Ok(Choice {
+                    index,
+                    route_id: candidate.config.id.clone(),
+                    estimate: self.estimate_of(index, bytes),
+                    reason: "explore-unproven".to_owned(),
+                });
+            }
+
+            if let Some((index, estimate)) = best {
+                let candidate = &self.candidates[index];
+                if let Ok(mut health) = candidate.health.lock() {
+                    health.last_used = Some(now);
+                }
+                // The reason names the strongest down-weighting among the
+                // candidates that lost, not the winner's own (zero) failure
+                // count: "failure 4 of route A made route B win" is the
+                // decision that actually happened. The number is the raw
+                // consecutive count, the same figure a snapshot shows; the
+                // penalty that decided the pick also scales it by time, and
+                // a log line cannot name a multiplier without its `now`.
+                let worst_failures = self
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(candidate_index, _)| *candidate_index != index)
+                    .filter_map(|(_, candidate)| {
+                        candidate.health.lock().ok().map(|health| health.failures)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let reason = if worst_failures > 0 {
+                    format!("lowest-est-after-downweight (peer-failures={worst_failures})")
+                } else {
+                    "lowest-est".to_owned()
+                };
+                return Ok(Choice {
+                    index,
+                    route_id: candidate.config.id.clone(),
+                    estimate,
+                    reason,
+                });
             }
         }
 
-        if let Some((index, _)) = probe {
-            let candidate = &self.candidates[index];
-            if let Ok(mut health) = candidate.health.lock() {
-                health.last_probe = Some(now);
-                health.last_used = Some(now);
-            }
-            return Ok(Choice {
-                index,
-                route_id: candidate.config.id.clone(),
-                estimate: self.estimate_of(index, bytes),
-                reason: "explore-unproven".to_owned(),
-            });
-        }
-
-        let Some((index, estimate)) = best else {
-            return Err(crate::ClientError::Config {
-                message: "every route was excluded for this request".to_owned(),
-            });
-        };
-        let candidate = &self.candidates[index];
-        if let Ok(mut health) = candidate.health.lock() {
-            health.last_used = Some(now);
-        }
-        // The reason names the strongest down-weighting among the candidates
-        // that lost, not the winner's own (zero) failure count: "failure 4 of
-        // route A made route B win" is the decision that actually happened.
-        // The number is the raw consecutive count, the same figure a snapshot
-        // shows; the penalty that decided the pick also scales it by time, and
-        // a log line cannot name a multiplier without its `now`.
-        let worst_failures = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(candidate_index, _)| *candidate_index != index)
-            .filter_map(|(_, candidate)| candidate.health.lock().ok().map(|health| health.failures))
-            .max()
-            .unwrap_or(0);
-        let reason = if worst_failures > 0 {
-            format!("lowest-est-after-downweight (peer-failures={worst_failures})")
-        } else {
-            "lowest-est".to_owned()
-        };
-        Ok(Choice {
-            index,
-            route_id: candidate.config.id.clone(),
-            estimate,
-            reason,
+        Err(crate::ClientError::Config {
+            message: "every route was excluded for this request".to_owned(),
         })
     }
 
@@ -1292,6 +1310,41 @@ mod tests {
         // Route 1 is proven and, at a large size, dominates.
         let choice = policy.pick(10_000_000, &[]).unwrap();
         assert_eq!(choice.route_id, "wide", "{choice:?}");
+    }
+
+    #[test]
+    fn service_route_is_a_fallback_line() {
+        let policy = RoutePolicy::new(&[
+            route("ip-direct", 1.0),
+            crate::config::RouteConfig::service("service-direct", "magpie.aiweb.xin:443"),
+        ])
+        .unwrap();
+        // Primary tunnel route is probed first; the unproven service line is
+        // not explored while the primary is available and proven.
+        let first = policy.pick(1000, &[]).unwrap();
+        assert_eq!(first.route_id, "ip-direct");
+        policy.observe_success(0, 1000, Duration::from_millis(10));
+        let second = policy.pick(1000, &[]).unwrap();
+        assert_eq!(second.route_id, "ip-direct", "{second:?}");
+        // Excluding the primary (it failed before head) selects the service line.
+        let fallback = policy.pick(1000, &[0]).unwrap();
+        assert_eq!(fallback.route_id, "service-direct");
+        assert_eq!(fallback.reason, "explore-unproven");
+        policy.observe_success(1, 1000, Duration::from_millis(20));
+        // Once proven, the primary still wins whenever it is available.
+        let again = policy.pick(1000, &[]).unwrap();
+        assert_eq!(again.route_id, "ip-direct", "{again:?}");
+    }
+
+    #[test]
+    fn service_only_configuration_is_selectable() {
+        let policy = RoutePolicy::new(&[crate::config::RouteConfig::service(
+            "service-direct",
+            "magpie.aiweb.xin:443",
+        )])
+        .unwrap();
+        let choice = policy.pick(1000, &[]).unwrap();
+        assert_eq!(choice.route_id, "service-direct");
     }
 
     #[test]

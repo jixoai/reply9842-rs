@@ -19,6 +19,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 r9842-codec = { path = "../r9842-codec" }
 r9842-history = { path = "../r9842-history" }

@@ -65,6 +65,31 @@ fn client_config(
     Ok(Arc::new(config))
 }
 
+/// Builds a rustls client configuration for a plain HTTPS upstream
+/// (non-tunnel), advertising ALPN `http/1.1`.
+///
+/// The tunnel connector (`reply9842/3`) cannot be reused for service-direct
+/// routes: the upstream edge terminates normal HTTPS, so the ALPN list and the
+/// post-handshake ALPN check differ.
+pub fn https_client_config(insecure: bool) -> Result<Arc<ClientConfig>, TransportError> {
+    let provider = crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .map_err(config_error)?;
+    let mut config = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier::new(provider)))
+            .with_no_client_auth()
+    } else {
+        builder
+            .with_root_certificates(webpki_root_store())
+            .with_no_client_auth()
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
 fn config_error(err: rustls::Error) -> TransportError {
     TransportError::config(err.to_string())
 }

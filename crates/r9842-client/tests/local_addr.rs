@@ -263,6 +263,8 @@ fn a_route_value_is_carried_into_the_normalized_config() {
             Some("10.0.0.2".parse().expect("literal")),
             "the route's own address must survive normalization"
         ),
-        RouteTarget::Proxy { .. } => panic!("direct route expected"),
+        RouteTarget::Proxy { .. } | RouteTarget::Service { .. } => {
+            panic!("direct route expected")
+        }
     }
 }

@@ -907,7 +907,9 @@ mod tests {
                     )))
                 );
             }
-            RouteTarget::Proxy { .. } => panic!("the CLI builds a direct route"),
+            RouteTarget::Proxy { .. } | RouteTarget::Service { .. } => {
+                panic!("the CLI builds a direct route")
+            }
         }
     }
 

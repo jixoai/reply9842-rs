@@ -135,6 +135,8 @@ impl RouteSpec {
         let mut route = if self.kind == "proxy" {
             let proxy = self.proxy.clone().unwrap_or_default();
             RouteConfig::proxy(self.id.clone(), self.server.clone(), proxy)
+        } else if self.kind == "service" {
+            RouteConfig::service(self.id.clone(), self.server.clone())
         } else {
             RouteConfig::direct(self.id.clone(), self.server.clone())
         };
@@ -766,7 +768,8 @@ fn route_rows(routes: &[RouteConfig]) -> Vec<nsh_core::JsonValue> {
                 r9842_client::RouteTarget::Proxy { proxy } => {
                     nsh_core::JsonValue::String(proxy.clone())
                 }
-                r9842_client::RouteTarget::Direct { .. } => nsh_core::JsonValue::Null,
+                r9842_client::RouteTarget::Direct { .. }
+                | r9842_client::RouteTarget::Service { .. } => nsh_core::JsonValue::Null,
             };
             nsh_core::JsonValue::Object(
                 [
@@ -1173,7 +1176,8 @@ impl Listener {
                 server_name: route.server_name.clone(),
                 proxy: match &route.target {
                     r9842_client::RouteTarget::Proxy { proxy } => Some(proxy.clone()),
-                    r9842_client::RouteTarget::Direct { .. } => None,
+                    r9842_client::RouteTarget::Direct { .. }
+                    | r9842_client::RouteTarget::Service { .. } => None,
                 },
                 insecure: route.insecure,
                 enabled: route.enabled,

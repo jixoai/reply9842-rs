@@ -59,12 +59,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use r9842_codec::{BaseId, compress, encode_dcz2, pick_body_level};
 use r9842_history::{DiskHistory, PickedBase};
 use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, Toggle};
+use crate::config::{Config, RouteConfig, RouteTarget, Toggle};
 use crate::error::{
     ClientError, SessionError, SessionErrorExt, StreamError, retryable_before_head,
 };
@@ -72,6 +73,7 @@ use crate::events::{Event, EventSink, Record, unix_millis};
 use crate::idem::{IdemMaterial, derive};
 use crate::normalize::NormalizedRequest;
 use crate::route::RoutePolicy;
+use crate::service;
 use crate::session::{DEFAULT_HEAD_TIMEOUT, RequestSpec, ResumeOutcome, ResumeSpec};
 use crate::tunnel::{Leased, RoutePool, is_transient_dial_error};
 
@@ -374,6 +376,74 @@ impl Engine {
                     return self.fail(record, head, &body).await;
                 }
             };
+            if matches!(route.target, RouteTarget::Service { .. }) {
+                record.transport = "https";
+                let exchange = self
+                    .service_exchange(
+                        &plan,
+                        request_id,
+                        &route,
+                        &mut head,
+                        &body,
+                        &down_raw,
+                        &mut record,
+                    )
+                    .await;
+                match exchange {
+                    Exchange::Completed { clean: _ } => {
+                        record.err = String::new();
+                        record.err_hint = String::new();
+                        self.policy.observe_success(
+                            choice.index,
+                            record.up_wire.saturating_add(record.down_wire),
+                            started.elapsed(),
+                        );
+                        record.ms_total =
+                            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                        self.sink.emit(Event::Completed {
+                            record: record.clone(),
+                        });
+                        self.remember(&plan);
+                        return Outcome {
+                            record,
+                            completed: true,
+                        };
+                    }
+                    Exchange::Failed(error, written) => {
+                        self.policy.observe_failure(choice.index);
+                        record.err = error.summary();
+                        record.err_hint = error.hint().unwrap_or_default();
+                        let head_uncommitted = head.is_some();
+                        if written == 0
+                            && head_uncommitted
+                            && self.fail_before_head_is_retryable(&error)
+                        {
+                            excluded.push(choice.index);
+                            if excluded.len() < enabled_routes {
+                                continue;
+                            }
+                        }
+                        if head_uncommitted {
+                            return self.fail(record, head, &body).await;
+                        }
+                        return self.abort(record, &body).await;
+                    }
+                    Exchange::DownstreamGone => {
+                        record.err = "downstream gone".to_owned();
+                        record.err_hint = String::new();
+                        record.ms_total =
+                            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                        self.sink.emit(Event::Failed {
+                            record: record.clone(),
+                        });
+                        return Outcome {
+                            record,
+                            completed: false,
+                        };
+                    }
+                }
+            }
+
             let Some(pool) = self.pools.get(choice.index) else {
                 record.err = "route pool index out of range".to_owned();
                 record.err_hint = String::new();
@@ -537,6 +607,102 @@ impl Engine {
                         record,
                         completed: false,
                     };
+                }
+            }
+        }
+    }
+
+    /// Forwards a normalized request over plain HTTPS to a service-direct
+    /// route (ALPN `http/1.1`). Unlike tunnel routes there is no HELLO, no
+    /// delta/resume and no pooled session: each exchange opens one HTTPS
+    /// connection, streams the response, and closes it.
+    #[allow(clippy::too_many_arguments)]
+    async fn service_exchange(
+        self: &Arc<Self>,
+        plan: &RequestPlan,
+        request_id: u64,
+        route: &RouteConfig,
+        head_slot: &mut Option<tokio::sync::oneshot::Sender<HeadInfo>>,
+        body: &BodySender,
+        down_raw: &Arc<AtomicU64>,
+        record: &mut Record,
+    ) -> Exchange {
+        let request = match service::build_request(
+            route,
+            &plan.request.method,
+            &plan.request.path,
+            &plan.request.headers,
+            &plan.request.body,
+        ) {
+            Ok(request) => request,
+            Err(error) => return Exchange::Failed(error, 0),
+        };
+        record.up_raw = plan.request.body.len() as u64;
+        record.up_wire = plan.request.body.len() as u64;
+        let started = Instant::now();
+        let mut exchange =
+            match service::send(route, &self.config, request, DEFAULT_HEAD_TIMEOUT).await {
+                Ok(exchange) => exchange,
+                Err(error) => return Exchange::Failed(error, down_raw.load(Ordering::SeqCst)),
+            };
+        let status = exchange.response().status().as_u16();
+        let headers = service::response_headers(exchange.response().headers());
+        record.status = status;
+        record.response_encoding = "identity";
+        record.ms_wire = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        record.ms_upstream = record.ms_wire;
+        self.sink.emit(Event::Headed {
+            request_id,
+            status,
+            encoding: "identity",
+            ms_wire: record.ms_wire,
+        });
+        if let Some(sender) = head_slot.take() {
+            let _ = sender.send(HeadInfo {
+                status,
+                headers,
+                encoding: "identity",
+            });
+        }
+
+        let mut incoming = exchange.take_response().into_body();
+        loop {
+            let frame = tokio::select! {
+                _closed = body.closed() => {
+                    record.down_raw = down_raw.load(Ordering::SeqCst);
+                    return Exchange::DownstreamGone;
+                }
+                frame = incoming.frame() => frame,
+            };
+            match frame {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let chunk_len = data.len() as u64;
+                        if body.send(Ok(data)).await.is_err() {
+                            record.down_raw = down_raw.load(Ordering::SeqCst);
+                            return Exchange::DownstreamGone;
+                        }
+                        let total = down_raw.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
+                        record.down_raw = total;
+                        record.down_wire = record.down_wire.saturating_add(chunk_len);
+                        self.sink.emit(Event::Bytes {
+                            request_id,
+                            down_raw: total,
+                            down_wire: record.down_wire,
+                        });
+                    }
+                }
+                Some(Err(_)) => {
+                    return Exchange::Failed(
+                        SessionError::Io(std::io::Error::other("service response stream failed")),
+                        down_raw.load(Ordering::SeqCst),
+                    );
+                }
+                None => {
+                    return Exchange::Completed { clean: true };
                 }
             }
         }

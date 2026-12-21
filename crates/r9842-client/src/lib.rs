@@ -47,6 +47,7 @@ pub mod idem;
 pub mod normalize;
 pub mod pipeline;
 pub mod route;
+pub mod service;
 pub mod session;
 pub mod target;
 pub mod tunnel;
