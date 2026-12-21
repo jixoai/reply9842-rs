@@ -136,24 +136,58 @@ fn serve(config: Config, sink: Arc<EventLogger>) -> Result<(), String> {
 /// Performs one HELLO against the first enabled route so a bad server,
 /// certificate or token fails the process instead of every request.
 fn probe_tunnel(config: &Config) -> Result<(), String> {
-    let route = config
-        .routes
-        .iter()
-        .find(|route| route.enabled)
-        .cloned()
-        .ok_or_else(|| "invalid configuration: no enabled route".to_owned())?;
+    let enabled: Vec<_> = config.routes.iter().filter(|route| route.enabled).collect();
+    if enabled.is_empty() {
+        return Err("invalid configuration: no enabled route".to_owned());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("failed to build the probe runtime: {error}"))?;
     let pool = RoutePool::new();
-    let leased = runtime
-        .block_on(pool.take(&route, config, PROBE_HEAD_TIMEOUT))
-        .map_err(|error| format!("tunnel handshake to {} failed: {error}", route.server))?;
-    eprintln!("r9842: tunnel handshake ok ({})", leased.transport);
-    drop(leased);
+    let mut last_error: Option<String> = None;
+    let mut probed_service = false;
+    for route in &enabled {
+        if matches!(route.target, r9842_client::RouteTarget::Service { .. }) {
+            // Service-direct lines speak plain HTTPS; they have no reply9842
+            // HELLO to probe. Start-up only needs them present as a fallback.
+            probed_service = true;
+            continue;
+        }
+        match runtime.block_on(pool.take(route, config, PROBE_HEAD_TIMEOUT)) {
+            Ok(leased) => {
+                eprintln!(
+                    "r9842: tunnel handshake ok ({}) route={}",
+                    leased.transport, route.id
+                );
+                drop(leased);
+                runtime.shutdown_timeout(std::time::Duration::from_millis(0));
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(format!(
+                    "tunnel handshake to {} failed: {error}",
+                    route.server
+                ));
+            }
+        }
+    }
     runtime.shutdown_timeout(std::time::Duration::from_millis(0));
-    Ok(())
+    if probed_service && last_error.is_none() {
+        eprintln!("r9842: service-direct route configured (HTTPS fallback, no tunnel handshake)");
+        return Ok(());
+    }
+    if probed_service {
+        // A service-direct fallback is configured: start even when the primary
+        // tunnel line is unreachable — the kernel will route requests to the
+        // service line until the primary recovers.
+        eprintln!(
+            "r9842: WARNING: {}; continuing with service-direct fallback",
+            last_error.unwrap_or_default()
+        );
+        return Ok(());
+    }
+    Err(last_error.unwrap_or_else(|| "tunnel handshake failed".to_owned()))
 }
 
 /// Blocks until `SIGINT` or `SIGTERM`; returns the signal name.

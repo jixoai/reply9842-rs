@@ -76,6 +76,10 @@ Flags:
   -no-replay           alias for -replay off
                        (the old `auto` value was removed: downlink defaults
                        off, replay defaults on; write on/off explicitly)
+  -route NAME:KIND:SERVER[|PROXY]
+                       add a route (repeatable, after -server): KIND is
+                       direct|proxy|relay|service; service speaks plain HTTPS
+                       (ALPN http/1.1) to an edge/origin as a fallback line
   -log PATH            write JSONL events here (default stdout)
   -version             print version and exit
   -h, --help           print this help and exit
@@ -141,6 +145,11 @@ pub struct Args {
     pub replay: Toggle,
     /// JSONL event log path; `None` writes to stdout.
     pub log: Option<PathBuf>,
+    /// Additional route specs (`-route`), repeated in priority order:
+    /// `name:kind:server[:proxy]`. `kind` is `direct`/`proxy`/`relay`/`service`.
+    /// The `-server` flag still supplies the primary direct route when present;
+    /// a repeated `-route` is appended after it.
+    pub routes: Vec<String>,
 }
 
 impl Default for Args {
@@ -159,6 +168,7 @@ impl Default for Args {
             downlink: Toggle::Off,
             replay: Toggle::On,
             log: None,
+            routes: Vec::new(),
         }
     }
 }
@@ -198,7 +208,91 @@ impl Args {
         config.history_dir = self.history_dir.clone();
         config.history_bytes = self.history_mb.saturating_mul(MIB);
         config.routes = vec![route];
+        for spec in &self.routes {
+            // Parsed and validated in `parse`; the stored value is the
+            // canonical `name:kind:server[|proxy]` spelling.
+            if let Ok(parsed) = RouteSpec::parse(spec) {
+                config.routes.push(parsed.to_route());
+            }
+        }
         config
+    }
+}
+
+/// One `-route` flag value: `name:kind:server[:proxy]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSpec {
+    /// Route id (`name`).
+    pub id: String,
+    /// `direct`, `proxy`, `relay`, or `service`.
+    pub kind: String,
+    /// Tunnel/edge authority `host:port`.
+    pub server: String,
+    /// Optional proxy URL for `proxy` routes.
+    pub proxy: Option<String>,
+}
+
+impl RouteSpec {
+    /// Parses one `-route` value:
+    /// `name:kind:server` or `name:proxy:server|proxy-url`.
+    /// `kind` is one of `direct|proxy|relay|service`; the server authority is
+    /// validated by [`validate_server`].
+    pub fn parse(spec: &str) -> Result<Self, ArgError> {
+        let (id, rest) = spec.split_once(':').ok_or_else(|| {
+            ArgError::new(format!(
+                "invalid -route `{spec}`: expected name:kind:server[|proxy]"
+            ))
+        })?;
+        let (kind_raw, rest) = rest.split_once(':').ok_or_else(|| {
+            ArgError::new(format!(
+                "invalid -route `{spec}`: expected name:kind:server[|proxy]"
+            ))
+        })?;
+        let id = id.trim();
+        let kind = kind_raw.trim().to_ascii_lowercase();
+        let (server, proxy) = match rest.split_once('|') {
+            Some((server, proxy)) => (server.trim().to_owned(), Some(proxy.trim().to_owned())),
+            None => (rest.trim().to_owned(), None),
+        };
+        if id.is_empty() || server.is_empty() {
+            return Err(ArgError::new(format!(
+                "invalid -route `{spec}`: name and server are required"
+            )));
+        }
+        match kind.as_str() {
+            "direct" | "proxy" | "relay" | "service" => {}
+            _ => {
+                return Err(ArgError::new(format!(
+                    "invalid -route kind `{kind}`: expected direct, proxy, relay or service"
+                )));
+            }
+        }
+        if kind == "proxy" && proxy.as_deref().unwrap_or("").is_empty() {
+            return Err(ArgError::new(format!(
+                "invalid -route `{spec}`: proxy routes need |http://proxy-host:port"
+            )));
+        }
+        validate_server(&server)?;
+        Ok(Self {
+            id: id.to_owned(),
+            kind,
+            server,
+            proxy,
+        })
+    }
+
+    /// Builds the kernel route represented by this spec.
+    #[must_use]
+    pub fn to_route(&self) -> RouteConfig {
+        match self.kind.as_str() {
+            "proxy" => RouteConfig::proxy(
+                self.id.clone(),
+                self.server.clone(),
+                self.proxy.clone().unwrap_or_default(),
+            ),
+            "service" => RouteConfig::service(self.id.clone(), self.server.clone()),
+            _ => RouteConfig::direct(self.id.clone(), self.server.clone()),
+        }
     }
 }
 
@@ -347,6 +441,21 @@ where
                 let off = bool_value(name, inline)?;
                 args.replay = if off { Toggle::Off } else { Toggle::On };
                 no_replay = off;
+            }
+            "route" => {
+                let value = take_value(name, inline, &tokens, &mut index)?;
+                args.routes.push(
+                    RouteSpec::parse(&value)?.id
+                        + ":"
+                        + &RouteSpec::parse(&value)?.kind
+                        + ":"
+                        + &RouteSpec::parse(&value)?.server
+                        + &RouteSpec::parse(&value)?
+                            .proxy
+                            .as_ref()
+                            .map(|p| format!("|{p}"))
+                            .unwrap_or_default(),
+                );
             }
             "log" => {
                 args.log = Some(PathBuf::from(take_value(
@@ -946,5 +1055,70 @@ mod tests {
         let inline = run_args(&["-server", "a:1", "-local-addr=10.0.0.5"]);
         assert_eq!(spaced.local_addr, inline.local_addr);
         assert_eq!(spaced.local_addr, "10.0.0.5");
+    }
+}
+
+#[cfg(test)]
+mod route_flag_tests {
+    use super::*;
+
+    #[test]
+    fn service_route_flag_builds_service_fallback() {
+        let parsed = RouteSpec::parse("service-direct:service:magpie.aiweb.xin:443").unwrap();
+        assert_eq!(parsed.id, "service-direct");
+        assert_eq!(parsed.kind, "service");
+        assert_eq!(parsed.server, "magpie.aiweb.xin:443");
+        let route = parsed.to_route();
+        assert!(matches!(route.target, RouteTarget::Service { .. }));
+        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+    }
+
+    #[test]
+    fn proxy_route_flag_uses_pipe_for_proxy_url() {
+        let parsed =
+            RouteSpec::parse("clash:proxy:154.81.12.236:28444|http://127.0.0.1:17890").unwrap();
+        assert_eq!(parsed.proxy.as_deref(), Some("http://127.0.0.1:17890"));
+        assert_eq!(parsed.server, "154.81.12.236:28444");
+        assert!(matches!(
+            parsed.to_route().target,
+            RouteTarget::Proxy { .. }
+        ));
+        assert!(RouteSpec::parse("clash:proxy:154.81.12.236:28444").is_err());
+    }
+
+    #[test]
+    fn unknown_route_kind_is_rejected() {
+        let err = RouteSpec::parse("edge:edge:magpie.aiweb.xin:443").unwrap_err();
+        assert!(
+            err.message()
+                .contains("expected direct, proxy, relay or service")
+        );
+    }
+
+    #[test]
+    fn repeated_route_flags_append_after_primary() {
+        let Parsed::Run(args) = parse(
+            [
+                "-server",
+                "154.81.12.236:28444",
+                "-server-name",
+                "magpie.aiweb.xin",
+                "-route",
+                "service-direct:service:magpie.aiweb.xin:443",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected run");
+        };
+        let config = args.config();
+        assert_eq!(config.routes.len(), 2);
+        assert_eq!(config.routes[0].id, "default");
+        assert_eq!(config.routes[1].id, "service-direct");
+        assert!(matches!(
+            config.routes[1].target,
+            RouteTarget::Service { .. }
+        ));
     }
 }
