@@ -261,37 +261,42 @@ fn explain_target(server: &str) -> String {
 /// What is wrong with a proxy URL, or `None` when the parser would accept it.
 ///
 /// The transport's own parser (`r9842_transport::proxy::ProxySpec`) is the
-/// authority; this mirrors its three rejections in the field's words so the
-/// panel can say "must start with http:// or socks5://" instead of the
-/// transport's error, which names a module (`ProxySpec`) and a scheme list in
-/// English. The v3 transport implements plain `http` and refuses `socks5`
-/// dialing, so a `socks5://` value is accepted by the parser and then fails at
-/// dial time — that distinction is stated where it matters (the row's
-/// 代理 hint), not invented here.
+/// authority; this mirrors its rejections in the field's words. Supported
+/// schemes are `http://`, `https://`, `socks5://` and `socks5h://`, with
+/// optional `user:pass@` credentials.
 fn explain_proxy(proxy: &str) -> Option<String> {
     let Some((scheme, rest)) = proxy.split_once("://") else {
         return Some(format!(
-            "{proxy:?} 少了协议头：写成 http:// 或 socks5:// 开头，如 http://127.0.0.1:17890"
+            "{proxy:?} 少了协议头：写成 http:// 、https:// 、socks5:// 或 socks5h:// 开头，如 http://127.0.0.1:17890"
         ));
     };
     if !matches!(
         scheme.to_ascii_lowercase().as_str(),
-        "http" | "socks5" | "socks5h"
+        "http" | "https" | "socks5" | "socks5h"
     ) {
         return Some(format!(
-            "协议 {scheme:?} 不支持：只接受 http:// 、socks5:// 或 socks5h://"
+            "协议 {scheme:?} 不支持：只接受 http:// 、https:// 、socks5:// 或 socks5h://"
         ));
-    };
+    }
     if rest.is_empty() {
         return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:17890"));
     }
-    if rest.contains('@') {
-        return Some("不支持代理用户名密码：去掉 user:pass@ 部分".to_owned());
+    if rest.matches('@').count() > 1 {
+        return Some("代理 URL 里用户名/密码中的 @ 要写成 %40，只保留一个 @".to_owned());
     }
-    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    let hostpart = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+    if hostpart.is_empty() {
+        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:17890"));
+    }
+    if hostpart.contains('/') || hostpart.contains('?') || hostpart.contains('#') {
         return Some(format!(
             "{proxy:?} 带了路径/查询：只写协议 + host:port，如 http://127.0.0.1:17890"
         ));
+    }
+    if let Some((user, _)) = rest.split_once('@').map(|(u, _)| (u, ())) {
+        if user.starts_with(':') {
+            return Some("代理用户名不能为空：写成 user:pass@host:port 或去掉 @ 部分".to_owned());
+        }
     }
     None
 }
@@ -3068,6 +3073,24 @@ mod tests {
         let error = listener.probe(bare).err().expect("a proxy without a scheme");
         assert!(error.contains("少了协议头"), "{error}");
         assert!(error.contains("http://"), "{error}");
+
+        // Supported forms pass validation: https, socks5/socks5h and credentials.
+        for accepted in [
+            "https://proxy.example:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:pass@127.0.0.1:1080",
+            "http://user:p%40ss@127.0.0.1:17890",
+        ] {
+            assert!(explain_proxy(accepted).is_none(), "{accepted} should be accepted");
+        }
+        for rejected in [
+            "ftp://proxy.example:21",
+            "http://:pass@127.0.0.1:17890",
+            "http://a@b@127.0.0.1:17890",
+            "socks5://127.0.0.1:1080/path",
+        ] {
+            assert!(explain_proxy(rejected).is_some(), "{rejected} should be rejected");
+        }
         listener.stop();
     }
 }

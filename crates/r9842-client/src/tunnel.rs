@@ -306,9 +306,10 @@ impl RoutePool {
         let timeouts = Timeouts {
             wait: Some(POOL_WAIT_TIMEOUT),
             // Deadpool's own create deadline is the outer bound; the inner one
-            // lives in `dial_with_backoff`. Both read the same value so a test
-            // shortens the whole dial with one argument.
-            create: Some(dial_budget),
+            // lives in `dial_with_backoff`. Give the inner timeout a small
+            // margin so the real dial error (e.g. "TCP connect timed out")
+            // surfaces instead of deadpool's generic create timeout racing it.
+            create: Some(dial_budget + Duration::from_millis(250)),
             recycle: Some(Duration::from_secs(2)),
         };
         let pool = Pool::builder(SessionManager {
@@ -384,11 +385,9 @@ impl RoutePool {
             Ok(params) => params,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let needs_rebind = params.as_ref().is_none_or(|params| {
-            params.route.id != route.id
-                || params.route.server != route.server
-                || params.head_timeout != head_timeout
-        });
+        let needs_rebind = params
+            .as_ref()
+            .is_none_or(|params| params.route != *route || params.head_timeout != head_timeout);
         if needs_rebind {
             *params = Some(Arc::new(DialParams {
                 route: route.clone(),
@@ -549,18 +548,19 @@ async fn dial_within(
         ..SessionConfig::default()
     };
 
-    // The **target's** name is resolved locally on both route kinds: a direct
-    // route dials the address it yields, and a proxy route sends its
-    // `host:port` to the proxy as the authority form (the `socks5h`-style
-    // remote-DNS shape applies to the proxy's own lookup, not this one).
-    // Neither outcome is a session protocol event (#23): a direct route gets
-    // the resolver's own words as an IO fault (no `protocol violation:` prefix
-    // and no invented proxy), a proxy route gets the `proxy error:` prefix the
-    // failure buckets key on.
-    let proxied = matches!(route.target, RouteTarget::Proxy { .. });
+    // A proxy route hands the configured `host:port` authority to the proxy
+    // verbatim (remote DNS): resolving it locally would feed Fake-IP or a
+    // stale local record into CONNECT/SOCKS5. Direct routes still resolve
+    // locally and try each address.
+    if matches!(route.target, RouteTarget::Proxy { .. }) {
+        if transport == Transport::Quic {
+            return Err(proxy_quic_error());
+        }
+        return dial_proxy(route, cfg, &host, port, &sni, &session_cfg).await;
+    }
     let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
         dns_error_for(
-            proxied,
+            false,
             format!("DNS lookup for {host}:{port} failed: {source}"),
         )
     })?;
@@ -577,10 +577,65 @@ async fn dial_within(
     }
     Err(last_error.unwrap_or_else(|| {
         dns_error_for(
-            proxied,
+            false,
             format!("DNS lookup for {host}:{port} returned no addresses"),
         )
     }))
+}
+
+/// A proxy route's dial: the proxy resolves the target name; the route's SNI
+/// and `insecure` flag apply to the tunnel TLS endpoint behind the proxy.
+async fn dial_proxy(
+    route: &RouteConfig,
+    cfg: &Config,
+    host: &str,
+    port: u16,
+    sni: &str,
+    session_cfg: &SessionConfig,
+) -> Result<PooledSession, SessionError> {
+    let RouteTarget::Proxy { proxy } = &route.target else {
+        return Err(SessionError::Protocol(
+            "dial_proxy called for a non-proxy route".to_owned(),
+        ));
+    };
+    let connector = if route.insecure {
+        TlsConnector::insecure()
+    } else {
+        TlsConnector::verified()
+    }
+    .map_err(|source| SessionError::Protocol(source.to_string()))?;
+    let spec = r9842_transport::proxy::ProxySpec::parse(proxy)
+        .map_err(|source| SessionError::Proxy(source.to_string()))?
+        .with_insecure(route.insecure);
+    let authority = route_authority(host, port);
+    let stream: BoxedStream = Box::new(
+        connector
+            .connect_via_proxy_authority(&spec, &authority, sni)
+            .await
+            .map_err(|source| transport_error_on(source, RouteAttribution::Proxy))?,
+    );
+    let session = Session::handshake(stream, session_cfg.clone()).await?;
+    let _ = cfg;
+    Ok(PooledSession {
+        session,
+        transport: "tcp",
+    })
+}
+
+fn route_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn proxy_quic_error() -> SessionError {
+    SessionError::Proxy(
+        "a proxy route cannot carry QUIC: HTTP CONNECT and SOCKS5 are TCP tunnels; \
+         use transport tcp or auto"
+            .to_owned(),
+    )
 }
 
 /// Attributes a **target** name that failed to resolve (#23).
@@ -664,21 +719,10 @@ async fn dial_tcp(
                 "service-direct route does not use the reply9842 tunnel".to_owned(),
             ));
         }
-        RouteTarget::Proxy { proxy } => {
-            // A URL this build cannot parse never reaches a wire, and it is
-            // the **proxy route's** own configuration that is wrong: it is not
-            // a session protocol event (#23). `Proxy` carries the `proxy
-            // error:` prefix and keeps the parser's `invalid transport
-            // configuration: …` sentence inside (the GUI files it under 配置
-            // by matching that sentence, which outranks the prefix).
-            let spec = r9842_transport::proxy::ProxySpec::parse(proxy)
-                .map_err(|source| SessionError::Proxy(source.to_string()))?;
-            Box::new(
-                connector
-                    .connect_via_proxy_authority(&spec, &authority(address), sni)
-                    .await
-                    .map_err(|source| transport_error_on(source, RouteAttribution::Proxy))?,
-            )
+        RouteTarget::Proxy { .. } => {
+            return Err(SessionError::Protocol(
+                "proxy routes dial through dial_proxy, not dial_tcp".to_owned(),
+            ));
         }
     };
     let session = Session::handshake(stream, session_cfg.clone()).await?;
@@ -716,11 +760,7 @@ async fn dial_quic(
             // proxy process. QUIC cannot go through an HTTP/SOCKS proxy at all,
             // so this combination normally fails at the transport, and burning
             // a handshake first would only add a misleading timeout.
-            return Err(SessionError::Protocol(
-                "a proxy route cannot carry QUIC: HTTP CONNECT and SOCKS5 are TCP tunnels; \
-                 use transport tcp or auto"
-                    .to_owned(),
-            ));
+            return Err(proxy_quic_error());
         }
     };
     let connection = match source {
@@ -796,13 +836,6 @@ async fn connect_bound(
         Err(SessionError::UnsupportedFeature(
             "source-address binding is not compiled in".to_owned(),
         ))
-    }
-}
-
-fn authority(address: std::net::SocketAddr) -> String {
-    match address {
-        std::net::SocketAddr::V4(addr) => format!("{}:{}", addr.ip(), addr.port()),
-        std::net::SocketAddr::V6(addr) => format!("[{}]:{}", addr.ip(), addr.port()),
     }
 }
 
@@ -925,8 +958,7 @@ mod tests {
 
     #[test]
     fn authority_formats_ipv6_with_brackets() {
-        let addr: std::net::SocketAddr = "[::1]:28443".parse().unwrap();
-        assert_eq!(authority(addr), "[::1]:28443");
+        assert_eq!(route_authority("::1", 28443), "[::1]:28443");
     }
 
     #[test]

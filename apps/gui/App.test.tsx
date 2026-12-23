@@ -2758,13 +2758,11 @@ test("every route field carries a hint saying what to type", async () => {
   expect(screen).toContain("填 118.26.39.57 就会用 118.26.39.57");
   // 名称: uniqueness is the rule, and it is stated.
   expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
-  // 代理 (the proxy route's own hint): the required scheme, and the truth
-  // about SOCKS5 — the transport parses it and then refuses to dial it, so
-  // the hint must not imply it works.
+  // 代理 (the proxy route's own hint): the required scheme and the
+  // supported protocols/credentials.
   expect(screen).toContain("必须带协议头");
-  expect(screen).toContain("本版只实现了 HTTP CONNECT");
-  expect(screen).toContain("socks5:// 能保存，但拨号时会被拒绝");
-  expect(screen).toContain("不支持用户名密码");
+  expect(screen).toContain("支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://");
+  expect(screen).toContain("认证写在 URL 里");
   // The Clash route's label carries the routing trap from #22: a rule-based
   // router can send this flow into a node through GEOIP/`MATCH`, and the
   // symptom (`CONNECT 200` then a dead handshake) proves nothing about the

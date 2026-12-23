@@ -1249,9 +1249,11 @@ dependencies = [
  "r9842-session",
  "r9842-transport",
  "r9842-wire",
+ "rustls",
  "serde",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1303,6 +1305,7 @@ dependencies = [
 name = "r9842-transport"
 version = "0.2.4"
 dependencies = [
+ "base64 0.22.1",
  "quinn",
  "rustls",
  "rustls-pemfile",

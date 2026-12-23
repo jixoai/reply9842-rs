@@ -2630,8 +2630,8 @@ function RouteRow(props: {
         </SettingRow>
         <Hint>
           本机代理的完整 URL，必须带协议头，如 http://127.0.0.1:17890（Clash 的混合端口）。
-          本版只实现了 HTTP CONNECT：socks5:// 能保存，但拨号时会被拒绝（传输层未实现 SOCKS5）。
-          不支持用户名密码。
+          支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://（含用户名密码）。
+          认证写在 URL 里：http://user:pass@127.0.0.1:17890 或 socks5://user:pass@127.0.0.1:1080。
         </Hint>
       </If>
       <SettingRow label="启用">

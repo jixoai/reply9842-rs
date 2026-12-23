@@ -9,6 +9,8 @@
 //!   idem keys, resume offsets and cancel flags;
 //! - drops the connection mid-response when a scenario says so.
 
+#![allow(dead_code)]
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

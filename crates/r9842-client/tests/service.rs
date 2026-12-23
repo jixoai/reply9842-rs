@@ -6,6 +6,8 @@
 //! prove the kernel forwards the normalized request, returns the response, and
 //! fails over from a dead tunnel route to the service line.
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +32,7 @@ struct SeenRequest {
     path: String,
     host: Option<String>,
     authorization: Option<String>,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -46,6 +49,12 @@ impl Drop for ServiceServer {
 }
 
 async fn start_service_server() -> ServiceServer {
+    start_service_server_with_status(200).await
+}
+
+/// Same as [`start_service_server`], but replies with `status`: 400 carries
+/// `X-Magpie-Dictionary-Miss: 1` and the body a real Magpie miss would return.
+async fn start_service_server_with_status(status: u16) -> ServiceServer {
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert_der = cert.der().clone();
@@ -84,12 +93,15 @@ async fn start_service_server() -> ServiceServer {
                             .unwrap_or_else(|| req.uri().path().to_owned());
                         let mut host = None;
                         let mut authorization = None;
+                        let mut headers = Vec::new();
                         for (name, value) in req.headers() {
+                            let text = value.to_str().unwrap_or_default().to_owned();
+                            headers.push((name.as_str().to_owned(), text.clone()));
                             if name.as_str() == "host" {
-                                host = Some(value.to_str().unwrap_or_default().to_owned());
+                                host = Some(text.clone());
                             }
                             if name.as_str() == "authorization" {
-                                authorization = Some(value.to_str().unwrap_or_default().to_owned());
+                                authorization = Some(text);
                             }
                         }
                         let body = req
@@ -103,16 +115,32 @@ async fn start_service_server() -> ServiceServer {
                             path: path.clone(),
                             host,
                             authorization,
+                            headers,
                             body,
                         });
-                        let response = HttpResponse::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .header("x-service-line", "yes")
-                            .body(http_body_util::Full::new(bytes::Bytes::from_static(
-                                b"{\"served\":\"service\"}",
-                            )))
-                            .unwrap();
+                        let response = if status == 400 {
+                            HttpResponse::builder()
+                                .status(400)
+                                .header("content-type", "text/plain")
+                                .header("x-magpie-dictionary-miss", "1")
+                                .header("x-magpie-kept-body", ":AQIDBA==:")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"magpie doesn't hold the dictionary",
+                                )))
+                                .unwrap()
+                        } else {
+                            HttpResponse::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .header("x-service-line", "yes")
+                                .header("x-magpie-kept-body", ":b25l:")
+                                .header("x-magpie-kept-body", ":dHdv:")
+                                .header("content-encoding", "dcz")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"{\"served\":\"service\"}",
+                                )))
+                                .unwrap()
+                        };
                         Ok::<_, std::convert::Infallible>(response)
                     }
                 });
@@ -186,9 +214,7 @@ async fn service_route_forwards_over_https_with_edge_vhost() {
 
     let response = raw_http(
         handle.local_addr(),
-        &format!(
-            "POST /v1/magpie/me?x=1 HTTP/1.1\r\nHost: magpie.aiweb.xin\r\nAuthorization: Bearer token-api-test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-        ),
+        "POST /v1/magpie/me?x=1 HTTP/1.1\r\nHost: magpie.aiweb.xin\r\nAuthorization: Bearer token-api-test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await;
     let text = String::from_utf8_lossy(&response);
@@ -293,4 +319,305 @@ async fn dead_tunnel_primary_falls_back_to_service_route() {
     assert_eq!(record.status, 200);
 
     handle.shutdown().await;
+}
+
+/// Magpie HTTP-level RFC 9842 negotiation headers and body pass through the
+/// service-direct (HTTPS) line unchanged, including duplicates and response
+/// headers (the EdgeOne path to a Magpie upstream).
+#[tokio::test]
+async fn service_route_preserves_magpie_negotiation_headers_and_body() {
+    let server = start_service_server().await;
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::service("service-direct", server.addr.to_string())
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(base_config(vec![route]), sink.clone())
+        .await
+        .expect("client starts");
+
+    let mut fake_dcz = vec![0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00];
+    fake_dcz.extend_from_slice(&[0xab; 32]);
+    fake_dcz.extend(std::iter::repeat_n(0x55, 4096));
+    let request = format!(
+        "POST /v1/messages?beta=true HTTP/1.1\r\nHost: edge.example\r\n\
+         Content-Type: application/json\r\n\
+         Content-Encoding: dcz\r\n\
+         X-Magpie-Keep-Body: dcz\r\n\
+         X-Magpie-Kept-Body: :raw1:\r\n\
+         X-Magpie-Kept-Body: :raw2:\r\n\
+         Available-Dictionary: :ZGljdA==:\r\n\
+         X-Magpie-Body-Digest: :ZGlnZXN0:\r\n\
+         X-Magpie-Dictionary-Miss: 1\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        fake_dcz.len()
+    );
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(&fake_dcz);
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("content-encoding: dcz"), "{text}");
+    assert!(text.contains("x-magpie-kept-body: :b25l:"), "{text}");
+    assert!(text.contains("x-magpie-kept-body: :dHdv:"), "{text}");
+
+    let seen = server.seen.lock().await.clone();
+    assert_eq!(seen.len(), 1);
+    let req = &seen[0];
+    assert_eq!(req.path, "/v1/messages?beta=true");
+    let content_encodings: Vec<_> = req
+        .headers
+        .iter()
+        .filter(|(n, _)| n == "content-encoding")
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(content_encodings, vec![("content-encoding", "dcz")]);
+    for (name, value) in [
+        ("x-magpie-keep-body", "dcz"),
+        ("x-magpie-kept-body", ":raw1:"),
+        ("x-magpie-kept-body", ":raw2:"),
+        ("available-dictionary", ":ZGljdA==:"),
+        ("x-magpie-body-digest", ":ZGlnZXN0:"),
+        ("x-magpie-dictionary-miss", "1"),
+    ] {
+        assert!(
+            req.headers.iter().any(|(n, v)| n == name && v == value),
+            "missing {name}: {value} in {:?}",
+            req.headers
+        );
+    }
+    assert_eq!(req.body, fake_dcz, "body bytes must be byte-identical");
+    handle.shutdown().await;
+}
+
+/// A Magpie upstream 400 + `X-Magpie-Dictionary-Miss: 1` passes through the
+/// service (HTTPS) line with status, headers and body unchanged.
+#[tokio::test]
+async fn service_route_preserves_magpie_400_dictionary_miss() {
+    let server = start_service_server_with_status(400).await;
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::service("service-direct", server.addr.to_string())
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(base_config(vec![route]), sink.clone())
+        .await
+        .expect("client starts");
+
+    let mut fake_dcz = vec![0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00];
+    fake_dcz.extend_from_slice(&[0xab; 32]);
+    fake_dcz.extend(std::iter::repeat_n(0x66, 1024));
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: edge.example\r\n\
+         Content-Type: application/json\r\n\
+         Content-Encoding: dcz\r\n\
+         X-Magpie-Keep-Body: dcz\r\n\
+         Available-Dictionary: :ZGljdA==:\r\n\
+         X-Magpie-Body-Digest: :ZGlnZXN0:\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        fake_dcz.len()
+    );
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(&fake_dcz);
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("x-magpie-dictionary-miss: 1"), "{text}");
+    assert!(lower.contains("x-magpie-kept-body: :aqidba==:"), "{text}");
+    assert!(
+        text.contains("magpie doesn't hold the dictionary"),
+        "{text}"
+    );
+
+    let seen = server.seen.lock().await.clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/messages");
+    assert_eq!(seen[0].body, fake_dcz, "dcz body must be byte-identical");
+    assert!(
+        seen[0]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-encoding" && value == "dcz")
+    );
+    handle.shutdown().await;
+}
+
+/// Toggleable TCP forwarder used as the primary route's endpoint: it forwards
+/// to `upstream` while "alive" and resets accepted sockets while "dead".
+struct ToggleEndpoint {
+    addr: SocketAddr,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    accepts: Arc<std::sync::atomic::AtomicU64>,
+    connections: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ToggleEndpoint {
+    /// Kills all live forwarded connections as well as refusing new ones.
+    fn kill(&self) {
+        use std::sync::atomic::Ordering;
+        self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut conns) = self.connections.lock() {
+            for handle in conns.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ToggleEndpoint {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_toggle_endpoint(upstream: SocketAddr) -> ToggleEndpoint {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let alive = Arc::new(AtomicBool::new(true));
+    let accepts = Arc::new(AtomicU64::new(0));
+    let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let alive_task = Arc::clone(&alive);
+    let accepts_task = Arc::clone(&accepts);
+    let connections_task = Arc::clone(&connections);
+    let task = tokio::spawn(async move {
+        while let Ok((mut client, _peer)) = listener.accept().await {
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            if !alive_task.load(Ordering::SeqCst) {
+                // Dead line: close immediately so the client sees a pre-head
+                // transport failure without waiting for any timeout.
+                drop(client);
+                continue;
+            }
+            let handle = tokio::spawn(async move {
+                if let Ok(mut target) = tokio::net::TcpStream::connect(upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                }
+            });
+            if let Ok(mut conns) = connections_task.lock() {
+                conns.push(handle);
+            }
+        }
+    });
+    ToggleEndpoint {
+        addr,
+        alive,
+        accepts,
+        connections,
+        task,
+    }
+}
+
+/// Primary direct route works, then fails; the service fallback takes over on
+/// the same request and subsequent requests go straight to the service line
+/// without re-hitting the dead primary. Recovery is covered by the policy's
+/// clock test (`FAIL_COOLDOWN`).
+#[tokio::test]
+async fn live_primary_then_dead_switches_to_service_and_stays_there() {
+    use r9842_client::events::Event;
+    use std::sync::atomic::Ordering;
+
+    let fake_primary = common::FakeServer::start(|_| {
+        vec![common::Step::ServeRepeatedly(common::Response::ok(vec![
+            bytes::Bytes::from_static(b"primary-ok"),
+        ]))]
+    })
+    .await
+    .expect("fake primary starts");
+    let toggle = start_toggle_endpoint(fake_primary.addr).await;
+    let service = start_service_server().await;
+
+    let primary = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::direct("ip-direct", toggle.addr.to_string())
+    };
+    let fallback = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::service("service-direct", service.addr.to_string())
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(base_config(vec![primary, fallback]), sink.clone())
+        .await
+        .expect("client starts");
+
+    let first = raw_http(
+        handle.local_addr(),
+        "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let first = String::from_utf8_lossy(&first);
+    assert!(
+        first.contains("primary-ok"),
+        "first request must use primary: {first}"
+    );
+
+    // Kill the primary line (sockets reset), keep the service line alive.
+    toggle.kill();
+
+    let second = raw_http(
+        handle.local_addr(),
+        "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let second = String::from_utf8_lossy(&second);
+    assert!(
+        second.contains("{\"served\":\"service\"}"),
+        "second request must fail over to service: {second}"
+    );
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::RouteChanged { from, to, .. } if from == "ip-direct" && to == "service-direct"
+        )),
+        "route_changed event missing: {events:?}"
+    );
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Completed { record } if record.route == "service-direct" => Some(record.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1, "{events:?}");
+
+    // A third request must go directly to the service line: the primary is in
+    // its failure cooldown, so the dead endpoint is not dialed again.
+    let accepts_before = toggle.accepts.load(Ordering::SeqCst);
+    let third = raw_http(
+        handle.local_addr(),
+        "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let third = String::from_utf8_lossy(&third);
+    assert!(third.contains("{\"served\":\"service\"}"), "{third}");
+    assert_eq!(
+        toggle.accepts.load(Ordering::SeqCst),
+        accepts_before,
+        "a cooled-down primary must not be dialed for a subsequent request"
+    );
+
+    handle.shutdown().await;
+    drop(toggle);
+    let _ = fake_primary.stop().await;
+    drop(service);
 }

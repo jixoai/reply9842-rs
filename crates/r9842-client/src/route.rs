@@ -101,6 +101,16 @@ pub const DEFAULT_FIXED_MS: f64 = 30.0;
 pub const DEFAULT_BANDWIDTH: f64 = 1000.0;
 /// How often an unproven route is probed.
 pub const EXPLORE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a route with a fresh failure is skipped in favour of a healthy
+/// route (the failed-route cooldown).
+///
+/// A failed primary route would otherwise be re-picked on the next request
+/// whenever its fitted estimate is still lower than the fallback's — a dead
+/// route with a fast prior can then consume one full dial timeout per request.
+/// During the cooldown the failed route is not selected while any other
+/// healthy route exists; once it expires the route competes again (and a
+/// success clears the failure count immediately).
+pub const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 /// Phase 1 compressed-size estimate ratio for a request that was not
 /// compressed (zstd on real agent requests lands near this).
 pub const ESTIMATE_RATIO: f64 = 0.2;
@@ -243,6 +253,18 @@ impl RouteHealth {
         }
         let half_lives = elapsed.as_secs_f64() / FAIL_HALF_LIFE.as_secs_f64();
         f64::from(self.failures) * 0.5f64.powf(half_lives)
+    }
+
+    /// Whether this route failed too recently to be preferred over a healthy
+    /// route (see [`FAIL_COOLDOWN`]).
+    fn cooling_down(&self, now: Instant) -> bool {
+        if self.failures == 0 {
+            return false;
+        }
+        let Some(last) = self.last_failure_at else {
+            return false;
+        };
+        now.saturating_duration_since(last) < FAIL_COOLDOWN
     }
 
     /// Estimated completion time for `bytes` tunnel bytes.
@@ -590,95 +612,107 @@ impl RoutePolicy {
         // this request (failed or unavailable). A healthy primary tunnel route
         // therefore keeps owning traffic, and the service line takes over as
         // soon as the primary fails before the response head.
-        for fallback_pass in [false, true] {
-            let mut probe: Option<(usize, f64)> = None;
-            let mut best: Option<(usize, f64)> = None;
+        //
+        // The `honor_cooldown` pass skips a route with a recent failure while
+        // any healthy route exists; the second pass ignores the cooldown so a
+        // fully-failed configuration still picks its least-bad route instead
+        // of returning "every route was excluded".
+        for honor_cooldown in [true, false] {
+            for fallback_pass in [false, true] {
+                let mut probe: Option<(usize, f64)> = None;
+                let mut best: Option<(usize, f64)> = None;
 
-            for (index, candidate) in self.candidates.iter().enumerate() {
-                if excluded.contains(&index) {
-                    continue;
-                }
-                let is_fallback = matches!(
-                    candidate.config.target,
-                    crate::config::RouteTarget::Service { .. }
-                );
-                if is_fallback != fallback_pass {
-                    continue;
-                }
-                let health = match candidate.health.lock() {
-                    Ok(health) => health,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if !health.proven
-                    && health
-                        .last_probe
-                        .map(|last| now.duration_since(last))
-                        .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
-                {
-                    if probe
-                        .map(|(_, estimate)| estimate)
-                        .is_none_or(|estimate| health.estimate(bytes) < estimate)
-                    {
-                        probe = Some((index, health.estimate(bytes)));
+                for (index, candidate) in self.candidates.iter().enumerate() {
+                    if excluded.contains(&index) {
+                        continue;
                     }
-                    continue;
+                    let is_fallback = matches!(
+                        candidate.config.target,
+                        crate::config::RouteTarget::Service { .. }
+                    );
+                    if is_fallback != fallback_pass {
+                        continue;
+                    }
+                    let health = match candidate.health.lock() {
+                        Ok(health) => health,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if honor_cooldown && health.cooling_down(now) {
+                        continue;
+                    }
+                    if !health.proven
+                        && health
+                            .last_probe
+                            .map(|last| now.duration_since(last))
+                            .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
+                    {
+                        if probe
+                            .map(|(_, estimate)| estimate)
+                            .is_none_or(|estimate| health.estimate(bytes) < estimate)
+                        {
+                            probe = Some((index, health.estimate(bytes)));
+                        }
+                        continue;
+                    }
+                    let estimate = health.estimate(bytes) * health.penalty(now);
+                    if best
+                        .map(|(_, value)| value)
+                        .is_none_or(|value| estimate < value)
+                    {
+                        best = Some((index, estimate));
+                    }
                 }
-                let estimate = health.estimate(bytes) * health.penalty(now);
-                if best
-                    .map(|(_, value)| value)
-                    .is_none_or(|value| estimate < value)
-                {
-                    best = Some((index, estimate));
-                }
-            }
 
-            if let Some((index, _)) = probe {
-                let candidate = &self.candidates[index];
-                if let Ok(mut health) = candidate.health.lock() {
-                    health.last_probe = Some(now);
-                    health.last_used = Some(now);
+                if let Some((index, _)) = probe {
+                    let candidate = &self.candidates[index];
+                    if let Ok(mut health) = candidate.health.lock() {
+                        health.last_probe = Some(now);
+                        health.last_used = Some(now);
+                    }
+                    return Ok(Choice {
+                        index,
+                        route_id: candidate.config.id.clone(),
+                        estimate: self.estimate_of(index, bytes),
+                        reason: "explore-unproven".to_owned(),
+                    });
                 }
-                return Ok(Choice {
-                    index,
-                    route_id: candidate.config.id.clone(),
-                    estimate: self.estimate_of(index, bytes),
-                    reason: "explore-unproven".to_owned(),
-                });
-            }
 
-            if let Some((index, estimate)) = best {
-                let candidate = &self.candidates[index];
-                if let Ok(mut health) = candidate.health.lock() {
-                    health.last_used = Some(now);
+                if let Some((index, estimate)) = best {
+                    let candidate = &self.candidates[index];
+                    if let Ok(mut health) = candidate.health.lock() {
+                        health.last_used = Some(now);
+                    }
+                    // The reason names the strongest down-weighting among the
+                    // candidates that lost, not the winner's own (zero) failure
+                    // count: "failure 4 of route A made route B win" is the
+                    // decision that actually happened. The number is the raw
+                    // consecutive count, the same figure a snapshot shows; the
+                    // penalty that decided the pick also scales it by time, and
+                    // a log line cannot name a multiplier without its `now`.
+                    let worst_failures = self
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(candidate_index, _)| *candidate_index != index)
+                        .filter_map(|(_, candidate)| {
+                            candidate.health.lock().ok().map(|health| health.failures)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let reason = if !honor_cooldown {
+                        format!("failed-cooldown-fallback (peer-failures={worst_failures})")
+                    } else if worst_failures > 0 {
+                        format!("lowest-est-after-downweight (peer-failures={worst_failures})")
+                    } else {
+                        "lowest-est".to_owned()
+                    };
+                    return Ok(Choice {
+                        index,
+                        route_id: candidate.config.id.clone(),
+                        estimate,
+                        reason,
+                    });
                 }
-                // The reason names the strongest down-weighting among the
-                // candidates that lost, not the winner's own (zero) failure
-                // count: "failure 4 of route A made route B win" is the
-                // decision that actually happened. The number is the raw
-                // consecutive count, the same figure a snapshot shows; the
-                // penalty that decided the pick also scales it by time, and
-                // a log line cannot name a multiplier without its `now`.
-                let worst_failures = self
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(candidate_index, _)| *candidate_index != index)
-                    .filter_map(|(_, candidate)| {
-                        candidate.health.lock().ok().map(|health| health.failures)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                let reason = if worst_failures > 0 {
-                    format!("lowest-est-after-downweight (peer-failures={worst_failures})")
-                } else {
-                    "lowest-est".to_owned()
-                };
-                return Ok(Choice {
-                    index,
-                    route_id: candidate.config.id.clone(),
-                    estimate,
-                    reason,
-                });
             }
         }
 
@@ -1310,6 +1344,31 @@ mod tests {
         // Route 1 is proven and, at a large size, dominates.
         let choice = policy.pick(10_000_000, &[]).unwrap();
         assert_eq!(choice.route_id, "wide", "{choice:?}");
+    }
+
+    #[test]
+    fn fresh_failure_is_cooled_down_until_other_routes_fail_too() {
+        let policy = RoutePolicy::new(&[route("fast", 8.0), route("slow", 1.0)]).unwrap();
+        policy.observe_success(0, 0, Duration::from_millis(1));
+        policy.observe_success(1, 0, Duration::from_millis(1));
+        // Fast is much cheaper, but one fresh failure puts it in cooldown, so
+        // the next pick uses the healthy route without waiting on fast again.
+        policy.observe_failure(0);
+        let choice = policy.pick(10_000, &[]).unwrap();
+        assert_eq!(choice.route_id, "slow", "{choice:?}");
+        // Once slow also fails, both are cooled: the second pass still picks
+        // the least-bad route instead of returning "every route excluded".
+        policy.observe_failure(1);
+        let choice = policy.pick(10_000, &[]).unwrap();
+        assert!(
+            choice.reason.starts_with("failed-cooldown-fallback"),
+            "{choice:?}"
+        );
+        // After cooldown expires, fast competes again and wins.
+        let t0 = Instant::now();
+        let later = t0 + FAIL_COOLDOWN + Duration::from_secs(1);
+        let choice = policy.pick_at(10_000, &[], later).unwrap();
+        assert_eq!(choice.route_id, "fast", "{choice:?}");
     }
 
     #[test]

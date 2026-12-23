@@ -90,6 +90,32 @@ pub fn https_client_config(insecure: bool) -> Result<Arc<ClientConfig>, Transpor
     Ok(Arc::new(config))
 }
 
+/// Builds a rustls client configuration for an `https://` proxy endpoint.
+///
+/// Unlike the tunnel and ordinary HTTPS configs this does not pin an ALPN
+/// protocol: an HTTPS proxy is a TCP TLS endpoint that accepts CONNECT for any
+/// HTTP version; leaving ALPN empty avoids mis-negotiating a connection the
+/// proxy intends to use for HTTP/1.
+#[cfg(feature = "proxy-dial")]
+pub fn proxy_client_config(insecure: bool) -> Result<Arc<ClientConfig>, TransportError> {
+    let provider = crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .map_err(config_error)?;
+    let mut config = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier::new(provider)))
+            .with_no_client_auth()
+    } else {
+        builder
+            .with_root_certificates(webpki_root_store())
+            .with_no_client_auth()
+    };
+    config.alpn_protocols = Vec::new();
+    Ok(Arc::new(config))
+}
+
 fn config_error(err: rustls::Error) -> TransportError {
     TransportError::config(err.to_string())
 }
@@ -477,10 +503,10 @@ impl TlsConnector {
         proxy: &crate::proxy::ProxySpec,
         target: SocketAddr,
         server_name: &str,
-    ) -> Result<ClientTlsStream, TransportError> {
+    ) -> Result<ClientTlsStream<crate::proxy::ProxyStream>, TransportError> {
         let authority = target.to_string();
-        let tcp = crate::proxy::dial_via_proxy(proxy, target).await?;
-        self.connect_over(tcp, server_name)
+        let stream = crate::proxy::dial_via_proxy(proxy, target).await?;
+        self.connect_over(stream, server_name)
             .await
             .map_err(|error| proxy_tunnel_error(&authority, error))
     }
@@ -498,14 +524,14 @@ impl TlsConnector {
         proxy: &crate::proxy::ProxySpec,
         authority: &str,
         server_name: &str,
-    ) -> Result<ClientTlsStream, TransportError> {
-        let tcp = crate::proxy::dial_via_proxy_authority_with_timeout(
+    ) -> Result<ClientTlsStream<crate::proxy::ProxyStream>, TransportError> {
+        let stream = crate::proxy::dial_via_proxy_authority_with_timeout(
             proxy,
             authority,
             crate::proxy::DEFAULT_PROXY_DIAL_TIMEOUT,
         )
         .await?;
-        self.connect_over(tcp, server_name)
+        self.connect_over(stream, server_name)
             .await
             .map_err(|error| proxy_tunnel_error(authority, error))
     }

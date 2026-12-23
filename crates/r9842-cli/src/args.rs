@@ -79,7 +79,9 @@ Flags:
   -route NAME:KIND:SERVER[|PROXY]
                        add a route (repeatable, after -server): KIND is
                        direct|proxy|relay|service; service speaks plain HTTPS
-                       (ALPN http/1.1) to an edge/origin as a fallback line
+                       (ALPN http/1.1) to an edge/origin as a fallback line;
+                       PROXY accepts http://, https://, socks5:// or socks5h://
+                       (optional user:pass@ credentials)
   -log PATH            write JSONL events here (default stdout)
   -version             print version and exit
   -h, --help           print this help and exit
@@ -193,7 +195,7 @@ impl Args {
             weight: 1.0,
         };
         let mut config = Config::new(self.listen, self.server.clone());
-        config.server_name = server_name;
+        config.server_name = server_name.clone();
         config.transport = self.transport;
         // The CLI has one route and no per-route flag, so the client-level
         // default is the whole story: `normalize` copies it into the route.
@@ -212,7 +214,19 @@ impl Args {
             // Parsed and validated in `parse`; the stored value is the
             // canonical `name:kind:server[|proxy]` spelling.
             if let Ok(parsed) = RouteSpec::parse(spec) {
-                config.routes.push(parsed.to_route());
+                let mut extra = parsed.to_route();
+                // Additional routes inherit the global dial parameters unless
+                // their own server authority already differs in a way that
+                // would make the global SNI/cert policy wrong. `-server-name`
+                // is an explicit SNI override for the tunnel certificate and
+                // applies to any route that did not set its own; `-insecure`
+                // is the global certificate policy for this invocation.
+                if extra.server_name.is_none() {
+                    extra.server_name = server_name.clone();
+                }
+                extra.insecure = self.insecure;
+                extra.transport = self.transport;
+                config.routes.push(extra);
             }
         }
         config
@@ -269,7 +283,7 @@ impl RouteSpec {
         }
         if kind == "proxy" && proxy.as_deref().unwrap_or("").is_empty() {
             return Err(ArgError::new(format!(
-                "invalid -route `{spec}`: proxy routes need |http://proxy-host:port"
+                "invalid -route `{spec}`: proxy routes need |http://user:pass@proxy-host:port (or https://, socks5://, socks5h://)"
             )));
         }
         validate_server(&server)?;
@@ -1093,6 +1107,34 @@ mod route_flag_tests {
             err.message()
                 .contains("expected direct, proxy, relay or service")
         );
+    }
+
+    #[test]
+    fn extra_routes_inherit_server_name_and_insecure() {
+        let Parsed::Run(args) = parse(
+            [
+                "-server",
+                "154.81.12.236:28444",
+                "-server-name",
+                "fde2e.aiweb.xin",
+                "-insecure",
+                "-route",
+                "clash:proxy:154.81.12.236:28444|http://127.0.0.1:17890",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected run");
+        };
+        let config = args.config();
+        assert_eq!(config.routes.len(), 2);
+        assert_eq!(
+            config.routes[1].server_name.as_deref(),
+            Some("fde2e.aiweb.xin")
+        );
+        assert!(config.routes[1].insecure);
+        assert!(matches!(config.routes[1].target, RouteTarget::Proxy { .. }));
     }
 
     #[test]

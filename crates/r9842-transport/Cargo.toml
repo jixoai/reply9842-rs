@@ -14,6 +14,7 @@ bind-source = []
 
 [dependencies]
 rustls.workspace = true
+base64 = "0.22"
 rustls-pemfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

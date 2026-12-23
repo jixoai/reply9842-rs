@@ -1,10 +1,14 @@
 //! Outbound proxy dialing (feature `proxy-dial`).
 //!
-//! This round implements plain HTTP `CONNECT` to the proxy. SOCKS5 and proxy
-//! authentication parse but return a clear [`TransportError::Unsupported`]
-//! until they are implemented.
+//! Supported proxy endpoints:
 //!
-//! The returned [`TcpStream`] is a raw tunnel to the target. To speak TLS
+//! - `http://[user:pass@]host[:port]` — plain HTTP `CONNECT`;
+//! - `https://[user:pass@]host[:port]` — `CONNECT` over a TLS connection to
+//!   the proxy;
+//! - `socks5://[user:pass@]host[:port]` and `socks5h://...` — SOCKS5
+//!   (RFC 1928 CONNECT, RFC 1929 username/password authentication).
+//!
+//! The returned [`ProxyStream`] is a raw tunnel to the target. To speak TLS
 //! through it, pass it to
 //! [`TlsConnector::connect_over`](crate::tls::TlsConnector::connect_over) or use
 //! [`TlsConnector::connect_via_proxy`](crate::tls::TlsConnector::connect_via_proxy).
@@ -12,21 +16,26 @@
 //! Two target modes are supported:
 //!
 //! - [`dial_via_proxy`] takes a [`SocketAddr`], so the target is resolved
-//!   locally before the CONNECT request is sent.
+//!   locally before the `CONNECT` request is sent.
 //! - [`dial_via_proxy_authority`] sends a validated `host:port` authority to
 //!   the proxy, which performs remote DNS (the `socks5h`-style behavior, also
-//!   valid for HTTP CONNECT).
+//!   valid for HTTP CONNECT and SOCKS5 domain-name addressing).
 
+use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use base64::Engine as _;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 
 use crate::error::TransportError;
 
-/// Default deadline for proxy connect, CONNECT exchange and DNS resolution.
+/// Default deadline for proxy connect, proxy handshake and DNS resolution.
 pub const DEFAULT_PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_RESPONSE_HEAD: usize = 8 * 1024;
@@ -36,7 +45,9 @@ const MAX_RESPONSE_HEAD: usize = 8 * 1024;
 pub enum ProxyProtocol {
     /// HTTP `CONNECT` over plain TCP.
     HttpConnect,
-    /// SOCKS5 (not implemented yet).
+    /// HTTP `CONNECT` over TLS to an HTTPS proxy.
+    HttpsConnect,
+    /// SOCKS5 (RFC 1928) CONNECT.
     Socks5,
 }
 
@@ -49,35 +60,92 @@ pub struct ProxySpec {
     pub host: String,
     /// Proxy TCP port.
     pub port: u16,
+    /// Optional proxy username (HTTP Basic or SOCKS5 RFC 1929).
+    pub username: Option<String>,
+    /// Proxy password (only meaningful when `username` is set).
+    pub password: Option<String>,
+    /// Skip certificate verification for an `https://` proxy.
+    ///
+    /// Mirrors the route's `insecure` switch. Only meaningful for
+    /// [`ProxyProtocol::HttpsConnect`].
+    pub insecure: bool,
+}
+
+/// A connected raw byte stream to the target, through either a plain or TLS
+/// proxy endpoint.
+#[derive(Debug)]
+pub enum ProxyStream {
+    /// Plain TCP connection (HTTP CONNECT or SOCKS5).
+    Plain(TcpStream),
+    /// TLS connection to an HTTPS proxy.
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
 }
 
 impl ProxySpec {
-    /// Parses `http://host[:port]`, `socks5://host[:port]` or
-    /// `socks5h://host[:port]`.
+    /// Parses `http://[user:pass@]host[:port]`,
+    /// `https://[user:pass@]host[:port]`, `socks5://...` or `socks5h://...`.
     ///
     /// The scheme is matched case-insensitively. A single trailing `/` is
     /// allowed; other paths, query strings and fragments are rejected.
-    /// Credentials return [`TransportError::Unsupported`] because proxy
-    /// authentication is not implemented yet. `http` defaults to port 80 and
-    /// the SOCKS schemes to port 1080 when no port is given. IPv6 literals must
-    /// be bracketed.
+    /// Credentials are percent-decoded and carried on the `ProxySpec` (HTTP
+    /// proxies receive `Proxy-Authorization: Basic`, SOCKS5 uses RFC 1929).
+    /// `http` defaults to port 80, `https` to 443 and the SOCKS schemes to 1080
+    /// when no port is given. IPv6 literals must be bracketed.
     pub fn parse(url: &str) -> Result<Self, TransportError> {
         let (scheme, rest) = url.split_once("://").ok_or_else(|| {
             TransportError::config(format!(
-                "proxy URL must start with http://, socks5:// or socks5h://: {url}"
+                "proxy URL must start with http://, https://, socks5:// or socks5h://: {url}"
             ))
         })?;
         let protocol = if scheme.eq_ignore_ascii_case("http") {
             ProxyProtocol::HttpConnect
         } else if scheme.eq_ignore_ascii_case("https") {
-            return Err(TransportError::Unsupported {
-                what: "HTTPS proxy transport",
-            });
+            ProxyProtocol::HttpsConnect
         } else if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") {
             ProxyProtocol::Socks5
         } else {
             return Err(TransportError::config(format!(
-                "unsupported proxy scheme {scheme:?}: expected http, socks5 or socks5h"
+                "unsupported proxy scheme {scheme:?}: expected http, https, socks5 or socks5h"
             )));
         };
 
@@ -86,23 +154,52 @@ impl ProxySpec {
         if rest.is_empty() {
             return Err(TransportError::config("proxy URL has no host"));
         }
-        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        let (userinfo, hostport) = match rest.split_once('@') {
+            Some((userinfo, hostport)) => (Some(userinfo), hostport),
+            None => (None, rest),
+        };
+        if hostport.contains('@') {
+            return Err(TransportError::config(
+                "proxy URL contains more than one '@' (percent-encode '@' in credentials)",
+            ));
+        }
+        if hostport.contains('/') || hostport.contains('?') || hostport.contains('#') {
             return Err(TransportError::config(
                 "proxy URL must not contain a path, query or fragment",
             ));
         }
-        if rest.contains('@') {
-            return Err(TransportError::Unsupported {
-                what: "proxy authentication",
-            });
-        }
+        let (username, password) = match userinfo {
+            None => (None, None),
+            Some(userinfo) => {
+                let (raw_user, raw_password) = match userinfo.split_once(':') {
+                    Some((user, password)) => (user, Some(password)),
+                    None => (userinfo, None),
+                };
+                if raw_user.is_empty() {
+                    return Err(TransportError::config(
+                        "proxy URL has an empty username before '@'",
+                    ));
+                }
+                let user = percent_decode(raw_user)?;
+                let password = match raw_password {
+                    Some(raw) => Some(percent_decode(raw)?),
+                    None => Some(String::new()),
+                };
+                validate_proxy_credential(&user, "username")?;
+                if let Some(password) = password.as_deref() {
+                    validate_proxy_credential(password, "password")?;
+                }
+                (Some(user), password)
+            }
+        };
 
-        let authority = split_host_port(rest)?;
+        let authority = split_host_port(hostport)?;
         validate_host(authority.host, authority.bracketed)?;
         let port = match authority.port {
             Some(port) => parse_port(port, "proxy port")?,
             None => match protocol {
                 ProxyProtocol::HttpConnect => 80,
+                ProxyProtocol::HttpsConnect => 443,
                 ProxyProtocol::Socks5 => 1080,
             },
         };
@@ -110,13 +207,82 @@ impl ProxySpec {
             protocol,
             host: authority.host.to_owned(),
             port,
+            username,
+            password,
+            insecure: false,
         })
+    }
+
+    /// Returns a copy that skips certificate verification when dialing an
+    /// `https://` proxy (the route's `insecure` flag).
+    #[must_use]
+    pub fn with_insecure(mut self, insecure: bool) -> Self {
+        self.insecure = insecure;
+        self
     }
 
     /// `host:port`, with brackets around IPv6 literals.
     pub fn authority(&self) -> String {
         format_authority(&self.host, self.port)
     }
+
+    /// Whether this proxy URL carries credentials.
+    #[must_use]
+    pub fn has_credentials(&self) -> bool {
+        self.username.is_some()
+    }
+}
+
+fn validate_proxy_credential(value: &str, what: &str) -> Result<(), TransportError> {
+    if value
+        .bytes()
+        .any(|byte| byte < 0x20 && byte != b'\t' || byte == 0x7f)
+    {
+        return Err(TransportError::config(format!(
+            "proxy {what} contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn percent_decode(input: &str) -> Result<String, TransportError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let high = bytes.get(index + 1).copied();
+                let low = bytes.get(index + 2).copied();
+                let digit = |byte: u8| -> Option<u8> {
+                    match byte {
+                        b'0'..=b'9' => Some(byte - b'0'),
+                        b'a'..=b'f' => Some(byte - b'a' + 10),
+                        b'A'..=b'F' => Some(byte - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                let Some(high) = high.and_then(digit) else {
+                    return Err(TransportError::config(
+                        "proxy URL credentials contain an invalid percent escape",
+                    ));
+                };
+                let Some(low) = low.and_then(digit) else {
+                    return Err(TransportError::config(
+                        "proxy URL credentials contain an invalid percent escape",
+                    ));
+                };
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| TransportError::config("proxy URL credentials are not valid UTF-8"))
 }
 
 struct Authority<'a> {
@@ -256,16 +422,16 @@ pub fn validate_authority(authority: &str) -> Result<(), TransportError> {
 pub async fn dial_via_proxy(
     proxy: &ProxySpec,
     target: SocketAddr,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     dial_via_proxy_with_timeout(proxy, target, DEFAULT_PROXY_DIAL_TIMEOUT).await
 }
 
 /// Dials `target` through `proxy`.
 ///
-/// The target is resolved locally and the CONNECT authority is the resulting
+/// The target is resolved locally and the `CONNECT` authority is the resulting
 /// IP literal. On success the returned stream is the raw tunnel to `target`.
-/// The deadline covers proxy DNS resolution, every proxy TCP connect attempt
-/// and the CONNECT response.
+/// The deadline covers proxy DNS resolution, every proxy TCP/ TLS connect
+/// attempt and the proxy handshake.
 ///
 /// A deadline hit is [`TransportError::Proxy`], not [`TransportError::Timeout`]:
 /// the proxy (not the target) failed to answer the exchange, and calling it a
@@ -275,49 +441,40 @@ pub async fn dial_via_proxy_with_timeout(
     proxy: &ProxySpec,
     target: SocketAddr,
     deadline: Duration,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     proxy_connect(proxy, &target.to_string(), deadline).await
 }
 
-/// Runs the `CONNECT` exchange under one deadline, with proxy-path errors.
+/// Runs the proxy exchange under one deadline, with proxy-path errors.
 async fn proxy_connect(
     proxy: &ProxySpec,
     authority: &str,
     deadline: Duration,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     match proxy.protocol {
-        ProxyProtocol::HttpConnect => timeout(deadline, http_connect(proxy, authority))
+        ProxyProtocol::HttpConnect | ProxyProtocol::HttpsConnect => {
+            timeout(deadline, http_connect(proxy, authority))
+                .await
+                .map_err(|_| {
+                    // `TransportError::Proxy`'s Display already prefixes `proxy error:`,
+                    // so the message starts at `CONNECT`.
+                    TransportError::proxy(format!(
+                        "CONNECT to {authority} through {} did not complete within {deadline:?} \
+                         (the proxy never answered the CONNECT exchange; no TLS was attempted)",
+                        proxy.authority()
+                    ))
+                })?
+        }
+        ProxyProtocol::Socks5 => timeout(deadline, socks5_connect(proxy, authority))
             .await
             .map_err(|_| {
-                // `TransportError::Proxy`'s Display already prefixes `proxy error:`,
-                // so the message starts at `CONNECT`.
                 TransportError::proxy(format!(
-                    "CONNECT to {authority} through {} did not complete within {deadline:?} \
-                 (the proxy never answered the CONNECT exchange; no TLS was attempted)",
+                    "SOCKS5 CONNECT to {authority} through {} did not complete within {deadline:?} \
+                     (the proxy never answered the SOCKS5 handshake)",
                     proxy.authority()
                 ))
             })?,
-        ProxyProtocol::Socks5 => Err(socks5_not_implemented(proxy, authority)),
     }
-}
-
-/// A SOCKS5 proxy route is a **proxy-path** refusal, not a protocol event.
-///
-/// `socks5://` parses (its URL is valid) but the transport dials only HTTP
-/// `CONNECT` today. The refusal therefore belongs to the proxy route the user
-/// configured: it names the proxy and the target, and it carries the
-/// `proxy error:` prefix so the failure buckets file it under the proxy path.
-/// Before #23 it was a bare [`TransportError::Unsupported`] (`SOCKS5 proxy
-/// dialing is not implemented yet`), which the client mapped to
-/// `SessionError::Protocol` and the panel printed as
-/// `protocol violation: SOCKS5 proxy dialing is not implemented yet` — a
-/// protocol violation claimed for something no wire ever carried.
-fn socks5_not_implemented(proxy: &ProxySpec, authority: &str) -> TransportError {
-    TransportError::proxy(format!(
-        "CONNECT to {authority} through {} uses SOCKS5, which this build does not dial \
-         (HTTP CONNECT works; leave this route disabled or switch its proxy to http://)",
-        proxy.authority()
-    ))
 }
 
 /// Resolves `host` locally and dials the resulting addresses through `proxy`
@@ -326,103 +483,307 @@ pub async fn dial_via_proxy_host(
     proxy: &ProxySpec,
     host: &str,
     port: u16,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     dial_via_proxy_host_with_timeout(proxy, host, port, DEFAULT_PROXY_DIAL_TIMEOUT).await
 }
 
 /// Resolves `host` locally and dials the resulting addresses through `proxy`.
 ///
-/// Addresses are tried in resolver order; the CONNECT authority is the
-/// resolved IP literal, so the proxy does not perform DNS for the target. The
-/// whole operation shares one deadline.
+/// Addresses are tried in resolver order; the `CONNECT` authority (or SOCKS5
+/// destination) is the resolved IP literal, so the proxy does not perform DNS
+/// for the target. The whole operation shares one deadline.
 pub async fn dial_via_proxy_host_with_timeout(
     proxy: &ProxySpec,
     host: &str,
     port: u16,
     deadline: Duration,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     // Local DNS accepts a host name or an IP literal (IPv4, or unbracketed
-    // IPv6 as expected by the resolver); the CONNECT authority is then built
-    // by `SocketAddr`, which adds IPv6 brackets.
+    // IPv6 as expected by the resolver); the authority is then built by
+    // `SocketAddr`, which adds IPv6 brackets.
     if host.parse::<IpAddr>().is_err() {
         validate_host(host, false)?;
     }
     if port == 0 {
         return Err(TransportError::config("target port must not be zero"));
     }
-    match proxy.protocol {
-        ProxyProtocol::HttpConnect => {
-            let exchange = async {
-                let addresses: Vec<SocketAddr> = lookup_host((host, port))
-                    .await
-                    .map_err(|source| {
-                        // The target could not be resolved locally, but the
-                        // failure belongs to this proxy route: the target has
-                        // nothing to do with the tunnel, and a bare `Dns` would
-                        // be filed as a transport fault with no proxy named.
-                        dns_target_error(&proxy.authority(), &format!("{host}:{port}"), source)
-                    })?
-                    .collect();
-                let mut last_error = None;
-                for target in addresses {
-                    match http_connect(proxy, &target.to_string()).await {
-                        Ok(stream) => return Ok(stream),
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(last_error.unwrap_or_else(|| {
-                    TransportError::proxy(format!(
-                        "DNS lookup for the target {host}:{port} returned no addresses, so the \
-                         proxy {} was never asked",
-                        proxy.authority()
-                    ))
-                }))
-            };
-            timeout(deadline, exchange).await.map_err(|_| {
-                TransportError::proxy(format!(
-                    "CONNECT for {host}:{port} through {} did not complete within \
-                         {deadline:?} (the proxy never answered the CONNECT exchange; no TLS \
-                         was attempted)",
-                    proxy.authority()
-                ))
+    let exchange = async {
+        let addresses: Vec<SocketAddr> = lookup_host((host, port))
+            .await
+            .map_err(|source| {
+                // The target could not be resolved locally, but the failure
+                // belongs to this proxy route: the target has nothing to do
+                // with the tunnel, and a bare `Dns` would be filed as a
+                // transport fault with no proxy named.
+                dns_target_error(&proxy.authority(), &format!("{host}:{port}"), source)
             })?
+            .collect();
+        let mut last_error = None;
+        for target in addresses {
+            match proxy_connect(proxy, &target.to_string(), deadline).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
         }
-        ProxyProtocol::Socks5 => Err(socks5_not_implemented(proxy, &format!("{host}:{port}"))),
-    }
+        Err(last_error.unwrap_or_else(|| {
+            TransportError::proxy(format!(
+                "DNS lookup for the target {host}:{port} returned no addresses, so the \
+                 proxy {} was never asked",
+                proxy.authority()
+            ))
+        }))
+    };
+    timeout(deadline, exchange).await.map_err(|_| {
+        TransportError::proxy(format!(
+            "CONNECT for {host}:{port} through {} did not complete within \
+             {deadline:?} (the proxy never answered the CONNECT exchange; no TLS \
+             was attempted)",
+            proxy.authority()
+        ))
+    })?
 }
 
 /// Sends `authority` to `proxy` for remote DNS and returns the raw tunnel.
 ///
 /// The authority is validated with [`validate_authority`] and passed verbatim
-/// in the CONNECT request, so the proxy resolves the host name (the
-/// `socks5h`-style behavior, also valid for HTTP CONNECT). Uses
-/// [`DEFAULT_PROXY_DIAL_TIMEOUT`].
+/// in the `CONNECT` request (or SOCKS5 domain-name CONNECT), so the proxy
+/// resolves the host name. Uses [`DEFAULT_PROXY_DIAL_TIMEOUT`].
 pub async fn dial_via_proxy_authority(
     proxy: &ProxySpec,
     authority: &str,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     dial_via_proxy_authority_with_timeout(proxy, authority, DEFAULT_PROXY_DIAL_TIMEOUT).await
 }
 
 /// Sends a validated `host:port` authority to `proxy` for remote DNS.
 ///
-/// The deadline covers proxy DNS resolution, TCP connect and the CONNECT
-/// response.
+/// The deadline covers proxy DNS resolution, proxy TCP/TLS connect, optional
+/// authentication and the CONNECT response.
 pub async fn dial_via_proxy_authority_with_timeout(
     proxy: &ProxySpec,
     authority: &str,
     deadline: Duration,
-) -> Result<TcpStream, TransportError> {
+) -> Result<ProxyStream, TransportError> {
     validate_authority(authority)?;
     proxy_connect(proxy, authority, deadline).await
 }
 
-async fn http_connect(proxy: &ProxySpec, authority: &str) -> Result<TcpStream, TransportError> {
+/// Connects to the proxy endpoint itself, completing TLS for `https://`.
+async fn connect_proxy(proxy: &ProxySpec) -> Result<ProxyStream, TransportError> {
+    let tcp = connect_proxy_tcp(proxy).await?;
+    match proxy.protocol {
+        ProxyProtocol::HttpsConnect => {
+            let config = crate::tls::proxy_client_config(proxy.insecure)?;
+            let server_name = ServerName::try_from(proxy.host.clone()).map_err(|error| {
+                TransportError::proxy(format!(
+                    "HTTPS proxy {} has an invalid server name {:?}: {error}",
+                    proxy.authority(),
+                    proxy.host
+                ))
+            })?;
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let stream = connector.connect(server_name, tcp).await.map_err(|error| {
+                TransportError::proxy_with_source(
+                    format!(
+                        "TLS handshake with the HTTPS proxy {} failed: {error}",
+                        proxy.authority()
+                    ),
+                    error,
+                )
+            })?;
+            Ok(ProxyStream::Tls(Box::new(stream)))
+        }
+        _ => Ok(ProxyStream::Plain(tcp)),
+    }
+}
+
+async fn http_connect(proxy: &ProxySpec, authority: &str) -> Result<ProxyStream, TransportError> {
     let mut stream = connect_proxy(proxy).await?;
-    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let auth = match (&proxy.username, &proxy.password) {
+        (Some(username), password) => {
+            let credentials = format!("{username}:{}", password.as_deref().unwrap_or(""));
+            let encoded = base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
+            format!("Proxy-Authorization: Basic {encoded}\r\n")
+        }
+        (None, _) => String::new(),
+    };
+    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n");
     stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
     read_connect_response(proxy, authority, &mut stream).await?;
     Ok(stream)
+}
+
+async fn socks5_connect(proxy: &ProxySpec, authority: &str) -> Result<ProxyStream, TransportError> {
+    let mut stream = connect_proxy_tcp(proxy).await?;
+    let proxy_authority = proxy.authority();
+
+    // Greeting: offer no-auth, plus username/password when credentials exist.
+    let mut methods = Vec::with_capacity(2);
+    methods.push(0x00);
+    if proxy.username.is_some() {
+        methods.push(0x02);
+    }
+    let mut greeting = Vec::with_capacity(2 + methods.len());
+    greeting.push(0x05);
+    greeting.push(methods.len() as u8);
+    greeting.extend_from_slice(&methods);
+    stream.write_all(&greeting).await?;
+    stream.flush().await?;
+
+    let mut selected = [0_u8; 2];
+    read_socks_exact(proxy, authority, &mut stream, &mut selected).await?;
+    if selected[0] != 0x05 {
+        return Err(TransportError::proxy(format!(
+            "SOCKS5 proxy {proxy_authority} answered version {} for target {authority}",
+            selected[0]
+        )));
+    }
+    match selected[1] {
+        0x00 => {}
+        0x02 => {
+            let Some(username) = proxy.username.as_deref() else {
+                return Err(TransportError::proxy(format!(
+                    "SOCKS5 proxy {proxy_authority} requires username/password authentication for \
+                     target {authority}, but the proxy URL has no credentials"
+                )));
+            };
+            let password = proxy.password.as_deref().unwrap_or("");
+            if username.len() > 255 || password.len() > 255 {
+                return Err(TransportError::config(
+                    "SOCKS5 proxy credentials must each be at most 255 bytes",
+                ));
+            }
+            let mut auth = Vec::with_capacity(3 + username.len() + password.len());
+            auth.push(0x01);
+            auth.push(username.len() as u8);
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            stream.write_all(&auth).await?;
+            stream.flush().await?;
+            let mut reply = [0_u8; 2];
+            read_socks_exact(proxy, authority, &mut stream, &mut reply).await?;
+            if reply[0] != 0x01 || reply[1] != 0x00 {
+                return Err(TransportError::proxy(format!(
+                    "SOCKS5 proxy {proxy_authority} rejected the username/password authentication \
+                     for target {authority} (status {})",
+                    reply[1]
+                )));
+            }
+        }
+        0xff => {
+            return Err(TransportError::proxy(format!(
+                "SOCKS5 proxy {proxy_authority} accepted none of the offered authentication \
+                 methods for target {authority}"
+            )));
+        }
+        other => {
+            return Err(TransportError::proxy(format!(
+                "SOCKS5 proxy {proxy_authority} selected unsupported authentication method \
+                 {other} for target {authority}"
+            )));
+        }
+    }
+
+    // CONNECT request.
+    let authority_split = split_host_port(authority)?;
+    let port = authority_split
+        .port
+        .ok_or_else(|| {
+            TransportError::config(format!("target authority {authority:?} has no port"))
+        })
+        .and_then(|port| parse_port(port, "target port"))?;
+    let mut request = Vec::with_capacity(7 + authority_split.host.len());
+    request.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match authority_split.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(0x01);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(0x04);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            if authority_split.host.len() > 255 {
+                return Err(TransportError::config(
+                    "SOCKS5 target host name is longer than 255 bytes",
+                ));
+            }
+            request.push(0x03);
+            request.push(authority_split.host.len() as u8);
+            request.extend_from_slice(authority_split.host.as_bytes());
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+
+    let mut head = [0_u8; 4];
+    read_socks_exact(proxy, authority, &mut stream, &mut head).await?;
+    if head[0] != 0x05 {
+        return Err(TransportError::proxy(format!(
+            "SOCKS5 proxy {proxy_authority} answered version {} for target {authority}",
+            head[0]
+        )));
+    }
+    if head[1] != 0x00 {
+        return Err(TransportError::proxy(format!(
+            "SOCKS5 proxy {proxy_authority} refused CONNECT to {authority}: {}",
+            socks5_reply_reason(head[1])
+        )));
+    }
+    let address_bytes = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut length = [0_u8; 1];
+            read_socks_exact(proxy, authority, &mut stream, &mut length).await?;
+            usize::from(length[0])
+        }
+        other => {
+            return Err(TransportError::proxy(format!(
+                "SOCKS5 proxy {proxy_authority} answered an unknown address type {other} for \
+                 target {authority}"
+            )));
+        }
+    };
+    let mut bind = vec![0_u8; address_bytes + 2];
+    read_socks_exact(proxy, authority, &mut stream, &mut bind).await?;
+    Ok(ProxyStream::Plain(stream))
+}
+
+fn socks5_reply_reason(code: u8) -> &'static str {
+    match code {
+        0x01 => "general SOCKS server failure",
+        0x02 => "connection not allowed by ruleset",
+        0x03 => "network unreachable",
+        0x04 => "host unreachable",
+        0x05 => "connection refused",
+        0x06 => "TTL expired",
+        0x07 => "command not supported",
+        0x08 => "address type not supported",
+        _ => "unknown SOCKS5 reply code",
+    }
+}
+
+async fn read_socks_exact(
+    proxy: &ProxySpec,
+    authority: &str,
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+) -> Result<(), TransportError> {
+    stream.read_exact(buf).await.map(|_| ()).map_err(|source| {
+        TransportError::proxy_with_source(
+            format!(
+                "SOCKS5 proxy {} closed or failed while negotiating CONNECT to {authority}: \
+                 {source}",
+                proxy.authority()
+            ),
+            source,
+        )
+    })
 }
 
 /// Attributes a **proxy host** name that failed to resolve (#23).
@@ -484,7 +845,7 @@ pub(crate) fn dns_target_error(
 /// filed the most common real-world failure (the proxy is not started) under
 /// 「其它」. Wrapping it keeps the proxy attribution that the rest of this
 /// module already has.
-async fn connect_proxy(proxy: &ProxySpec) -> Result<TcpStream, TransportError> {
+async fn connect_proxy_tcp(proxy: &ProxySpec) -> Result<TcpStream, TransportError> {
     let proxy_authority = proxy.authority();
     let addresses: Vec<SocketAddr> = lookup_host((proxy.host.as_str(), proxy.port))
         .await
@@ -536,7 +897,7 @@ async fn connect_proxy(proxy: &ProxySpec) -> Result<TcpStream, TransportError> {
 async fn read_connect_response(
     proxy: &ProxySpec,
     authority: &str,
-    stream: &mut TcpStream,
+    stream: &mut ProxyStream,
 ) -> Result<(), TransportError> {
     loop {
         let head = read_response_head(stream).await?;
@@ -555,7 +916,7 @@ async fn read_connect_response(
             return Err(TransportError::proxy(format!(
                 "CONNECT to {authority} through {} answered status {status}: {}",
                 proxy.authority(),
-                connect_refusal_reason(status)
+                connect_refusal_reason(status, proxy.has_credentials())
             )));
         }
         return Ok(());
@@ -569,15 +930,18 @@ async fn read_connect_response(
 /// proxy answered in both cases, so neither may be described as "no answer".
 /// Everything else gets the status-specific fallback, which still says the
 /// proxy answered.
-fn connect_refusal_reason(status: u16) -> &'static str {
+fn connect_refusal_reason(status: u16, has_credentials: bool) -> &'static str {
     match status {
+        407 if has_credentials => {
+            "the proxy rejected the supplied credentials (check user:pass in the proxy URL)"
+        }
         407 => "the proxy requires authentication, and this client sends no credentials",
         403 => "the proxy's policy refused this target (no credentials were required)",
         _ => "the proxy refused the CONNECT request, so the connection never reached TLS",
     }
 }
 
-async fn read_response_head(stream: &mut TcpStream) -> Result<Vec<u8>, TransportError> {
+async fn read_response_head(stream: &mut ProxyStream) -> Result<Vec<u8>, TransportError> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     loop {
@@ -631,20 +995,19 @@ mod tests {
 
     /// The `CONNECT` refusal reason is a **function of the status**, so the
     /// two statuses the field reports cannot collapse into one sentence.
-    ///
-    /// The mutation this pins: replacing `connect_refusal_reason` with a
-    /// constant (`|_| "the proxy refused the CONNECT request"`) leaves the
-    /// whole suite green before this test exists, and makes a 407 read as a
-    /// policy refusal. A 407 is credentials; a 403 is policy — both are the
-    /// proxy **answering**, never "no answer".
     #[test]
     fn proxy_status_reason_is_a_function_of_the_status() {
-        let auth = connect_refusal_reason(407);
-        let policy = connect_refusal_reason(403);
-        let other = connect_refusal_reason(500);
+        let auth = connect_refusal_reason(407, false);
+        let auth_with_creds = connect_refusal_reason(407, true);
+        let policy = connect_refusal_reason(403, false);
+        let other = connect_refusal_reason(500, false);
         assert!(
             auth.contains("authentication"),
             "407 must say credentials are required: {auth}"
+        );
+        assert!(
+            auth_with_creds.contains("rejected"),
+            "407 with credentials must say they were rejected: {auth_with_creds}"
         );
         assert!(
             policy.contains("policy"),
@@ -655,7 +1018,7 @@ mod tests {
         assert_ne!(policy, other);
         // Every reason says the proxy answered, because the status arrived.
         // "No answer" is the timeout arm's sentence, not this one.
-        for reason in [auth, policy, other] {
+        for reason in [auth, auth_with_creds, policy, other] {
             assert!(
                 !reason.contains("no answer") && !reason.contains("never answered"),
                 "{reason}"
@@ -663,24 +1026,6 @@ mod tests {
         }
     }
 
-    /// A **proxy** host name that failed to resolve is a proxy fault naming
-    /// both the proxy and the resolver's reason (#23).
-    ///
-    /// This replaces the integration test
-    /// `proxy::an_unresolvable_proxy_host_is_a_proxy_error`, which dialed
-    /// `no-such-proxy-host.example.invalid` under a 500 ms deadline and asserted
-    /// the message said `DNS lookup`. On the Linux CI runner the local resolver
-    /// did not answer NXDOMAIN inside that budget, the outer CONNECT deadline
-    /// fired first (`CONNECT to 127.0.0.1:443 through
-    /// no-such-proxy-host.example.invalid:17890 did not complete within 500ms`),
-    /// and the assertion failed. That test measured resolver latency; this one
-    /// measures the attribution, with no resolver or socket in the call.
-    ///
-    /// The mutation this pins: making the DNS branch return
-    /// `TransportError::Dns { .. }` (the pre-#23 shape) or a `Connect`/`Io`
-    /// instead fails the variant assertion, and dropping the proxy authority
-    /// from the message fails the text assertions — `Dns` would print `DNS
-    /// lookup for …` with no `proxy error:` prefix and no proxy address.
     #[test]
     fn a_proxy_dns_failure_is_a_proxy_error_naming_the_proxy() {
         let source = std::io::Error::other("Temporary failure in name resolution");
@@ -711,15 +1056,6 @@ mod tests {
         );
     }
 
-    /// A **target** name that failed local resolution on a proxy route is a
-    /// proxy error naming both ends, and never a protocol violation (#23).
-    ///
-    /// Pins the branch that `dial_via_proxy_host_with_timeout` takes before the
-    /// proxy is asked. No resolver is involved here: the source is injected.
-    ///
-    /// The mutation this pins: returning a bare `TransportError::Dns` fails the
-    /// variant and drops the `proxy error:` prefix *and* the proxy address; the
-    /// target address disappearing fails the text assertion.
     #[test]
     fn a_target_dns_failure_on_a_proxy_route_names_both_ends() {
         let source = std::io::Error::other("Temporary failure in name resolution");
@@ -751,21 +1087,25 @@ mod tests {
         );
     }
 
-    /// The SOCKS5 refusal names both ends and carries no "unimplemented"
-    /// wording, so the client cannot print it as a protocol violation.
     #[test]
-    fn the_socks5_refusal_names_both_ends() {
-        let proxy = ProxySpec::parse("socks5://127.0.0.1:1080").unwrap();
-        let error = socks5_not_implemented(&proxy, "10.0.0.1:443");
-        let TransportError::Proxy { message, .. } = &error else {
-            panic!("a SOCKS5 refusal must be a proxy error, got {error:?}");
-        };
-        assert!(message.contains("10.0.0.1:443"), "{message}");
-        assert!(message.contains("127.0.0.1:1080"), "{message}");
-        assert!(message.contains("SOCKS5"), "{message}");
-        assert!(!message.contains("not implemented yet"), "{message}");
-        let text = error.to_string();
-        assert!(text.starts_with("proxy error: "), "{text}");
-        assert!(!text.contains("protocol violation"), "{text}");
+    fn proxy_url_credentials_are_parsed_and_percent_decoded() {
+        let spec = ProxySpec::parse("http://user:p%40ss%3Aword@127.0.0.1:8080").unwrap();
+        assert_eq!(spec.username.as_deref(), Some("user"));
+        assert_eq!(spec.password.as_deref(), Some("p@ss:word"));
+        assert!(spec.has_credentials());
+
+        let bare = ProxySpec::parse("http://user@127.0.0.1:8080").unwrap();
+        assert_eq!(bare.password.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn proxy_url_schemes_include_https_and_default_ports() {
+        let https = ProxySpec::parse("https://proxy.example:8443").unwrap();
+        assert_eq!(https.protocol, ProxyProtocol::HttpsConnect);
+        assert_eq!(https.port, 8443);
+        let https_default = ProxySpec::parse("https://proxy.example").unwrap();
+        assert_eq!(https_default.port, 443);
+        let socks_default = ProxySpec::parse("socks5://127.0.0.1").unwrap();
+        assert_eq!(socks_default.port, 1080);
     }
 }

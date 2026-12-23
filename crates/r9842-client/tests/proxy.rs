@@ -31,6 +31,8 @@ use r9842_client::tunnel::RoutePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+
 const PROXY_TARGET_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Reads the proxy request head byte by byte, like a real proxy must, so the
@@ -312,4 +314,71 @@ async fn a_bad_proxy_url_is_a_proxy_error_not_a_protocol_violation() {
     // 配置 rather than 连接, and a reader learns which field to fix.
     assert!(text.contains("invalid transport configuration"), "{text}");
     assert!(text.contains("proxy URL"), "{text}");
+}
+
+/// A working local HTTP CONNECT proxy forwards a full v3 client request to a
+/// FakeServer: proxy mode is not just error attribution, the data path works.
+#[tokio::test]
+async fn proxy_route_carries_a_request_through_a_working_connect_proxy() {
+    use r9842_client::Client;
+    use tokio::io::AsyncWriteExt as _;
+
+    let server = common::FakeServer::start(|_| {
+        vec![common::Step::Respond(common::Response::ok(vec![
+            bytes::Bytes::from_static(b"via-proxy"),
+        ]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target = server.addr;
+    let proxy_task = tokio::spawn(async move {
+        let (mut client, _peer) = listener.accept().await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(
+            head.starts_with("CONNECT tunnel.invalid-test-host:28444 HTTP/1.1\r\n"),
+            "unexpected CONNECT: {head:?}"
+        );
+        let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    // The configured server is a hostname this machine cannot resolve: the
+    // proxy route must hand the authority to the proxy (remote DNS) instead
+    // of resolving locally first.
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::proxy(
+            "via-proxy",
+            "tunnel.invalid-test-host:28444",
+            format!("http://{proxy_addr}"),
+        )
+    };
+    let handle = Client::start(
+        config_for(&route),
+        std::sync::Arc::new(r9842_client::NoopSink),
+    )
+    .await
+    .expect("client starts");
+    let response = common::raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"via-proxy");
+    assert_eq!(server.snapshot().requests.len(), 1);
+    handle.shutdown().await;
+    server.stop().await;
+    let _ = proxy_task.await;
 }
