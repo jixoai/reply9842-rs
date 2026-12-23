@@ -1,7 +1,7 @@
 # transport Specification
 
 ## Purpose
-TBD - created by archiving change fix-kernel-proxy-failover-magpie. Update Purpose after archive.
+传输层能力契约：HTTP/HTTPS CONNECT 与 SOCKS5/SOCKS5h 代理拨号（含认证与远端 DNS）、代理线路拒绝 QUIC，以及 Magpie HTTP 级 9842 协商透传（隧道与 service 直连线路）。
 
 ## Requirements
 

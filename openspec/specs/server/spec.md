@@ -1,7 +1,7 @@
 # server Specification
 
 ## Purpose
-TBD - created by archiving change fix-kernel-proxy-failover-magpie. Update Purpose after archive.
+服务端能力契约：上游转发中的 Magpie HTTP 级 9842 协商头与 `Content-Encoding: dcz`/`zstd` body 逐字节保真，以及 400 + `X-Magpie-Dictionary-Miss` 的原样透传。
 
 ## Requirements
 

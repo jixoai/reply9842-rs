@@ -1,7 +1,7 @@
 # client Specification
 
 ## Purpose
-TBD - created by archiving change fix-kernel-proxy-failover-magpie. Update Purpose after archive.
+客户端能力契约：代理线路拨号与 SNI、代理线路目标 authority 远端解析、双线路故障切换与恢复、客户端线路配置继承全局拨号参数，以及面向 Magpie HTTP 级 9842 的协商透传与可选客户端协商。
 
 ## Requirements
 
