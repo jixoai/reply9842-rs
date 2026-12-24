@@ -9,7 +9,7 @@
 //! est(bytes) = overhead_ms + bytes / bandwidth
 //! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
 //! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
-//! weight                = 1 / max(est(bytes) * penalty(t), 0.001)
+//! weight                = 1 / max(est(bytes) * penalty(t), MIN_ESTIMATE_MS)
 //! ```
 //!
 //! `overhead_ms` and `bandwidth` (bytes per millisecond) come from a
