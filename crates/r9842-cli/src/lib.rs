@@ -150,7 +150,7 @@ fn probe_tunnel(config: &Config) -> Result<(), String> {
     for route in &enabled {
         if matches!(route.target, r9842_client::RouteTarget::Service { .. }) {
             // Service-direct lines speak plain HTTPS; they have no reply9842
-            // HELLO to probe. Start-up only needs them present as a fallback.
+            // HELLO to probe. Start-up only needs them present as another line.
             probed_service = true;
             continue;
         }
@@ -174,15 +174,15 @@ fn probe_tunnel(config: &Config) -> Result<(), String> {
     }
     runtime.shutdown_timeout(std::time::Duration::from_millis(0));
     if probed_service && last_error.is_none() {
-        eprintln!("r9842: service-direct route configured (HTTPS fallback, no tunnel handshake)");
+        eprintln!("r9842: service-direct route configured (HTTPS, no tunnel handshake)");
         return Ok(());
     }
     if probed_service {
-        // A service-direct fallback is configured: start even when the primary
+        // A service-direct route is configured: start even when the primary
         // tunnel line is unreachable — the kernel will route requests to the
         // service line until the primary recovers.
         eprintln!(
-            "r9842: WARNING: {}; continuing with service-direct fallback",
+            "r9842: WARNING: {}; continuing with service-direct route",
             last_error.unwrap_or_default()
         );
         return Ok(());

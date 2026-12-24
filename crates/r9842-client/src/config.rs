@@ -302,8 +302,9 @@ pub enum RouteTarget {
     /// 服务直连: speak plain HTTPS (ALPN `http/1.1`) to the upstream service
     /// (for example an EdgeOne-fronted API) without the reply9842 tunnel.
     ///
-    /// This is the fallback line when the tunnel route is unreachable; the
-    /// request is forwarded as normalized HTTP over TLS to `server`.
+    /// This line competes in the same capacity-weighted route pool as tunnel
+    /// routes; the request is forwarded as normalized HTTP over TLS to
+    /// `server`.
     Service {
         /// Optional source IP to bind before connecting.
         local_addr: Option<std::net::IpAddr>,

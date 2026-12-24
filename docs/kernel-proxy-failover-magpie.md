@@ -28,14 +28,19 @@ The CLI's additional `-route` entries inherit the global `-server-name`,
 
 ## 2. Dual-route failover (`r9842-client::route`)
 
-Selection keeps the service-direct line as a fallback only: direct/proxy tunnel
-routes are preferred while any of them can complete a request. A failed route
-enters a 30-second cooldown (`FAIL_COOLDOWN`): while any healthy route exists
-the cooled-down route is skipped, so a dead primary does not consume a full
-dial timeout on every subsequent request. If every candidate is cooling down,
-a second pass still selects the least-bad route with reason
-`failed-cooldown-fallback`. A success clears the failure count, and once the
-cooldown expires the primary competes again.
+All healthy lines share one capacity-weighted pool (direct/proxy tunnel routes
+and service-direct HTTPS routes alike): each request selects a route by smooth
+weighted round-robin with weight `1 / max(est(bytes) * penalty, 1)`, where
+`est(bytes)` is the fitted completion time and `penalty` decays over
+`FAIL_HALF_LIFE`. The long-run distribution follows each line's capacity, while
+requests interleave deterministically instead of bursting (see
+`docs/kernel-load-balance.md`). A failed route enters a 30-second cooldown
+(`FAIL_COOLDOWN`): while any healthy route exists the cooled-down route is
+skipped, so a dead primary does not consume a full dial timeout on every
+subsequent request. If every candidate is cooling down, a second pass still
+selects the least-bad route with reason `failed-cooldown-fallback`. A success
+clears the failure count, and once the cooldown expires the line competes again
+with its decaying penalty.
 
 `RoutePool` gives deadpool's create deadline a 250 ms margin over the inner
 dial budget, so the real dial error surfaces instead of a generic pool

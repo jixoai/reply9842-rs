@@ -1,10 +1,10 @@
 //! Service-direct HTTPS forwarding (`RouteTarget::Service`).
 //!
 //! A service route speaks ordinary HTTPS (ALPN `http/1.1`) to the upstream
-//! service instead of the reply9842 tunnel. It exists as the fallback line
-//! behind a tunnel route: when the direct tunnel line to the origin is
-//! unreachable, the same request can still be delivered through the global
-//! edge (for example EdgeOne) in front of the service.
+//! service instead of the reply9842 tunnel. It competes in the same
+//! capacity-weighted route pool as tunnel routes: when the direct tunnel line
+//! is slower or unreachable, requests are distributed to or switched to the
+//! global edge (for example EdgeOne) in front of the service.
 //!
 //! The request has already been normalized by the local listener (`Host`
 //! replaced with the configured authority, hop-by-hop headers stripped,

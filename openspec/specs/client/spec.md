@@ -22,3 +22,28 @@
 - GIVEN primary 已 proven 后被关闭
 - WHEN 下一请求
 - THEN 事件包含从 primary 到 service 的 route_changed， Completed 记录 route=service 且 status=200
+
+### Requirement: 双线路容量感知动态负载均衡
+
+客户端 `RoutePolicy` MUST 让所有健康线路同时承载流量，按线路承载能力动态分配而非固定主/备：
+- 每次选择以近期成功拟合的完成时间估算 `est(bytes)` 与失败惩罚 `penalty(t)` 计算权重 `1 / max(est * penalty, MIN_ESTIMATE_MS)`；拟合带宽越大/估算耗时越低的线路获得越多请求；
+- 使用平滑加权轮询（smooth weighted round-robin）逐请求交错分配，长期比例贴合权重；同权重时轮转，不偏向配置首条；
+- 线路近期失败时降权并在 `FAIL_COOLDOWN` 内被跳过（仍有健康线路时）；全部线路冷却时才进入 `failed-cooldown-fallback` 应急选择；冷却结束重新参与竞争，成功立即清零失败计数；
+- 未证明线路按 `EXPLORE_INTERVAL` 获得有界探测机会；
+- 单请求 `excluded` 列表禁止同一请求重试同一线路；
+- 每次选择产出可解释 `reason`（`weighted-capacity`、`weighted-capacity-after-downweight`、`explore-unproven`、`failed-cooldown-fallback`）。
+
+#### Scenario: 双线路按承载能力分担
+- GIVEN 两条线路均已 proven，线路 A 拟合带宽约为线路 B 的 3 倍
+- WHEN 连续发起大量请求
+- THEN 请求按约 3:1 比例分配且逐请求平滑交错，不出现一长串全走同一条。
+
+#### Scenario: 线路异常降权
+- GIVEN 两条线路正常分担
+- WHEN 线路 A 连续失败
+- THEN 后续请求在冷却期绕开 A 走 B；冷却结束或 A 成功恢复后重新参与按权重分配。
+
+#### Scenario: service 线路同池
+- GIVEN 配置 direct 与 service 两条线路且均健康
+- WHEN 连续请求
+- THEN service 线路也按容量与 direct 同池分担流量，而非仅在所有 direct 被排除时才启用。

@@ -1,14 +1,18 @@
-//! Route selection and failure down-weighting.
+//! Capacity-aware route selection, dynamic load balancing and failure
+//! down-weighting.
 //!
-//! The policy mirrors the Go reference's intent: choose by **estimated
-//! completion time**, never by raw latency, and never permanently exclude a
-//! route. The estimate is
+//! Every healthy route carries traffic at the same time. The policy keeps the
+//! original quality model — completion time, never raw latency — and uses it
+//! as a **capacity weight** for smooth weighted round-robin scheduling:
 //!
 //! ```text
 //! est(bytes) = overhead_ms + bytes / bandwidth
+//! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
+//! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
+//! weight                = 1 / max(est(bytes) * penalty(t), 0.001)
 //! ```
 //!
-//! where `overhead_ms` and `bandwidth` (bytes per millisecond) come from a
+//! `overhead_ms` and `bandwidth` (bytes per millisecond) come from a
 //! two-parameter least-squares fit over the route's most recent successful
 //! samples (`estimation.go` in the Go reference; [`MIN_SAMPLES`],
 //! [`MAX_SAMPLES`], [`MIN_BANDWIDTH`], [`MAX_BANDWIDTH`] and
@@ -19,36 +23,33 @@
 //! `None` for every fitted field until a fit exists, which is what lets the
 //! GUI print an em dash instead of a number it did not measure.
 //!
+//! For large requests `weight` is proportional to fitted bandwidth; for small
+//! requests it is dominated by fixed overhead, so a low-latency route gets
+//! more tiny requests. Smooth weighted round-robin (the nginx algorithm) adds
+//! each eligible route's weight to its running credit, picks the largest
+//! credit and subtracts the total weight from the winner. The long-run share
+//! follows capacity, while requests interleave smoothly (3:1 -> A, A, B, A)
+//! and equal routes alternate. The scheduler is deterministic and carries no
+//! randomness, so decisions are explainable and reproducible.
+//!
 //! Two degenerate shapes cannot yield a slope: samples of nearly identical
 //! size (no variance in `bytes`) and samples where the larger request was
 //! faster (`k <= 0`). Both fall back to mean throughput with zero overhead,
 //! and say so ([`RouteFit::MeanOnly`]) rather than inventing a negative
 //! bandwidth or an infinite estimate.
 //!
-//! Failure handling is **multiplicative down-weighting with time decay**, not
-//! exclusion:
+//! Failure handling is multiplicative down-weighting with time decay plus a
+//! short cooldown: a route that failed recently is skipped while another
+//! healthy route exists (so a dead line is not retried on every request); once
+//! the cooldown expires it re-enters the weighted pool with its penalty
+//! decaying over [`FAIL_HALF_LIFE`]. When every route is cooling down the
+//! policy still selects from the full pool rather than refusing to serve. A
+//! success clears the failure count. `failures` stays raw for snapshots; only
+//! the penalty reads the decayed figure.
 //!
-//! ```text
-//! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
-//! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
-//! weight                = 1 / (est(bytes) * penalty(t))
-//! ```
-//!
-//! `failures` is the raw consecutive-failure count and stays raw: it is the
-//! number a person reads in a snapshot (the Go model's `ConsecutiveFails()`).
-//! Only the penalty sees the decayed figure. Without decay, a route that
-//! collected enough failures to reach the cap would never be selected again,
-//! so it could never earn the success that clears the count: a hard circuit
-//! breaker under another name. The Go spec review filed that as F4 and fixed
-//! it with [`FAIL_HALF_LIFE`]; see [`RouteHealth::effective_failures`].
-//!
-//! A success clears the consecutive-failure count. When every route is
-//! capped, the comparison degrades to pure `est`, so the least-bad route still
-//! wins. That is the Go owner's explicit requirement (three routes can fail at
-//! once; hard circuit-breaking would strand the client).
-//!
-//! Exploration: a route with no successful sample gets a bounded probe slot
-//! every `EXPLORE_INTERVAL`, so a new or recovered route cannot be starved.
+//! Exploration: a route with no successful outcome gets a bounded probe slot
+//! every [`EXPLORE_INTERVAL`], so a new or recovered route is measured once
+//! and then joins the weighted pool instead of being starved.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -111,6 +112,12 @@ pub const EXPLORE_INTERVAL: Duration = Duration::from_secs(30);
 /// healthy route exists; once it expires the route competes again (and a
 /// success clears the failure count immediately).
 pub const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+/// Floor for the completion-time estimate used as a capacity weight, in ms.
+///
+/// A fitted intercept can be clamped to zero and zero-byte requests then have
+/// `est == 0`; flooring keeps `weight = 1 / est` finite and prevents one
+/// degenerate route from absorbing every request.
+pub const MIN_ESTIMATE_MS: f64 = 1.0;
 /// Phase 1 compressed-size estimate ratio for a request that was not
 /// compressed (zstd on real agent requests lands near this).
 pub const ESTIMATE_RATIO: f64 = 0.2;
@@ -505,6 +512,18 @@ struct Candidate {
     health: Mutex<RouteHealth>,
 }
 
+/// Smooth weighted round-robin state shared by all picks.
+///
+/// `credits[i]` is the running credit of candidate `i`. Each pick adds each
+/// eligible route's capacity weight to its credit, chooses the largest credit
+/// and subtracts the eligible total weight from the winner. This is the nginx
+/// smooth-WRR algorithm: the long-run share equals `weight / total_weight`,
+/// while consecutive picks interleave instead of bursting.
+#[derive(Debug, Default)]
+struct Scheduler {
+    credits: Vec<f64>,
+}
+
 /// Where the policy landed and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
@@ -525,6 +544,7 @@ pub struct Choice {
 /// across await points.
 pub struct RoutePolicy {
     candidates: Vec<Candidate>,
+    scheduler: Mutex<Scheduler>,
 }
 
 impl std::fmt::Debug for RoutePolicy {
@@ -555,7 +575,11 @@ impl RoutePolicy {
                 message: "route policy needs at least one enabled route".to_owned(),
             });
         }
-        Ok(Self { candidates })
+        let credits = vec![0.0; candidates.len()];
+        Ok(Self {
+            candidates,
+            scheduler: Mutex::new(Scheduler { credits }),
+        })
     }
 
     /// Number of enabled routes.
@@ -588,11 +612,17 @@ impl RoutePolicy {
     ///
     /// Selection rules, in order:
     /// 1. an unproven route that has not been probed for
-    ///    [`EXPLORE_INTERVAL`] gets one probe (ties broken by lowest index);
-    /// 2. otherwise the smallest `est(bytes) * penalty` wins;
-    /// 3. `excluded` routes are skipped so one request never re-tries the
-    ///    same route twice; if every route is excluded the call still returns
-    ///    the least-bad non-excluded alternative or an error.
+    ///    [`EXPLORE_INTERVAL`] gets one probe (ties broken by lowest estimate,
+    ///    then lowest index);
+    /// 2. every other eligible route (all line kinds share the same pool)
+    ///    carries a capacity weight `1 / max(est(bytes) * penalty, MIN_ESTIMATE_MS)`
+    ///    and smooth weighted round-robin chooses one, so faster and healthier
+    ///    lines serve proportionally more traffic while requests interleave;
+    /// 3. a route in its failure cooldown is skipped while any healthy route
+    ///    exists; if every candidate is cooling down, a second pass ignores
+    ///    the cooldown rather than refusing to serve;
+    /// 4. `excluded` routes are skipped so one request never re-tries the same
+    ///    route twice; if every route is excluded the call returns an error.
     ///
     /// # Errors
     ///
@@ -607,112 +637,142 @@ impl RoutePolicy {
         excluded: &[usize],
         now: Instant,
     ) -> Result<Choice, crate::ClientError> {
-        // Service-direct routes (`RouteTarget::Service`) are backup lines:
-        // they are only selected when every non-service route is excluded for
-        // this request (failed or unavailable). A healthy primary tunnel route
-        // therefore keeps owning traffic, and the service line takes over as
-        // soon as the primary fails before the response head.
-        //
-        // The `honor_cooldown` pass skips a route with a recent failure while
-        // any healthy route exists; the second pass ignores the cooldown so a
-        // fully-failed configuration still picks its least-bad route instead
-        // of returning "every route was excluded".
+        // All route kinds (direct/proxy tunnel routes and service-direct HTTPS
+        // routes) compete in the same capacity-weighted pool. The cooldown pass
+        // first skips recently-failed routes while a healthy route exists; the
+        // second pass ignores the cooldown so a fully-failed configuration
+        // still picks its least-bad route instead of refusing to serve.
         for honor_cooldown in [true, false] {
-            for fallback_pass in [false, true] {
-                let mut probe: Option<(usize, f64)> = None;
-                let mut best: Option<(usize, f64)> = None;
+            let mut probe: Option<(usize, f64)> = None;
+            // (index, weight, penalized estimate)
+            let mut eligible: Vec<(usize, f64, f64)> = Vec::new();
 
-                for (index, candidate) in self.candidates.iter().enumerate() {
-                    if excluded.contains(&index) {
-                        continue;
+            for (index, candidate) in self.candidates.iter().enumerate() {
+                if excluded.contains(&index) {
+                    continue;
+                }
+                let health = match candidate.health.lock() {
+                    Ok(health) => health,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if honor_cooldown && health.cooling_down(now) {
+                    continue;
+                }
+                if !health.proven
+                    && health
+                        .last_probe
+                        .map(|last| now.duration_since(last))
+                        .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
+                {
+                    if probe
+                        .map(|(_, estimate)| estimate)
+                        .is_none_or(|estimate| health.estimate(bytes) < estimate)
+                    {
+                        probe = Some((index, health.estimate(bytes)));
                     }
-                    let is_fallback = matches!(
-                        candidate.config.target,
-                        crate::config::RouteTarget::Service { .. }
-                    );
-                    if is_fallback != fallback_pass {
-                        continue;
-                    }
-                    let health = match candidate.health.lock() {
-                        Ok(health) => health,
+                    continue;
+                }
+                let estimate = health.estimate(bytes) * health.penalty(now);
+                let weight = 1.0 / estimate.max(MIN_ESTIMATE_MS);
+                if weight.is_finite() && weight > 0.0 {
+                    eligible.push((index, weight, estimate));
+                }
+            }
+
+            if let Some((index, _)) = probe {
+                let candidate = &self.candidates[index];
+                if let Ok(mut health) = candidate.health.lock() {
+                    health.last_probe = Some(now);
+                    health.last_used = Some(now);
+                }
+                if let Ok(mut scheduler) = self.scheduler.lock() {
+                    scheduler.credits.fill(0.0);
+                }
+                return Ok(Choice {
+                    index,
+                    route_id: candidate.config.id.clone(),
+                    estimate: self.estimate_of(index, bytes),
+                    reason: "explore-unproven".to_owned(),
+                });
+            }
+
+            if !eligible.is_empty() {
+                let winner = if honor_cooldown {
+                    let total_weight: f64 = eligible.iter().map(|(_, weight, _)| *weight).sum();
+                    let mut scheduler = match self.scheduler.lock() {
+                        Ok(scheduler) => scheduler,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    if honor_cooldown && health.cooling_down(now) {
-                        continue;
+                    if scheduler.credits.len() != self.candidates.len() {
+                        scheduler.credits.resize(self.candidates.len(), 0.0);
                     }
-                    if !health.proven
-                        && health
-                            .last_probe
-                            .map(|last| now.duration_since(last))
-                            .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
-                    {
-                        if probe
-                            .map(|(_, estimate)| estimate)
-                            .is_none_or(|estimate| health.estimate(bytes) < estimate)
-                        {
-                            probe = Some((index, health.estimate(bytes)));
+                    // Routes outside the eligible set must not accumulate
+                    // credit while skipped: a returning route would otherwise
+                    // burst its saved share all at once.
+                    for (index, credit) in scheduler.credits.iter_mut().enumerate() {
+                        if !eligible.iter().any(|(candidate, _, _)| *candidate == index) {
+                            *credit = 0.0;
                         }
-                        continue;
                     }
-                    let estimate = health.estimate(bytes) * health.penalty(now);
-                    if best
-                        .map(|(_, value)| value)
-                        .is_none_or(|value| estimate < value)
-                    {
-                        best = Some((index, estimate));
+                    let mut winner: Option<(usize, f64)> = None;
+                    for (index, weight, _) in &eligible {
+                        scheduler.credits[*index] += *weight;
+                        let credit = scheduler.credits[*index];
+                        if winner.map(|(_, best)| credit > best).unwrap_or(true) {
+                            winner = Some((*index, credit));
+                        }
                     }
-                }
-
-                if let Some((index, _)) = probe {
-                    let candidate = &self.candidates[index];
-                    if let Ok(mut health) = candidate.health.lock() {
-                        health.last_probe = Some(now);
-                        health.last_used = Some(now);
-                    }
-                    return Ok(Choice {
-                        index,
-                        route_id: candidate.config.id.clone(),
-                        estimate: self.estimate_of(index, bytes),
-                        reason: "explore-unproven".to_owned(),
-                    });
-                }
-
-                if let Some((index, estimate)) = best {
-                    let candidate = &self.candidates[index];
-                    if let Ok(mut health) = candidate.health.lock() {
-                        health.last_used = Some(now);
-                    }
-                    // The reason names the strongest down-weighting among the
-                    // candidates that lost, not the winner's own (zero) failure
-                    // count: "failure 4 of route A made route B win" is the
-                    // decision that actually happened. The number is the raw
-                    // consecutive count, the same figure a snapshot shows; the
-                    // penalty that decided the pick also scales it by time, and
-                    // a log line cannot name a multiplier without its `now`.
-                    let worst_failures = self
-                        .candidates
+                    let (index, _) = winner.expect("eligible is non-empty");
+                    scheduler.credits[index] -= total_weight;
+                    index
+                } else {
+                    // Emergency pass (every eligible route is cooling down):
+                    // pick the least-bad by penalized estimate and leave the
+                    // smooth scheduler untouched, so healthy traffic returning
+                    // later starts from a clean slate instead of distorted
+                    // emergency credits.
+                    eligible
                         .iter()
-                        .enumerate()
-                        .filter(|(candidate_index, _)| *candidate_index != index)
-                        .filter_map(|(_, candidate)| {
-                            candidate.health.lock().ok().map(|health| health.failures)
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    let reason = if !honor_cooldown {
-                        format!("failed-cooldown-fallback (peer-failures={worst_failures})")
-                    } else if worst_failures > 0 {
-                        format!("lowest-est-after-downweight (peer-failures={worst_failures})")
-                    } else {
-                        "lowest-est".to_owned()
-                    };
-                    return Ok(Choice {
-                        index,
-                        route_id: candidate.config.id.clone(),
-                        estimate,
-                        reason,
-                    });
+                        .min_by(|(a, _, ea), (b, _, eb)| ea.total_cmp(eb).then_with(|| a.cmp(b)))
+                        .map(|(index, _, _)| *index)
+                        .expect("eligible is non-empty")
+                };
+                let candidate = &self.candidates[winner];
+                if let Ok(mut health) = candidate.health.lock() {
+                    health.last_used = Some(now);
                 }
+                let estimate = eligible
+                    .iter()
+                    .find(|(index, _, _)| *index == winner)
+                    .map(|(_, _, estimate)| *estimate)
+                    .unwrap_or_else(|| self.estimate_of(winner, bytes));
+                // Name the strongest down-weighting among the loser peers, not
+                // the winner's own count: "route A failed 4 times, so B took
+                // the request" is the decision that happened. The number is
+                // the raw consecutive count a snapshot also reports.
+                let worst_failures = self
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(candidate_index, _)| *candidate_index != winner)
+                    .filter_map(|(_, candidate)| {
+                        candidate.health.lock().ok().map(|health| health.failures)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let reason = if !honor_cooldown {
+                    format!("failed-cooldown-fallback (peer-failures={worst_failures})")
+                } else if worst_failures > 0 {
+                    format!("weighted-capacity-after-downweight (peer-failures={worst_failures})")
+                } else {
+                    "weighted-capacity".to_owned()
+                };
+                return Ok(Choice {
+                    index: winner,
+                    route_id: candidate.config.id.clone(),
+                    estimate,
+                    reason,
+                });
             }
         }
 
@@ -1372,27 +1432,99 @@ mod tests {
     }
 
     #[test]
-    fn service_route_is_a_fallback_line() {
+    fn service_route_shares_the_capacity_pool() {
         let policy = RoutePolicy::new(&[
             route("ip-direct", 1.0),
             crate::config::RouteConfig::service("service-direct", "magpie.aiweb.xin:443"),
         ])
         .unwrap();
-        // Primary tunnel route is probed first; the unproven service line is
-        // not explored while the primary is available and proven.
+        // Both routes are probed once, then share the weighted pool: service
+        // is no longer a fallback-only line.
         let first = policy.pick(1000, &[]).unwrap();
         assert_eq!(first.route_id, "ip-direct");
+        assert_eq!(first.reason, "explore-unproven");
         policy.observe_success(0, 1000, Duration::from_millis(10));
-        let second = policy.pick(1000, &[]).unwrap();
-        assert_eq!(second.route_id, "ip-direct", "{second:?}");
-        // Excluding the primary (it failed before head) selects the service line.
+        // The unproven service line gets its exploration probe even while the
+        // direct line is healthy.
+        let probe = policy.pick(1000, &[]).unwrap();
+        assert_eq!(probe.route_id, "service-direct");
+        assert_eq!(probe.reason, "explore-unproven");
+        policy.observe_success(1, 1000, Duration::from_millis(10));
+        // With equal estimates and equal weights, picks alternate.
+        let picks: Vec<_> = (0..4)
+            .map(|_| policy.pick(1000, &[]).unwrap().route_id)
+            .collect();
+        assert_eq!(
+            picks,
+            vec!["ip-direct", "service-direct", "ip-direct", "service-direct"]
+        );
+        // Excluding the direct line still sends traffic to service immediately.
         let fallback = policy.pick(1000, &[0]).unwrap();
         assert_eq!(fallback.route_id, "service-direct");
-        assert_eq!(fallback.reason, "explore-unproven");
-        policy.observe_success(1, 1000, Duration::from_millis(20));
-        // Once proven, the primary still wins whenever it is available.
-        let again = policy.pick(1000, &[]).unwrap();
-        assert_eq!(again.route_id, "ip-direct", "{again:?}");
+    }
+
+    #[test]
+    fn capacity_ratio_drives_smooth_weighted_distribution() {
+        // Three samples each at matching sizes: fast fits 3x the bandwidth of
+        // slow (4 KB/ms vs 4/3 KB/ms with the same 5 ms overhead) -> 3:1.
+        let policy = RoutePolicy::new(&[route("fast", 1.0), route("slow", 1.0)]).unwrap();
+        for kb in [64_u64, 128, 256] {
+            policy.observe_success(
+                0,
+                kb * 1024,
+                Duration::from_secs_f64((5.0 + kb as f64 / 4.0) / 1000.0),
+            );
+            policy.observe_success(
+                1,
+                kb * 1024,
+                Duration::from_secs_f64((5.0 + kb as f64 * 3.0 / 4.0) / 1000.0),
+            );
+        }
+        let picks: Vec<_> = (0..16)
+            .map(|_| policy.pick(256 * 1024, &[]).unwrap().route_id)
+            .collect();
+        let fast = picks.iter().filter(|id| *id == "fast").count();
+        let slow = picks.len() - fast;
+        // 3:1 capacity -> about 12 fast and 4 slow out of 16, never all one way.
+        assert!(
+            (10..=14).contains(&fast),
+            "distribution not ~3:1: {picks:?}"
+        );
+        assert!((2..=6).contains(&slow), "distribution not ~3:1: {picks:?}");
+        // Smooth: the faster line never monopolises a long run.
+        let max_run = picks
+            .iter()
+            .fold((0_usize, 0_usize, ""), |(best, run, last), id| {
+                let next = if id == last { run + 1 } else { 1 };
+                (best.max(next), next, id.as_str())
+            })
+            .0;
+        assert!(max_run <= 4, "bursty distribution: {picks:?}");
+    }
+
+    #[test]
+    fn equal_routes_round_robin_instead_of_sticking_to_the_first() {
+        let policy = RoutePolicy::new(&[route("a", 1.0), route("b", 1.0)]).unwrap();
+        policy.observe_success(0, 0, Duration::from_millis(1));
+        policy.observe_success(1, 0, Duration::from_millis(1));
+        let picks: Vec<_> = (0..6)
+            .map(|_| policy.pick(1000, &[]).unwrap().route_id)
+            .collect();
+        assert_eq!(picks, vec!["a", "b", "a", "b", "a", "b"]);
+    }
+
+    #[test]
+    fn failing_route_loses_share_across_successive_requests() {
+        let policy = RoutePolicy::new(&[route("a", 1.0), route("b", 1.0)]).unwrap();
+        policy.observe_success(0, 0, Duration::from_millis(1));
+        policy.observe_success(1, 0, Duration::from_millis(1));
+        // Route A fails: it is skipped while cooling down, so every pick goes
+        // to the healthy route B.
+        policy.observe_failure(0);
+        for _ in 0..5 {
+            let choice = policy.pick(10_000, &[]).unwrap();
+            assert_eq!(choice.route_id, "b", "{choice:?}");
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ Flags:
   -route NAME:KIND:SERVER[|PROXY]
                        add a route (repeatable, after -server): KIND is
                        direct|proxy|relay|service; service speaks plain HTTPS
-                       (ALPN http/1.1) to an edge/origin as a fallback line;
+                       (ALPN http/1.1) to an edge/origin as a capacity-weighted line;
                        PROXY accepts http://, https://, socks5:// or socks5h://
                        (optional user:pass@ credentials)
   -log PATH            write JSONL events here (default stdout)
