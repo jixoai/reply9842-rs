@@ -19,10 +19,10 @@ name: release
 # 平台分工：
 #   - macos-15（GitHub-hosted arm64）：darwin 原生构建 + GUI 打包，并用
 #     cargo-zigbuild + zig 交叉编译 linux-amd64。
-#   - windows-latest（GitHub-hosted）：Windows 构建。cli/server 走 GNU 方案
-#     （rustup stable-x86_64-pc-windows-gnu + 下载便携 winlibs MinGW），
+#   - windows-latest（GitHub-hosted）：Windows 构建。cli/server 用原生
+#     windows-msvc 目标 + 静态 CRT（+crt-static，不依赖 vcruntime140.dll）；
 #     GUI 用 MSVC 原生打包（windows-latest 预装 VS Build Tools）。
-#     两个 Windows job 都需要 nsh（native-shell/setup-nsh 安装 0.11.0）。
+#     两个 Windows job 都需要 nsh 0.11.1（native-shell/setup-nsh 安装）。
 #   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。
 #
 # 为什么没有 actions/upload-artifact：早期仓库私有，制品存储配额耗尽曾让
@@ -471,57 +471,13 @@ jobs:
             "available=false" >> $env:GITHUB_OUTPUT
           }
 
-      - name: Add windows-gnu target
+      - name: Add windows-msvc target
         run: |
           $ErrorActionPreference = 'Stop'
           rustc --version
           cargo --version
-          rustup target add x86_64-pc-windows-gnu
+          rustup target add x86_64-pc-windows-msvc
           rustc -vV
-
-      - name: Download portable MinGW (winlibs, pinned)
-        env:
-          # 固定版本 + 固定 sha256。msvcrt 变体：Rust 的 windows-gnu target
-          # 目前仍按 MSVCRT 链接（不是 UCRT），混用会在链接/运行期出问题。
-          MINGW_URL: "https://github.com/brechtsanders/winlibs_mingw/releases/download/14.2.0posix-19.1.1-12.0.0-msvcrt-r2/winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64msvcrt-12.0.0-r2.zip"
-          MINGW_SHA256: "9ad9d80bc744b7d78d37e26ea680d09f1308b137b0c96c366c63af2e5c225e1e"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # 关掉进度条：pwsh 的 Invoke-WebRequest 对 240MB 文件画进度会慢很多。
-          $ProgressPreference = 'SilentlyContinue'
-          $zip = Join-Path $env:RUNNER_TEMP 'winlibs-mingw.zip'
-          $dest = Join-Path $env:RUNNER_TEMP 'mingw'
-
-          Write-Host "下载 $env:MINGW_URL"
-          Invoke-WebRequest -Uri $env:MINGW_URL -OutFile $zip
-
-          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
-          $expected = $env:MINGW_SHA256.ToLowerInvariant()
-          Write-Host "sha256: $actual"
-          if ($actual -ne $expected) {
-            throw "MinGW zip SHA256 不匹配：期望 ${expected}，实际 ${actual}"
-          }
-
-          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-          New-Item -ItemType Directory -Path $dest | Out-Null
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-
-          # zip 顶层目录名可能随版本变化（mingw64/ 等），直接找 gcc.exe。
-          $gcc = Get-ChildItem -Path $dest -Filter gcc.exe -Recurse |
-            Select-Object -First 1
-          if ($null -eq $gcc) { throw "解压后找不到 gcc.exe（${dest}）" }
-          $bin = $gcc.Directory.FullName
-          Write-Host "MinGW bin: $bin"
-
-          # 后续 step 的 PATH 与交叉编译环境变量。
-          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          "CC_x86_64_pc_windows_gnu=$bin\gcc.exe" >> $env:GITHUB_ENV
-          "CXX_x86_64_pc_windows_gnu=$bin\g++.exe" >> $env:GITHUB_ENV
-          "AR_x86_64_pc_windows_gnu=$bin\ar.exe" >> $env:GITHUB_ENV
-          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$bin\gcc.exe" >> $env:GITHUB_ENV
-
-          & "$bin\gcc.exe" --version | Select-Object -First 1
-          & "$bin\ar.exe" --version | Select-Object -First 1
 
       - name: Build (windows-amd64)
         run: |
@@ -529,15 +485,17 @@ jobs:
           if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           New-Item -ItemType Directory -Path dist | Out-Null
 
-          # Host is the runner's MSVC toolchain (windows-latest ships the MSVC
-          # linker); the target is windows-gnu linked by the pinned winlibs gcc.
+          # windows-latest ships the MSVC toolchain. Build the native MSVC
+          # target with a static CRT (`+crt-static`): no MinGW toolchain and no
+          # vcruntime140.dll dependency on the user's machine.
           Write-Host "host: $(& rustc -vV | Select-String '^host:')"
           Write-Host "cargo: $(& cargo --version)"
-          & cargo build --release --target x86_64-pc-windows-gnu -p r9842-cli -p r9842-server
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          & cargo build --release --target x86_64-pc-windows-msvc -p r9842-cli -p r9842-server
           if ($LASTEXITCODE -ne 0) { throw "cargo build 退出码 $LASTEXITCODE" }
 
-          Copy-Item target\x86_64-pc-windows-gnu\release\r9842.exe        dist\cli-windows-amd64.exe -Force
-          Copy-Item target\x86_64-pc-windows-gnu\release\r9842-server.exe dist\server-windows-amd64.exe -Force
+          Copy-Item target\x86_64-pc-windows-msvc\release\r9842.exe        dist\cli-windows-amd64.exe -Force
+          Copy-Item target\x86_64-pc-windows-msvc\release\r9842-server.exe dist\server-windows-amd64.exe -Force
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: Self-check windows binaries
