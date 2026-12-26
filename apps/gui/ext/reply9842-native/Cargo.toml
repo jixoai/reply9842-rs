@@ -8,7 +8,7 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-nsh-core = "0.10.0"
+nsh-core = "0.11.1"
 # One-shot 测试连接 runs the kernel's own dial on a runtime of its own, so this
 # crate names the runtime type directly. The client kernel already depends on
 # the same version; these are the features a current-thread runtime with

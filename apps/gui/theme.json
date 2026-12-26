@@ -104,7 +104,13 @@
       "route-2": "#0e9db8",
       "route-3": "#c2388c",
       "route-4": "#b35a33",
-      "route-5": "#5b6f8c"
+      "route-5": "#5b6f8c",
+      "bubble-tinted": "oklch(0.93 0 0)",
+      "hud-edge": "oklch(0.38 0.03 265 / 17%)",
+      "hud-fill": "oklch(0.985 0.003 265 / 99%)",
+      "signal": "oklch(0.52 0.14 230)",
+      "signal-line": "oklch(0.52 0.14 230 / 44%)",
+      "signal-soft": "oklch(0.52 0.14 230 / 14%)"
     },
     "dark": {
       "background": "oklch(0.16 0 0)",
@@ -205,7 +211,13 @@
       "route-2": "#22d3ee",
       "route-3": "#f472b6",
       "route-4": "#e0855a",
-      "route-5": "#8fa3bf"
+      "route-5": "#8fa3bf",
+      "bubble-tinted": "oklch(0.3 0 0)",
+      "hud-edge": "oklch(1 0 0 / 10%)",
+      "hud-fill": "oklch(0.22 0 0 / 92%)",
+      "signal": "oklch(0.78 0.12 215)",
+      "signal-line": "oklch(0.78 0.12 215 / 46%)",
+      "signal-soft": "oklch(0.78 0.12 215 / 16%)"
     }
   }
 }

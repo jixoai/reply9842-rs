@@ -14,10 +14,10 @@ import {
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
-import { Input, Select, Switch, Tooltip } from "nsh/base";
+import { Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
-import { NativeShell, type ShellItem } from "./solid-glass";
+import { IconButton as GlassIconButton, Input, NativeShell, Select, type ShellItem } from "./solid-glass";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
 import {
@@ -640,38 +640,6 @@ function Divider(props: { style?: Record<string, unknown> }) {
   );
 }
 
-/// The icon button the reference app repeats: a rounded square on glass.
-function IconButton(props: {
-  glyph: string;
-  label: string;
-  onPress?: () => void;
-  primary?: boolean;
-  size?: number;
-}) {
-  const size = props.size ?? 30;
-  return (
-    <View
-      onPress={props.onPress}
-      role="button"
-      accessibilityLabel={props.label}
-      class={
-        props.primary
-          ? "items-center justify-center rounded-(--radius-control) bg-primary"
-          : "items-center justify-center rounded-(--radius-control) border border-glass-control-rim bg-glass-control"
-      }
-      style={{ width: size, height: size }}
-      hoverStyle={{ backgroundColor: token("hover") }}
-      activeStyle={{ backgroundColor: token("selected") }}
-    >
-      <Text
-        class={props.primary ? "text-primary-foreground" : "text-foreground"}
-        style={{ fontSize: 12 }}
-      >
-        {props.glyph}
-      </Text>
-    </View>
-  );
-}
 
 /// A dot whose colour states a verdict, never a decoration.
 ///
@@ -2307,6 +2275,8 @@ function Field(props: {
   onChange: (value: string) => void;
   onSubmit?: () => void;
 }) {
+  // The Solid Glass kit's Input owns the field material (fill, rim, focus edge)
+  // and the native input behaviour; the row only sizes it inside the grid.
   return (
     <Input
       testID={props.testID}
@@ -2314,25 +2284,10 @@ function Field(props: {
       value={props.value}
       placeholder={props.placeholder}
       readonly={props.readonly ?? false}
-      onChange={(event) => props.onChange(event.value)}
-      onSubmit={() => props.onSubmit?.()}
-      // The style is the field's own material; the sheet's `InputStyle` wants
-      // the placeholder and caret colors by name, which the theme tokens
-      // supply (a plain `color` would style the text, not the placeholder).
-      style={{
-        flex: 1,
-        height: 26,
-        paddingHorizontal: 8,
-        fontSize: 11.5,
-        fontVariant: ["tabular-nums"],
-        color: token("foreground"),
-        placeholderColor: token("muted-foreground"),
-        caretColor: token("foreground"),
-        backgroundColor: token("field"),
-        borderWidth: 1,
-        borderColor: token("field-edge"),
-        borderRadius: 9,
-      }}
+      onChange={(value) => props.onChange(value)}
+      onSubmit={(text) => (props.onSubmit ? props.onSubmit() : undefined)}
+      size="sm"
+      style={{ flex: 1, height: 30 }}
     />
   );
 }
@@ -2404,49 +2359,13 @@ function Choice(props: {
       <Select
         testID={props.testID}
         accessibilityLabel={props.label}
-        items={props.items}
+        items={props.items.map((item) => ({ value: item.value, title: item.title }))}
         value={props.value()}
         disabled={props.disabled ?? false}
-        onChange={(event) => {
-          if (event.value !== null) props.onChange(event.value);
+        size="sm"
+        onChange={(value) => {
+          if (value !== null) props.onChange(value);
         }}
-        popupStyle={{
-          borderRadius: 9,
-          borderWidth: 1,
-          borderColor: token("glass-edge"),
-          backgroundColor: token("card"),
-        }}
-        itemStyle={{ fontSize: 11.5, color: token("foreground") }}
-        // The trigger's material: the same fill, rim and radius as the
-        // `<Input>` rows beside it, so a dropdown and a text field in one
-        // column do not read as two different kinds of control.
-        trigger={
-          <View
-            class="flex-row items-center"
-            style={{
-              height: 26,
-              paddingHorizontal: 8,
-              gap: 4,
-              borderRadius: 9,
-              borderWidth: 1,
-              borderColor: token("field-edge"),
-              backgroundColor: token("field"),
-            }}
-          >
-            <Text
-              class="text-foreground"
-              style={{ flex: 1, fontSize: 11.5, numberOfLines: 1 }}
-            >
-              {props.items.find((item) => item.value === props.value())?.title ?? props.value()}
-            </Text>
-            {/* Drawn as text, not a glyph from an icon font: `▾` is in every
-                system font, and a missing glyph here would be a tofu box on
-                the page's most-scanned control. */}
-            <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-              ▾
-            </Text>
-          </View>
-        }
       />
     </View>
   );
@@ -3033,12 +2952,13 @@ function SettingsPane(props: {
     refresh();
   }
 
+  // `NativeShell` (padded content mode) already owns the outer Scroll; a
+  // second `flex: 1` Scroll inside an unbounded page column collapsed to zero
+  // height under nsh 0.11, leaving the whole Settings page blank on macOS
+  // (field y=500 clipped, settings-scroll not found). The shell scrolls this
+  // page; only the page's own padding stays here.
   return (
-    <Scroll
-      testID="settings-scroll"
-      class="flex-1"
-      contentStyle={{ paddingHorizontal: 16, paddingBottom: 16 }}
-    >
+    <View testID="settings-page" style={{ paddingHorizontal: 16, paddingBottom: 16 }}>
       <Card>
         <GroupTitle text="连接" first />
         {/* 监听地址: editable, but the kernel holds its socket — the row
@@ -3470,7 +3390,7 @@ function SettingsPane(props: {
         </Text>
         <StreamTable />
       </Card>
-    </Scroll>
+    </View>
   );
 }
 
@@ -4005,16 +3925,16 @@ function App() {
         headerActions={
           <View class="flex-row items-center" style={{ gap: 8 }}>
             <HostChip />
-            <IconButton
-              glyph={running() ? "■" : "▶"}
-              label={running() ? "停止" : "启动"}
-              primary={running()}
-              size={26}
+            <GlassIconButton
+              icon={running() ? "square" : "play"}
+              accessibilityLabel={running() ? "停止" : "启动"}
+              variant={running() ? "primary" : "secondary"}
+              size="sm"
               onPress={toggleKernel}
             />
           </View>
         }
-        statusBar={<Footer bare />}
+        statusLeft={<Footer bare />}
       >
         <If when={tab() === "panel"}>
           <Panel />

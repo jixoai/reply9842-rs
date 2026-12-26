@@ -2518,9 +2518,8 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
   const app = await openSettings();
   // Route 0 becomes a proxy route (the existing 类型 test drives the same
   // choice from the keyboard: a headless run answers keys, not a native popup).
-  await app.press("id:choice-route-0-kind >> label:线路类型");
-  await app.keyboard.press("down");
-  await app.keyboard.press("enter");
+  await app.press("id:choice-route-0-kind");
+  await app.press("role:option[代理]");
   await app.wait(50);
   expect(app.shows("id:field-route-0-proxy")).toBe(true);
 
@@ -2794,9 +2793,8 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
   // by the kernel, so the field would invite an invalid configuration.
   expect(app.shows("id:field-route-0-proxy")).toBe(false);
 
-  await app.press("id:choice-route-0-kind >> label:线路类型");
-  await app.keyboard.press("down");
-  await app.keyboard.press("enter");
+  await app.press("id:choice-route-0-kind");
+  await app.press("role:option[代理]");
   await app.wait(50);
   // The proxy field appears, and the row's tag says 代理 — the control and
   // the label agree.
@@ -2805,9 +2803,8 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
 
   // Choosing 直连 again drops the field **and** the value: a hidden proxy is
   // not sent to the kernel.
-  await app.press("id:choice-route-0-kind >> label:线路类型");
-  await app.keyboard.press("up");
-  await app.keyboard.press("enter");
+  await app.press("id:choice-route-0-kind");
+  await app.press("role:option[直连]");
   await app.wait(50);
   expect(app.shows("id:field-route-0-proxy")).toBe(false);
 });
@@ -2852,9 +2849,8 @@ test("显示区间 changes the chart's bucket grid and its caption", async () =>
 
   // One `down` moves the highlight from the **chosen** row (1 小时) to the
   // next one (6 小时); `enter` chooses it.
-  await app.press("id:choice-chart-window >> label:显示区间");
-  await app.keyboard.press("down");
-  await app.keyboard.press("enter");
+  await app.press("id:choice-chart-window");
+  await app.press("role:option[6 小时]");
   await app.wait(50);
 
   // The hint follows the choice (6 小时 ÷ 30 = 12 分钟) …
