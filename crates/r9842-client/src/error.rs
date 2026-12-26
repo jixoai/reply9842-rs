@@ -152,6 +152,27 @@ pub fn retryable_before_head(error: &SessionError) -> bool {
     }
 }
 
+/// Error surfaced through the streaming response body.
+///
+/// Sending one of these to hyper closes the downstream connection without a
+/// clean chunked terminator, which is how a truncated tunnel response is
+/// reported to the local HTTP client.
+#[derive(Debug, thiserror::Error)]
+#[error("stream aborted: {message}")]
+pub struct StreamError {
+    /// Human-readable reason.
+    pub message: String,
+}
+
+impl StreamError {
+    /// Creates a stream error from a displayable message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use r9842_wire::{ErrorCode, ErrorFrame};
@@ -235,26 +256,5 @@ mod tests {
         assert!(retryable_before_head(&SessionError::ConnectionClosed));
         assert!(retryable_before_head(&SessionError::Unusable("x")));
         assert!(SessionError::ConnectionClosed.is_resumable());
-    }
-}
-
-/// Error surfaced through the streaming response body.
-///
-/// Sending one of these to hyper closes the downstream connection without a
-/// clean chunked terminator, which is how a truncated tunnel response is
-/// reported to the local HTTP client.
-#[derive(Debug, thiserror::Error)]
-#[error("stream aborted: {message}")]
-pub struct StreamError {
-    /// Human-readable reason.
-    pub message: String,
-}
-
-impl StreamError {
-    /// Creates a stream error from a displayable message.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
     }
 }
