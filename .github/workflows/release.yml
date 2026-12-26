@@ -62,6 +62,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # prepare / finalize 不 checkout（纯 gh API 编排），目录里没有 .git；
+  # gh 必须靠 GH_REPO 才知道目标仓库，否则报 fatal: not a git repository。
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -110,9 +113,9 @@ jobs:
           ### 经 npm 引导器使用
 
           ```bash
-          npx reply9842@next --rs          # 打开 GUI（GUI 内含 daemon）
-          npx reply9842@next --rs cli      # 无界面
-          npx reply9842@next --rs server   # 服务端
+          npx reply9842                    # 打开 GUI（GUI 内含 daemon）
+          npx reply9842 cli                # 无界面
+          npx reply9842 server             # 服务端
           ```
           EOF
 
