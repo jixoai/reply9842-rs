@@ -136,7 +136,7 @@ jobs:
       - name: Setup NSH
         uses: native-shell/setup-nsh@v1
         with:
-          version: "0.11.0"
+          version: "0.11.1"
 
       - name: Detect gh
         id: gh
@@ -677,7 +677,7 @@ jobs:
       - name: Setup NSH
         uses: native-shell/setup-nsh@v1
         with:
-          version: "0.11.0"
+          version: "0.11.1"
 
       # 工具链确认：vswhere 必须找到带 VC.Tools.x86.x64 的实例；nsh 由
       # setup-nsh 装好并在 PATH 上。任一缺失直接失败并说明缺什么。
@@ -719,8 +719,8 @@ jobs:
           Write-Host "nsh: $nshVersion ($nshExe)"
           if ($nshVersion -notmatch '^nsh ') { throw "nsh --version 输出异常：$nshVersion" }
           if ($nshVersion -match '^nsh (\d+)\.(\d+)\.') {
-            if (([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt 11) {
-              throw "nsh $nshVersion < 0.11.0（Solid Glass sg-v2.9.9 需要）"
+            if (([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt 11 -or (([int]$Matches[1] * 1000 + [int]$Matches[2]) -eq 11 -and [int]$Matches[2] -lt 1)) {
+              throw "nsh $nshVersion < 0.11.1（nsh-core 0.11.1 需要）"
             }
           }
           Write-Host "rustc reaching nsh: $((& rustc --version | Out-String).Trim())"
