@@ -1,17 +1,10 @@
 name: ci
 
-# 自建 runner（Owner 2026-12-03 指示：jixoai 项目的 CICD 走 self-hosted）。
+# GitHub-hosted runner：本仓库已是 public，标准 runner 免费且无需自建机器。
 #
-# 为什么不是 ubuntu-latest：本仓库是 private，Actions 分钟数走账号付费配额；
-# 配额耗尽时 job 根本不会启动（annotation: "The job was not started because
-# recent account payments have failed..."，runner_id=0、steps=0、2 秒结束）。
-# 自建 runner 不消耗该配额。
-#
-# 标签：`[self-hosted, macOS]`。Rust 测试全在 loopback 上（TLS/QUIC/framing），
+# 用 macOS 15 arm64（`macos-15`）：Rust 测试全在 loopback 上（TLS/QUIC/framing），
 # macOS 与 Linux 行为一致；不用 Windows 是因为部分测试依赖 Unix 路径语义。
-#
-# runner 上原本没有 rust 工具链（`rustup: command not found`，2026-12-03 实测），
-# 因此用 dtolnay/rust-toolchain 在每个 job 内安装（首次会下载，之后命中缓存）。
+# 之前用 self-hosted 是因为仓库 private 时 Actions 分钟数走账号付费配额。
 
 on:
   push:
@@ -23,7 +16,7 @@ env:
 
 jobs:
   test:
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

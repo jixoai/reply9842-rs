@@ -1,7 +1,9 @@
 name: release
 
-# Rust 版的发布流程：按平台特征分派到三台 self-hosted runner 构建，最后由
-# 一个极轻的 ubuntu-latest job 聚合校验并发布。与 Go 仓库的 `release.yml`
+# Rust 版的发布流程：在 GitHub-hosted runner 上按平台分派构建（macOS 15 arm64、
+# Windows Server），最后由一个极轻的 ubuntu-latest job 聚合校验并发布。
+# 仓库已是 public，标准 hosted runner 免费；不再依赖 org 的 self-hosted 池。
+# 与 Go 仓库的 `release.yml`
 # 对齐**产物命名**，因为 npm 引导器（`reply9842` 包里的 `lib/run.js`）按
 # `artifactName(kind)` 拼出 `cli-darwin-arm64` 这样的名字去 GitHub Release
 # 里找文件。名字对不上，引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
@@ -14,33 +16,18 @@ name: release
 #                  + reply9842/nsh/app.json + reply9842/nsh/bundle.nshc）
 #   SHA256SUMS.txt 覆盖上面 8 个（不含自身）。
 #
-# 平台分工（2026-12-15 探测 run 49503232803 + 工具链 run 49572634127 已确认）：
-#   - [self-hosted, macOS]：macOS 27 ARM64、rustc 1.100.1、nsh 0.10.0 在
-#     PATH。负责 darwin 原生构建 + GUI 打包，并用 cargo-zigbuild + zig 交叉
-#     编译 linux-amd64。
-#   - [self-hosted, Windows, X64]：Windows 11 池。**池里不止构建机**：
-#     具备 pwsh/MSVC/nsh 的构建机能跑完整构建；池里还混有不具备 pwsh 的
-#     Windows 机器（run 49568652761 / 49574766144 实测，落上去即报
-#     "pwsh: command not found"），因此 Windows job 都带 cmd 版 runner guard
-#     快速失败。
-#     2026-12-15 已在具备 pwsh/MSVC/nsh 的构建机装好 VS 2022 Build Tools（MSVC 14.44.35207 /
-#     cl 19.44.35222 / link 14.44.35222，见 windows-toolchain-setup.yml
-#     与 run 49572634127），但 cli/server 两个 .exe 仍走 GNU 方案（rustup
-#     `stable-x86_64-pc-windows-gnu` + winlibs 便携 MinGW，理由见
-#     build-windows 段注释），只有 GUI 需要 MSVC 原生打包。
-#     nsh 0.10.0 装在 %USERPROFILE%\.nsh（用户级，不需要管理员）。
-#     误调度导致的自愈不在本文件里：重跑 API 要求目标 run 已 completed，而
-#     run 内部的 job 执行时 run 必然是 in_progress（实测 403 `This workflow
-#     run cannot be retried`），且本文件也不能 `workflow_run` 监听自己。
-#     因此重试是独立文件 `.github/workflows/auto-retry-windows.yml`。
-#   - [self-hosted, Linux, X64]：Arch，无 Rust/zig，磁盘仅剩 3.8GB，**不用
-#     它构建**。linux 产物全在 macOS runner 上交叉编译。
-#   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。私有仓库
-#     Actions 分钟数走账号配额，重活不能落到托管 runner。
+# 平台分工：
+#   - macos-15（GitHub-hosted arm64）：darwin 原生构建 + GUI 打包，并用
+#     cargo-zigbuild + zig 交叉编译 linux-amd64。
+#   - windows-latest（GitHub-hosted）：Windows 构建。cli/server 走 GNU 方案
+#     （rustup stable-x86_64-pc-windows-gnu + 下载便携 winlibs MinGW），
+#     GUI 用 MSVC 原生打包（windows-latest 预装 VS Build Tools）。
+#     两个 Windows job 都需要 nsh（native-shell/setup-nsh 安装 0.11.0）。
+#   - ubuntu-latest 只跑 prepare / finalize 这类纯编排 job。
 #
-# 为什么没有 actions/upload-artifact：私有仓库制品存储有配额，曾耗尽并让
-# 发布链路失败（run 48818822069）。本流程改为各 job 直接 `gh release
-# upload` 到同一个 draft Release；没有 artifact 消费者。
+# 为什么没有 actions/upload-artifact：早期仓库私有，制品存储配额耗尽曾让
+# 发布链路失败（run 48818822069）。流程保持各 job 直接 `gh release upload`
+# 到同一个 draft Release；没有 artifact 消费者。
 #
 # dry_run（workflow_dispatch 默认 true）：只构建 + 自检 + 本地 dist，不建
 # Release、不下载、不上传。
@@ -108,7 +95,7 @@ jobs:
           | `SHA256SUMS.txt` | — | 上面 8 个文件的 SHA-256 |
 
           GUI 发布 macOS `.app` bundle 与 Windows 原生 zip 两种；两者都由 nsh
-          `package` 生成，Windows 版在 self-hosted runner 上用 MSVC 打包。
+          `package` 生成，Windows 版在 GitHub-hosted windows-latest 上用 MSVC 打包。
 
           ### 经 npm 引导器使用
 
@@ -137,7 +124,7 @@ jobs:
     needs: prepare
     # prepare 在 dry_run / 非 tag 时是 skipped；构建仍要跑。
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       # apps/gui/vendor/nsh-solid-glass 是 GUI 的主题/组件来源（git submodule）。
@@ -145,6 +132,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
 
       - name: Detect gh
         id: gh
@@ -193,7 +185,7 @@ jobs:
       - name: Build (darwin-arm64)
         run: |
           set -euo pipefail
-          # self-hosted runner 的 workspace 会跨 run 保留；先清掉上一轮的
+          # workspace 可能跨 run 保留（旧自建 runner 时代）；先清掉上一轮的
           # dist，避免旧产物混进本轮自检/上传。
           rm -rf dist
           mkdir -p dist
@@ -357,15 +349,13 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           command -v nsh
           nsh --version
-          # native 模块的 nsh-core 与 runner 的 nsh 必须是同一条线：nsh 0.10
-          # 生成 =0.10.0 的 runtime pin，0.9 的 runner 会把它改回 =0.9.0。
-          # 早失败并指名升级动作，比在 cargo 解析错误里猜快。
+          # Solid Glass sg-v2.9.9 要求 nsh >= 0.11.0；低于它直接失败。
           nsh_version="$(nsh --version | awk '{print $2}')"
           nsh_major="${nsh_version%%.*}"
           nsh_rest="${nsh_version#*.}"
           nsh_minor="${nsh_rest%%.*}"
-          if [ "$nsh_major" -eq 0 ] && [ "$nsh_minor" -lt 10 ]; then
-            echo "::error::nsh $nsh_version 低于 0.10.0；在 runner 上执行 nsh upgrade"
+          if [ "$nsh_major" -eq 0 ] && [ "$nsh_minor" -lt 11 ]; then
+            echo "::error::nsh $nsh_version 低于 0.11.0（Solid Glass sg-v2.9.9 需要）"
             exit 1
           fi
           cd apps/gui
@@ -459,35 +449,18 @@ jobs:
   build-windows:
     needs: prepare
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
-    runs-on: [self-hosted, Windows, X64]
+    runs-on: windows-latest
     timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
     steps:
-      # Windows 池里还混有不具备 pwsh 的 Windows 机器（run
-      # 49568652761 / 49574766144 实测：落上去第一步就报 "pwsh: command
-      # not found"）。用 cmd（Windows 上一定存在的 shell）先判 pwsh，缺失
-      # 立即指名失败，避免一个随机调度把整轮发布弄红。
-      - name: Runner guard (pwsh available)
-        shell: cmd
-        # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的括号
-        # （如 C:\Program Files (x86)\...）截断，cmd 直接报
-        # "\cloudflared\ was unexpected at this time"（run 49580369668 实测），
-        # 把"没有 pwsh"这个真正的原因盖掉。
-        run: |
-          where pwsh >nul 2>nul
-          if not errorlevel 1 goto has_pwsh
-          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要具备 pwsh 的 Windows 构建机）
-          echo --- pwsh candidate paths ---
-          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
-          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
-          exit /b 1
-          :has_pwsh
-          echo runner: %RUNNER_NAME%
-          exit /b 0
-
       - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
 
       - name: Detect gh
         id: gh
@@ -674,8 +647,8 @@ jobs:
   #   ✓ built the Rust crate reply9842-native (2m22s)
   #   ✓ built the release runner for Windows (15m46s)
   # （run 49585927255）—— 真的跑 cargo + MSVC 链接器。
-  # 所以本 job 必须 vswhere + vcvars64 + rustc >= 1.97（nsh-core 0.10.0
-  # 的 MSRV）；缺任何一项都直接失败并指向 windows-toolchain-setup。
+  # 所以本 job 必须 vswhere + vcvars64 + rustc >= 1.97（nsh-core 的 MSRV）；
+  # windows-latest 自带 VS Build Tools，nsh 由 setup-nsh 安装。
   #
   # 与 build-windows 分开跑，避免继承那边的 GNU PATH 与
   # RUSTC/RUSTUP_TOOLCHAIN/CARGO_TARGET_*_LINKER（套到 msvc 上必然错）。
@@ -685,58 +658,47 @@ jobs:
   build-windows-gui:
     needs: prepare
     if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
-    runs-on: [self-hosted, Windows, X64]
+    runs-on: windows-latest
     timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
     steps:
-      - name: Runner guard (pwsh available)
-        shell: cmd
-        # 用 goto 而不是 if (...) 块：块内的 echo %PATH% 会被 PATH 里的括号
-        # （如 C:\Program Files (x86)\...）截断，cmd 直接报
-        # "\cloudflared\ was unexpected at this time"（run 49580369668 实测），
-        # 把"没有 pwsh"这个真正的原因盖掉。
-        run: |
-          where pwsh >nul 2>nul
-          if not errorlevel 1 goto has_pwsh
-          echo ::error::runner %RUNNER_NAME% 没有 pwsh，无法运行本 job（需要具备 pwsh 的 Windows 构建机）
-          echo --- pwsh candidate paths ---
-          if exist "C:\Program Files\PowerShell\7\pwsh.exe" echo FOUND C:\Program Files\PowerShell\7\pwsh.exe
-          if exist "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" echo FOUND powershell 5.1
-          exit /b 1
-          :has_pwsh
-          echo runner: %RUNNER_NAME%
-          exit /b 0
-
       # GUI 构建需要 apps/gui/vendor/nsh-solid-glass（git submodule）。
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      # 工具链确认：vswhere 必须找到带 VC.Tools.x86.x64 的实例；nsh 必须
-      # 在 %USERPROFILE%\.nsh\bin。两条都不满足就直接失败并说明缺什么——
-      # 重装办法在 .github/workflows/windows-toolchain-setup.yml。
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+
+      # 工具链确认：vswhere 必须找到带 VC.Tools.x86.x64 的实例；nsh 由
+      # setup-nsh 装好并在 PATH 上。任一缺失直接失败并说明缺什么。
       - name: Verify toolchain (MSVC + nsh)
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path $vswhere)) {
-            throw "缺少 vswhere：$vswhere；先跑 windows-toolchain-setup workflow"
+            throw "缺少 vswhere：$vswhere（windows-latest 应自带 VS Build Tools）"
           }
           $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Out-String).Trim()
           if (-not $vsPath) {
-            throw "vswhere 找不到带 VC.Tools.x86.x64 的安装；先跑 windows-toolchain-setup workflow"
+            throw "vswhere 找不到带 VC.Tools.x86.x64 的安装（windows-latest 应自带 MSVC）"
           }
           Write-Host "MSVC: $vsPath"
           $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
           if (-not (Test-Path $vcvars)) { throw "缺少 $vcvars" }
           "VCVARS=$vcvars" >> $env:GITHUB_ENV
 
-          # nsh package 会为 native 依赖（nsh-core 0.10.0）跑 cargo，要求
-          # rustc >= 1.97。这台机器 PATH 上前置的是独立安装的
-          # C:\Program Files\Rust stable MSVC 1.93，裸 `rustc` 是 1.93
-          # （run 49582967194 实测），所以必须显式改用 rustup 的 stable bin。
+          # nsh package 会为 native 依赖跑 cargo，要求 rustc >= 1.97。
+          # 用 dtolnay/rust-toolchain 装好的 rustup stable。
           $stableRustc = (& rustup which rustc 2>&1 | Out-String).Trim()
           if (-not (Test-Path $stableRustc)) { throw "rustup which rustc 失败：$stableRustc" }
           $stableBin = Split-Path $stableRustc -Parent
@@ -744,28 +706,21 @@ jobs:
           Write-Host "rustc (rustup stable): $rustcVersion"
           if ($rustcVersion -notmatch 'rustc (\d+)\.(\d+)') { throw "rustc --version 输出异常：$rustcVersion" }
           if (([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt 1097) {
-            throw "rustc $rustcVersion < 1.97（nsh-core 需要）；先跑 windows-toolchain-setup workflow"
+            throw "rustc $rustcVersion < 1.97（nsh-core 需要）"
           }
           $stableBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           $env:PATH = "$stableBin;$env:PATH"
 
-          $nshBin = Join-Path $env:USERPROFILE '.nsh\bin'
-          $nshExe = Join-Path $nshBin 'nsh.exe'
-          if (-not (Test-Path $nshExe)) {
-            throw "缺少 nsh：$nshExe；先跑 windows-toolchain-setup workflow"
-          }
-          $nshBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          $env:PATH = "$nshBin;$env:PATH"
-          $nshVersion = (& nsh --version 2>&1 | Out-String).Trim()
+          # nsh 由 native-shell/setup-nsh 安装并加入 PATH。
+          $nshCmd = Get-Command nsh -ErrorAction SilentlyContinue
+          if (-not $nshCmd) { throw "缺少 nsh（native-shell/setup-nsh 未安装或不在 PATH）" }
+          $nshExe = $nshCmd.Source
+          $nshVersion = (& $nshExe --version 2>&1 | Out-String).Trim()
           Write-Host "nsh: $nshVersion ($nshExe)"
           if ($nshVersion -notmatch '^nsh ') { throw "nsh --version 输出异常：$nshVersion" }
-          # native 模块要求 nsh-core 0.10：runner 上还装着 0.9 时，nsh package
-          # 会把 runtime pin 改回 =0.9.0，产物与 macOS 不一致。先跑
-          # windows-toolchain-setup（install_nsh=true 会 upgrade 到最新）。
           if ($nshVersion -match '^nsh (\d+)\.(\d+)\.') {
-            $nshNum = [int]$Matches[1] * 1000 + [int]$Matches[2]
-            if ($nshNum -lt 10) {
-              throw "nsh $nshVersion < 0.10.0；先跑 windows-toolchain-setup workflow"
+            if (([int]$Matches[1] * 1000 + [int]$Matches[2]) -lt 11) {
+              throw "nsh $nshVersion < 0.11.0（Solid Glass sg-v2.9.9 需要）"
             }
           }
           Write-Host "rustc reaching nsh: $((& rustc --version | Out-String).Trim())"
