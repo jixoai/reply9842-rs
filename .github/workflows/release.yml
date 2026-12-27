@@ -423,7 +423,7 @@ jobs:
             exit 1
           fi
           # `--sign -` 是 ad-hoc 签名：更新归档与自替换都依赖它，必须严格校验。
-          if ! codesign -dv "$app" 2>/dev/null | grep -q 'Signature='; then
+          if ! codesign -dv "$app" 2>&1 | grep -q 'Signature='; then
             echo "::error::GUI bundle 未签名（应为 --sign - ad-hoc 签名）"
             exit 1
           fi
