@@ -1,8 +1,8 @@
 {
   "name": "reply9842",
   "id": "com.jixoai.reply9842",
-  "version": "1.0.0",
-  "build": 1,
+  "version": "1.0.1",
+  "build": 2,
   "theme": "theme.json",
   "appearance": "dark",
   "window": {
@@ -16,5 +16,9 @@
     "reply9842-native": {
       "path": "ext/reply9842-native"
     }
+  },
+  "updater": {
+    "source": "runtime",
+    "publicKey": "ch/AvJM7x+k7W9M5peH9DJHrZcuvgsV98SloU1dGfr4="
   }
 }

@@ -8,13 +8,24 @@ name: release
 # `artifactName(kind)` 拼出 `cli-darwin-arm64` 这样的名字去 GitHub Release
 # 里找文件。名字对不上，引导器就 404 —— 这是两个仓库之间唯一的硬接缝。
 #
-# 产物（8 个文件，缺一不可，名字是硬接缝）：
-#   darwin-arm64:  cli-darwin-arm64, server-darwin-arm64, gui-darwin-arm64.zip
-#   linux-amd64:   cli-linux-amd64, server-linux-amd64
-#   windows-amd64: cli-windows-amd64.exe, server-windows-amd64.exe,
-#                  gui-windows-amd64.zip（nsh 原生打包的 zip：reply9842/reply9842.exe
-#                  + reply9842/nsh/app.json + reply9842/nsh/bundle.nshc）
-#   SHA256SUMS.txt 覆盖上面 8 个（不含自身）。
+# 产物（版本 release `v<Cargo 版本>`）：
+#   硬接缝 8 个（缺一不可，名字是 npm 引导器的契约）：
+#     darwin-arm64:  cli-darwin-arm64, server-darwin-arm64, gui-darwin-arm64.zip
+#     linux-amd64:   cli-linux-amd64, server-linux-amd64
+#     windows-amd64: cli-windows-amd64.exe, server-windows-amd64.exe,
+#                    gui-windows-amd64.zip（nsh 原生打包的 zip：reply9842/reply9842.exe
+#                    + reply9842/nsh/app.json + reply9842/nsh/bundle.nshc）
+#   NSH updater（GUI 应用版本，`apps/gui/nsh.json` 的 `version`）2 个：
+#     reply9842-<appver>-macos-aarch64.tar.gz（ad-hoc 签名的 reply9842.app/）
+#     reply9842-<appver>-windows-x86_64.zip（reply9842/ exe + nsh/）
+#   `latest.json` / `latest.json.sig`（签名更新清单，`--base-url` 指向本版本 release）
+#   `SHA256SUMS.txt` 覆盖上面 8 + 2 + 2 = 12 个（不含自身）。
+#
+# 稳定更新 feed（客户端设置页与启动检查共用）：
+#   https://github.com/jixoai/reply9842-rs/releases/download/latest/latest.json
+#   每次发版刷新滚动 prerelease `latest`（只有 latest.json + latest.json.sig，
+#   --clobber）；`latest` 不匹配 `v*`，不会再次触发本 workflow。
+#   `latest.json` / `latest.json.sig` 也随版本 release 保存一份，便于核对。
 #
 # 平台分工：
 #   - macos-15（GitHub-hosted arm64）：darwin 原生构建 + GUI 打包，并用
@@ -92,10 +103,17 @@ jobs:
           | `cli-windows-amd64.exe` | Windows x86_64 | `r9842` 客户端 |
           | `server-windows-amd64.exe` | Windows x86_64 | `r9842-server` 服务端 |
           | `gui-windows-amd64.zip` | Windows x86_64 | GUI（nsh 原生打包，zip 内含 `reply9842.exe`） |
-          | `SHA256SUMS.txt` | — | 上面 8 个文件的 SHA-256 |
+          | `reply9842-<GUI 版本>-macos-aarch64.tar.gz` | macOS Apple Silicon | NSH 自动更新归档（`reply9842.app/`） |
+          | `reply9842-<GUI 版本>-windows-x86_64.zip` | Windows x86_64 | NSH 自动更新归档（`reply9842/` exe + nsh/） |
+          | `latest.json` / `latest.json.sig` | — | NSH 签名更新清单（资产 URL 指向本版本） |
+          | `SHA256SUMS.txt` | — | 上面 8 + 2 + 2 个文件的 SHA-256 |
 
           GUI 发布 macOS `.app` bundle 与 Windows 原生 zip 两种；两者都由 nsh
           `package` 生成，Windows 版在 GitHub-hosted windows-latest 上用 MSVC 打包。
+
+          自动更新（NSH updater）：客户端读取稳定签名清单
+          `https://github.com/jixoai/reply9842-rs/releases/download/latest/latest.json`
+          （本版本资产位于 `v<rs 版本 tag>`；GUI 应用版本见 `apps/gui/nsh.json`）。
 
           ### 经 npm 引导器使用
 
@@ -358,16 +376,34 @@ jobs:
             echo "::error::nsh $nsh_version 低于 0.11.0（Solid Glass sg-v2.9.9 需要）"
             exit 1
           fi
+          # GUI 应用版本（nsh.json，例如 1.0.1）——与仓库的 v0.2.x tag 不同；
+          # NSH updater 的归档名与清单 version 都用它。
+          appver="$(node -p "require('./apps/gui/nsh.json').version")"
+          echo "GUI 应用版本: $appver"
           cd apps/gui
-          nsh package --target macos --icon assets/icon-1024.png
+          # `--sign -`（ad-hoc）才会产出 updater 归档；不签名的 .app 没有更新归档。
+          nsh package --target macos --sign - --icon assets/icon-1024.png
           cd ../..
+          out="apps/gui/.nsh/out"
+          test -d "$out/reply9842.app"
+          # nsh 的 updater 归档名是 <name>-<appver>-macos-aarch64.tar.gz；兜底自建
+          # 同拓扑 tar.gz（顶层 reply9842.app/，无 AppleDouble / .DS_Store）。
+          src_archive="$out/reply9842-${appver}-macos-aarch64.tar.gz"
+          updater_archive="dist/reply9842-${appver}-macos-aarch64.tar.gz"
+          if [ -s "$src_archive" ]; then
+            cp "$src_archive" "$updater_archive"
+          else
+            echo "nsh 未产出 $src_archive；由 reply9842.app 自建 updater tar.gz"
+            COPYFILE_DISABLE=1 tar -czf "$updater_archive" -C "$out" reply9842.app
+          fi
           ditto -c -k --sequesterRsrc --keepParent \
-            apps/gui/.nsh/out/reply9842.app \
+            "$out/reply9842.app" \
             dist/gui-darwin-arm64.zip
 
       - name: Self-check GUI bundle
         run: |
           set -euo pipefail
+          appver="$(node -p "require('./apps/gui/nsh.json').version")"
           app="apps/gui/.nsh/out/reply9842.app"
           bin="$app/Contents/MacOS/reply9842"
           if [ ! -x "$bin" ]; then
@@ -380,32 +416,57 @@ jobs:
             echo "::error::GUI bundle id 不是 com.jixoai.reply9842：$bundle_id"
             exit 1
           fi
-          # nsh 0.9 会顺手 ad-hoc 签名，0.10 不再签（打包时只警告）。分发走
-          # npm 的 `npx`：解压出的 bundle 不带 quarantine，Gatekeeper 不参与，
-          # 所以未签名可以接受 —— 有签名时仍然严格校验，签名没坏就不放过。
-          if codesign -dv "$app" 2>/dev/null | grep -q 'Signature='; then
-            codesign -dv "$app" 2>&1 | sed -n '1,6p'
-            codesign --verify --deep --strict "$app"
-          else
-            echo "GUI bundle 未签名（nsh 0.10 的行为）；跳过 codesign 校验"
+          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          echo "bundle version: $bundle_version (nsh.json: $appver)"
+          if [ "$bundle_version" != "$appver" ]; then
+            echo "::error::GUI bundle 版本 $bundle_version 与 nsh.json $appver 不一致"
+            exit 1
           fi
+          # `--sign -` 是 ad-hoc 签名：更新归档与自替换都依赖它，必须严格校验。
+          if ! codesign -dv "$app" 2>/dev/null | grep -q 'Signature='; then
+            echo "::error::GUI bundle 未签名（应为 --sign - ad-hoc 签名）"
+            exit 1
+          fi
+          codesign -dv "$app" 2>&1 | sed -n '1,6p'
+          codesign --verify --deep --strict "$app"
 
           # zip 层：列表里必须有 bundle 内的可执行文件；再解压一次，验证
           # 压缩包没有把签名/权限弄丢。
           unzip -l dist/gui-darwin-arm64.zip | grep -q 'reply9842.app/Contents/MacOS/reply9842'
           tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
+          tmp2="$(mktemp -d)"
+          trap 'rm -rf "$tmp" "$tmp2"' EXIT
           ditto -x -k dist/gui-darwin-arm64.zip "$tmp"
           [ -x "$tmp/reply9842.app/Contents/MacOS/reply9842" ]
-          if codesign -dv "$tmp/reply9842.app" 2>/dev/null | grep -q 'Signature='; then
-            codesign --verify --deep --strict "$tmp/reply9842.app"
-          fi
+          codesign --verify --deep --strict "$tmp/reply9842.app"
           echo "zip 大小: $(du -h dist/gui-darwin-arm64.zip | cut -f1)"
+
+          # 更新归档层：顶层 reply9842.app/，Contents/MacOS + Info.plist +
+          # nsh/bundle.nshc 都在，且没有 AppleDouble / .DS_Store（会把签名弄坏）。
+          updater="dist/reply9842-${appver}-macos-aarch64.tar.gz"
+          if [ ! -s "$updater" ]; then
+            echo "::error::更新归档缺失或为空：$updater"
+            exit 1
+          fi
+          entries="$(tar -tzf "$updater" | sed -e 's#^\./##')"
+          printf '%s\n' "$entries" | grep -q '^reply9842\.app/Contents/MacOS/reply9842$'
+          printf '%s\n' "$entries" | grep -q '^reply9842\.app/Contents/Info\.plist$'
+          printf '%s\n' "$entries" | grep -q '^reply9842\.app/Contents/Resources/nsh/bundle\.nshc$'
+          if printf '%s\n' "$entries" | grep -Eq '(^|/)\._|(^|/)\.DS_Store'; then
+            echo "::error::更新归档含 AppleDouble/.DS_Store 条目"
+            printf '%s\n' "$entries" | grep -E '(^|/)\._|(^|/)\.DS_Store' | head
+            exit 1
+          fi
+          tar -xzf "$updater" -C "$tmp2"
+          [ -x "$tmp2/reply9842.app/Contents/MacOS/reply9842" ]
+          codesign --verify --deep --strict "$tmp2/reply9842.app"
+          echo "更新归档大小: $(du -h "$updater" | cut -f1)"
 
       - name: Assert dist contents
         run: |
           set -euo pipefail
-          expected=(cli-darwin-arm64 server-darwin-arm64 gui-darwin-arm64.zip cli-linux-amd64 server-linux-amd64)
+          appver="$(node -p "require('./apps/gui/nsh.json').version")"
+          expected=(cli-darwin-arm64 server-darwin-arm64 gui-darwin-arm64.zip cli-linux-amd64 server-linux-amd64 "reply9842-${appver}-macos-aarch64.tar.gz")
           for f in "${expected[@]}"; do
             if [ ! -s "dist/$f" ]; then
               echo "::error::dist/$f 缺失或为空"
@@ -413,8 +474,8 @@ jobs:
             fi
           done
           actual="$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          echo "dist 文件数: ${actual}（期望 5）"
-          if [ "$actual" -ne 5 ]; then
+          echo "dist 文件数: ${actual}（期望 6）"
+          if [ "$actual" -ne 6 ]; then
             echo "::error::dist 里有多余文件，gh release upload dist/* 会把它们一起传上去"
             ls -la dist
             exit 1
@@ -705,10 +766,17 @@ jobs:
           $zip = Join-Path $dist 'gui-windows-amd64.zip'
           Copy-Item $src $zip -Force
 
+          # GUI 应用版本（nsh.json，例如 1.0.1）——NSH updater 归档名与清单 version 用它。
+          $appver = (Get-Content (Join-Path $root 'apps\gui\nsh.json') -Raw | ConvertFrom-Json).version
+          Write-Host "GUI 应用版本: $appver"
+          $updater = Join-Path $dist "reply9842-${appver}-windows-x86_64.zip"
+          Copy-Item $src $updater -Force
+
           # a. zip 存在且 > 5MB
           $len = (Get-Item $zip).Length
           Write-Host ("gui-windows-amd64.zip: {0:N0} bytes" -f $len)
           if ($len -lt 5MB) { throw "zip 只有 $len 字节（< 5MB）" }
+          if ((Get-Item $updater).Length -lt 5MB) { throw "更新归档 $updater 太小" }
 
           # b. zip 条目含 reply9842/reply9842.exe
           $entries = $null
@@ -719,6 +787,10 @@ jobs:
           $entries | ForEach-Object { Write-Host "  entry: $_" }
           if ($entries -notcontains 'reply9842/reply9842.exe') {
             throw "zip 里没有 reply9842/reply9842.exe"
+          }
+          # 更新归档里也必须正好是同一份内容（同字节拷贝）。
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne (Get-FileHash $updater -Algorithm SHA256).Hash) {
+            throw "更新归档与 gui-windows-amd64.zip 字节不一致"
           }
 
           # c+d. 解压后检查 exe 形态、版本资源、nsh 布局
@@ -772,6 +844,10 @@ jobs:
             if ($appMeta.id -ne 'com.jixoai.reply9842') {
               throw "app.json 的 id 不是 com.jixoai.reply9842：$($appMeta.id)"
             }
+            # 清单版本必须与 nsh.json 打包版本一致（NSH updater 按它比较新旧）。
+            if ($appMeta.version -ne $appver) {
+              throw "app.json 的 version $($appMeta.version) 与 nsh.json $appver 不一致"
+            }
             $bundleLen = (Get-Item $bundle).Length
             Write-Host "bundle.nshc: $bundleLen bytes"
             if ($bundleLen -lt 1KB) { throw "bundle.nshc 只有 $bundleLen 字节" }
@@ -787,12 +863,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release upload $env:GITHUB_REF_NAME dist\gui-windows-amd64.zip --clobber
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败（退出码 ${LASTEXITCODE}）" }
+          Get-ChildItem -Path dist -File | ForEach-Object {
+            gh release upload $env:GITHUB_REF_NAME $_.FullName --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败：$($_.Name)（退出码 ${LASTEXITCODE}）" }
+          }
 
   # ---------------------------------------------------------------------------
-  # finalize：从 draft Release 下载三个 build job 的产物，断言 8 个文件齐全，
-  # 生成 SHA256SUMS.txt 并上传，最后把 draft 转正。极轻，可跑托管 runner。
+  # finalize：下载三个 build job 的产物（8 个硬接缝 + 2 个 updater 归档），断言
+  # 齐全，生成并签名 NSH 更新清单（latest.json + latest.json.sig），校验清单
+  # 的 version / 平台 / URL / sha256 / size，写 SHA256SUMS.txt，刷新滚动 feed
+  # `latest`，最后把 draft 转正。极轻，可跑托管 runner。
+  #
+  # 密钥：secrets.NSH_UPDATER_KEY = `nsh keygen` 的 updater.secret 文件内容
+  # （单行 base64 种子；本地位置 ~/.config/reply9842-updater/updater.secret）。
+  # 只写入 $RUNNER_TEMP 的 0600 文件、只以路径传给 nsh，绝不打印、不入库。
   # ---------------------------------------------------------------------------
   finalize:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
@@ -800,6 +884,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # 需要 apps/gui/nsh.json（GUI 应用版本 / 公钥）与 App.tsx（nsh
+      # update-manifest 的 --entry 要求 app 目录有入口模块）。不拉子模块。
+      - uses: actions/checkout@v4
+
+      - name: Install NSH (for update-manifest)
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.1"
+
       - name: Download release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -810,7 +903,21 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --dir dist --clobber
           ls -la dist
 
-      - name: Assert all 8 artifacts
+      - name: Resolve versions
+        id: ver
+        run: |
+          set -euo pipefail
+          appver="$(node -p "require('./apps/gui/nsh.json').version")"
+          if [ -z "$appver" ]; then
+            echo "::error::apps/gui/nsh.json 没有 version"
+            exit 1
+          fi
+          echo "appver=$appver" >> "$GITHUB_OUTPUT"
+          echo "release=${GITHUB_REF_NAME} appver=${appver}"
+
+      - name: Assert all 10 artifacts
+        env:
+          APPVER: ${{ steps.ver.outputs.appver }}
         run: |
           set -euo pipefail
           cd dist
@@ -823,6 +930,8 @@ jobs:
             cli-windows-amd64.exe
             server-windows-amd64.exe
             gui-windows-amd64.zip
+            "reply9842-${APPVER}-macos-aarch64.tar.gz"
+            "reply9842-${APPVER}-windows-x86_64.zip"
           )
           missing=()
           for f in "${expected[@]}"; do
@@ -836,11 +945,132 @@ jobs:
           fi
           echo "${#expected[@]} 个产物齐全"
 
+      - name: Build signed NSH update manifest (latest.json + latest.json.sig)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPVER: ${{ steps.ver.outputs.appver }}
+          NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ -z "${NSH_UPDATER_KEY:-}" ]; then
+            echo "::error::缺少 GitHub Actions secret NSH_UPDATER_KEY（内容为 nsh keygen 的 updater.secret，即 ~/.config/reply9842-updater/updater.secret）。请在仓库 Settings → Secrets and variables → Actions 添加。"
+            exit 1
+          fi
+          nsh --version
+          node -p "require('./apps/gui/nsh.json').updater.publicKey" | grep -Eq '^[A-Za-z0-9+/]{43}=$' || {
+            echo "::error::apps/gui/nsh.json 缺少 updater.publicKey（Ed25519 公钥）"
+            exit 1
+          }
+          key_file="$RUNNER_TEMP/updater.secret"
+          notes_file="$RUNNER_TEMP/update-notes.md"
+          umask 077
+          printf '%s' "$NSH_UPDATER_KEY" > "$key_file"
+          trap 'rm -f "$key_file" "$notes_file"' EXIT
+          # 仅用 node 在内存里校验：secret 对应的公钥就是 nsh.json 的 publicKey；
+          # 绝不打印 secret 本身。
+          node - "$key_file" "apps/gui/nsh.json" <<'EOF'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const [keyPath, nshPath] = process.argv.slice(2);
+          const seedText = fs.readFileSync(keyPath, "utf8").trim();
+          if (!/^[A-Za-z0-9+/]+={0,2}$/.test(seedText)) {
+            console.error("::error::NSH_UPDATER_KEY 不是合法的 base64");
+            process.exit(1);
+          }
+          const seed = Buffer.from(seedText, "base64");
+          if (seed.length !== 32) {
+            console.error("::error::NSH_UPDATER_KEY 解码后不是 32 字节种子");
+            process.exit(1);
+          }
+          const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]);
+          const priv = crypto.createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+          const spki = crypto.createPublicKey(priv).export({ format: "der", type: "spki" });
+          const derived = spki.subarray(spki.length - 32).toString("base64");
+          const configured = String(JSON.parse(fs.readFileSync(nshPath, "utf8")).updater?.publicKey ?? "");
+          if (derived !== configured) {
+            console.error("::error::NSH_UPDATER_KEY 与 apps/gui/nsh.json 的 updater.publicKey 不匹配");
+            process.exit(1);
+          }
+          console.log("updater key pair matches nsh.json publicKey");
+          EOF
+          # 清单 notes 取自 prepare 写好的 release 说明；取不到时用一行回退。
+          if ! gh release view "$GITHUB_REF_NAME" --json body -q .body > "$notes_file" 2>/dev/null || [ ! -s "$notes_file" ]; then
+            printf 'reply9842-rs %s\n' "$GITHUB_REF_NAME" > "$notes_file"
+          fi
+          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          nsh update-manifest \
+            --entry apps/gui \
+            --key "$key_file" \
+            --base-url "$base_url" \
+            --notes "$notes_file" \
+            -o dist \
+            "dist/reply9842-${APPVER}-macos-aarch64.tar.gz" \
+            "dist/reply9842-${APPVER}-windows-x86_64.zip"
+          rm -f "$key_file" "$notes_file"
+          echo "--- latest.json"; cat dist/latest.json; echo
+          echo "--- latest.json.sig"; cat dist/latest.json.sig; echo
+
+      - name: Verify manifest structure, signature, sha256 and size
+        env:
+          APPVER: ${{ steps.ver.outputs.appver }}
+        run: |
+          set -euo pipefail
+          test -s dist/latest.json || { echo "::error::缺少 dist/latest.json"; exit 1; }
+          test -s dist/latest.json.sig || { echo "::error::缺少 dist/latest.json.sig"; exit 1; }
+          node - <<'EOF'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const appver = process.env.APPVER;
+          const tag = process.env.GITHUB_REF_NAME;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+          const nsh = JSON.parse(fs.readFileSync("apps/gui/nsh.json", "utf8"));
+          const manifestBytes = fs.readFileSync("dist/latest.json");
+          const manifest = JSON.parse(manifestBytes.toString("utf8"));
+          const sigText = fs.readFileSync("dist/latest.json.sig", "utf8").trim();
+          const fail = (msg) => { console.error(`::error::${msg}`); process.exit(1); };
+          if (manifest.id !== "com.jixoai.reply9842") fail(`manifest id ${manifest.id} != com.jixoai.reply9842`);
+          if (manifest.version !== appver) fail(`manifest version ${manifest.version} != nsh.json version ${appver}`);
+          if (sigText.length === 0) fail("latest.json.sig 为空");
+          const sig = Buffer.from(sigText, "base64");
+          if (sig.length !== 64) fail("latest.json.sig 不是 64 字节 Ed25519 签名");
+          const pubRaw = Buffer.from(String(nsh.updater.publicKey).trim(), "base64");
+          if (pubRaw.length !== 32) fail("nsh.json updater.publicKey 不是 32 字节公钥");
+          const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pubRaw]);
+          const pub = crypto.createPublicKey({ key: spki, format: "der", type: "spki" });
+          const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifestBytes]);
+          if (!crypto.verify(null, framed, pub, sig)) fail("latest.json.sig 未通过 nsh.json updater.publicKey 校验");
+          const expected = {
+            "macos-aarch64": `reply9842-${appver}-macos-aarch64.tar.gz`,
+            "windows-x86_64": `reply9842-${appver}-windows-x86_64.zip`,
+          };
+          for (const [platform, name] of Object.entries(expected)) {
+            const asset = manifest.platforms && manifest.platforms[platform];
+            if (!asset) fail(`manifest 缺少 ${platform} 平台条目`);
+            const expectedUrl = `${baseUrl}/${name}`;
+            if (asset.url !== expectedUrl) fail(`${platform}.url = ${asset.url}, 期望 ${expectedUrl}`);
+            const file = path.join("dist", name);
+            if (!fs.existsSync(file)) fail(`缺少归档 dist/${name}`);
+            const bytes = fs.readFileSync(file);
+            const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+            if (asset.sha256 !== sha) fail(`${platform}.sha256 与 ${name} 不一致`);
+            if (Number(asset.size) !== bytes.length) fail(`${platform}.size = ${asset.size}, 实际 ${bytes.length}`);
+            console.log(`✓ ${platform}: ${name} (${bytes.length} bytes, sha256 ${sha})`);
+          }
+          const extra = Object.keys(manifest.platforms || {}).filter((p) => !(p in expected));
+          if (extra.length) fail(`manifest 有多余平台条目：${extra.join(", ")}`);
+          console.log("✓ latest.json.sig 校验通过");
+          EOF
+
       - name: Checksums
+        env:
+          APPVER: ${{ steps.ver.outputs.appver }}
         run: |
           set -euo pipefail
           cd dist
-          # 显式列 8 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
+          # 显式列 12 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
           # 不会把重跑时残留的其他文件算进来。格式 `<hash>  <name>`。
           sha256sum \
             cli-darwin-arm64 \
@@ -850,19 +1080,43 @@ jobs:
             server-linux-amd64 \
             cli-windows-amd64.exe \
             server-windows-amd64.exe \
-            gui-windows-amd64.zip > SHA256SUMS.txt
+            gui-windows-amd64.zip \
+            "reply9842-${APPVER}-macos-aarch64.tar.gz" \
+            "reply9842-${APPVER}-windows-x86_64.zip" \
+            latest.json \
+            latest.json.sig > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if [ "$(wc -l < SHA256SUMS.txt)" -ne 8 ]; then
-            echo "::error::SHA256SUMS.txt 行数不是 8"
+          if [ "$(wc -l < SHA256SUMS.txt)" -ne 12 ]; then
+            echo "::error::SHA256SUMS.txt 行数不是 12"
             exit 1
           fi
 
-      - name: Upload SHA256SUMS.txt
+      - name: Upload manifest and checksums to version release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS.txt --clobber
+          # 只有滚动/清单文件允许 --clobber；版本归档（8 + 2）从不覆盖。
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/latest.json dist/latest.json.sig dist/SHA256SUMS.txt --clobber
+
+      - name: Refresh stable update feed (prerelease tag `latest`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          feed="latest"
+          title="reply9842-rs latest update feed"
+          notes="Stable signed update feed (latest.json + latest.json.sig). Refreshed by each v<version> release; asset URLs point at the immutable version release."
+          if gh release view "$feed" >/dev/null 2>&1; then
+            gh release upload "$feed" dist/latest.json dist/latest.json.sig --clobber
+          else
+            gh release create "$feed" \
+              --prerelease --latest=false \
+              --title "$title" --notes "$notes" \
+              dist/latest.json dist/latest.json.sig
+          fi
+          echo "stable feed: https://github.com/${GITHUB_REPOSITORY}/releases/download/${feed}/latest.json"
 
       - name: Publish release (draft → public)
         env:
