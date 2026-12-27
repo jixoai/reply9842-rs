@@ -48,9 +48,10 @@ GUI（`apps/gui`）使用 NSH 内置的签名更新器（`nsh/updater`），发�
   （仓库 Settings → Secrets and variables → Actions），本地路径为仓库外的
   `~/.config/reply9842-updater/updater.secret`，绝不入库、不打印。
 - **版本纪律**：`apps/gui/nsh.json` 的 `version`（semver）与 `build`（单调递增整数）
-  是 GUI 应用版本（当前 `1.0.1` / build `2`），与仓库 release tag `v0.2.x` 不同。
-  每次发布 GUI 必须同时提升两者（至少 `version` 增加），否则已安装用户收不到更新；
-  更新器按 semver 比较 `version`，只提供更新的版本。
+  是 GUI 应用版本（当前 `0.8.4` / build `3`），与 npm 包 `reply9842` 的版本保持一致，
+  与仓库 release tag `v0.2.x` 不同。每次发布 GUI/npm 必须同时提升至少 `version`
+  （并递增 `build`），否则已安装用户收不到更新；更新器按 semver 比较 `version`，
+  只提供更新的版本。
 - **归档命名**：`reply9842-<GUI 版本>-macos-aarch64.tar.gz`（顶层 `reply9842.app/`，
   ad-hoc 签名的 `.app`，无 AppleDouble/`.DS_Store`）与
   `reply9842-<GUI 版本>-windows-x86_64.zip`（顶层 `reply9842/`，含 exe 与 `nsh/`）。

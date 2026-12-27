@@ -14,9 +14,9 @@
 ///
 /// ## 版本比较
 ///
-/// 更新的是 **GUI 应用版本**（`apps/gui/nsh.json` 的 `version`，当前 1.0.1），
-/// 不是仓库的 `v0.2.x` tag。NSH updater 拿安装包的版本与清单里的 `version`
-/// 比较；`build` 只在打包时单调递增，供人排查。
+/// 更新的是 **GUI 应用版本**（`apps/gui/nsh.json` 的 `version`，当前 0.8.4，
+/// 与 npm 包版本保持一致），不是仓库的 `v0.2.x` tag。NSH updater 拿安装包的
+/// 版本与清单里的 `version` 比较；`build` 只在打包时单调递增，供人排查。
 
 /** 发布仓库（与 `.github/workflows/release.yml` 同一个硬接缝）。 */
 export const UPDATE_REPO = "jixoai/reply9842-rs";
@@ -271,7 +271,7 @@ export function isNewerVersion(latest: string, current: string): boolean {
   return compareVersions(latest, current) > 0;
 }
 
-/// 展示用紧凑版本：`1.0.1` -> `v1.0.1`，空串 -> `—`。
+/// 展示用紧凑版本：`0.8.4` -> `v0.8.4`，空串 -> `—`。
 export function formatVersion(raw: string | null | undefined): string {
   const text = String(raw ?? "").trim();
   if (!text) return "—";

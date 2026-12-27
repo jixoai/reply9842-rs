@@ -623,6 +623,7 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   expect(panel).toContain("320,559 B → 45,493 B");
 
   await app.press("设置");
+  await openSettingsTab(app, "stream");
   const screen = app.texts().join("\n");
   // Each row's pair, exact.
   expect(screen).toContain("103,883 B → 38,244 B");
@@ -677,6 +678,7 @@ test("an unencoded request reads as no movement, not an overhead", async () => {
   // The row says it in the row's own units: the pair is equal, the verdict is
   // `未压缩` (no ratio and no overhead to print).
   await app.press("设置");
+  await openSettingsTab(app, "stream");
   const screen = app.texts().join("\n");
   expect(screen).toContain("72 B → 72 B");
   expect(screen).toContain("未压缩");
@@ -717,7 +719,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.1");
+  expect(screen).toContain("v0.8.4");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -857,23 +859,60 @@ test("the tab strip switches between panel and settings", async () => {
 
   await app.press("设置");
   const settings = app.texts().join("\n");
-  // The three groups, in the Go `settingsPane`'s shape.
+  // The settings page is split into tabs on the floating canvas card: the
+  // groups no longer share one long panel, and the inner Card is gone.
   expect(settings).toContain("连接");
+  expect(settings).toContain("通用");
+  expect(settings).toContain("更新");
   expect(settings).toContain("诊断");
   expect(settings).toContain("请求流");
-  // The route facts that used to be 高级 are **fields** here now, not rows of
-  // text: the server and the SNI are the draft's values, read from the
-  // inputs the apply sends (`app.value`). This is the change the Owner asked
-  // for — 「设置页面没对啊，我改不了设置」 — so a test reads the field, not a
-  // string that only proves a value is printed somewhere.
+  expect(app.shows("id:settings-section-routes")).toBe(true);
+  expect(app.shows("id:settings-section-general")).toBe(false);
+  // The route list is the compact overview; the fields the apply sends live
+  // in the route-editor SmallWindow.
+  expect(settings).toContain("118.26.39.57:28444");
+  expect(settings).toContain("118.26.39.57:28443");
+  expect(settings).toContain("立即应用");
+
+  await openRouteEditor(app, 0);
   expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
   expect(app.value("id:field-route-0-sni")).toBe("magpie.aiweb.xin");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
+  await openRouteEditor(app, 1);
   expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
-  expect(settings).toContain("立即应用");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 
   await app.press("面板");
   // Settings' rows are gone from the panel.
   expect(app.texts().join("\n")).not.toContain("立即应用");
+});
+
+/// The node editor is the Solid Glass `SmallWindow` in its own native
+/// `dialog` window, not another block nested in the settings page.
+test("the route editor opens as a SmallWindow in its own dialog window", async () => {
+  const app = await openApp({ platform: "macos" });
+  await app.press("设置");
+  // The settings page renders directly in the floating canvas, split into
+  // tabs — the nested settings card is gone.
+  expect(app.shows("id:settings-page")).toBe(true);
+  expect(app.shows("id:settings-tabs")).toBe(true);
+  expect(app.shows("id:settings-section-routes")).toBe(true);
+  expect(app.layout("id:settings-page")).not.toBeNull();
+
+  await openRouteEditor(app, 0);
+  // The editor is a `SmallWindow` (bottom variant) hosted by its own window.
+  expect(app.window("route-editor").state()?.visible).toBe(true);
+  expect(app.shows("id:route-editor")).toBe(true);
+  expect(app.shows("id:small-window-face")).toBe(true);
+  expect(app.shows("id:small-window-bottom-band")).toBe(true);
+  expect(app.texts().join("\n")).toContain("编辑线路");
+  expect(app.texts().join("\n")).toContain("不保存");
+  expect(app.texts().join("\n")).toContain("保存");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => app.window("route-editor").state() === null);
+  expect(app.shows("id:route-editor")).toBe(false);
 });
 
 /// The panel's two charts keep their clarity work — the captions, the clock
@@ -927,19 +966,24 @@ const PROXY_HINT =
 test("a long failure explanation stays out of the row and shows in 诊断 and on hover", async () => {
   const app = await openApp({ platform: "macos" });
   await app.press("设置");
+  await openSettingsTab(app, "diagnostics");
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(2, { ok: false, upWire: 0, err: PROXY_SHORT_ERR, errHint: PROXY_HINT }),
   ]);
   await app.wait(1200);
 
-  const texts = app.texts();
-  // The request row's own error cell is the short label that fits the column.
-  expect(texts).toContain("代理握手");
   // 诊断 has the observation and the paragraph, as its own lines (`最近失败：`
   // prefixes the route and the short text; the hint is a separate line).
+  let texts = app.texts();
   expect(app.shows("id:last-failure-hint")).toBe(true);
   expect(texts).toContain(`最近失败：Rust 28444: ${PROXY_SHORT_ERR}`);
   expect(texts).toContain(PROXY_HINT);
+
+  // The request row's own error cell is the short label that fits the column;
+  // it lives on the 请求流 tab, not in 诊断.
+  await openSettingsTab(app, "stream");
+  texts = app.texts();
+  expect(texts).toContain("代理握手");
   // The row's accessible description carries the whole diagnosis (the short
   // text and its explanation), even though the visible cell cannot.
   const descriptions: string[] = [];
@@ -971,9 +1015,12 @@ test("a failed request is in the request rows, not a start failure", async () =>
   ]);
   await app.wait(1200);
 
-  const screen = app.texts().join("\n");
-  expect(screen).toContain("最近失败");
-  expect(screen).toContain("tls handshake eof");
+  await openSettingsTab(app, "diagnostics");
+  const diagnostics = app.texts().join("\n");
+  expect(diagnostics).toContain("最近失败");
+  expect(diagnostics).toContain("tls handshake eof");
+  await openSettingsTab(app, "stream");
+  expect(app.texts().join("\n")).toContain("tls handshake eof");
   // Still listening: no 启动失败 line appears on the panel either.
   await app.press("面板");
   expect(app.texts().join("\n")).not.toContain("启动失败");
@@ -2230,6 +2277,23 @@ async function openSettings(): Promise<Awaited<ReturnType<typeof open>>> {
   return app;
 }
 
+/// Switch to one settings tab by its test id.
+async function openSettingsTab(app: Awaited<ReturnType<typeof open>>, tab: string): Promise<void> {
+  await app.press(`id:settings-tab-${tab}`);
+}
+
+/// Open the route editor `SmallWindow` for route `index` from the 连接 tab.
+async function openRouteEditor(app: Awaited<ReturnType<typeof open>>, index = 0): Promise<void> {
+  await app.press(`id:edit-route-${index}`);
+  await app.waitFor("id:route-editor");
+}
+
+/// Save the route editor window and wait until it closes.
+async function saveRouteEditor(app: Awaited<ReturnType<typeof open>>): Promise<void> {
+  await app.press("id:editor-save");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
+}
+
 /// A keystroke is state: the field holds the new text and the panel says the
 /// draft is ahead of the kernel's configuration.
 ///
@@ -2238,12 +2302,15 @@ async function openSettings(): Promise<Awaited<ReturnType<typeof open>>> {
 /// what `onChange` wrote into `draftRoutes`.
 test("a keystroke in a route field becomes the draft's value", async () => {
   const app = await openSettings();
+  await openRouteEditor(app, 0);
   const before = app.value("id:field-route-0-server");
   expect(before).toBe("118.26.39.57:28444");
 
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:28446");
   expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28446");
+  // The editor edits a local copy: saving commits it into the draft.
+  await saveRouteEditor(app);
 
   // The draft is now ahead of the applied configuration: a real comparison,
   // not a flag the button sets.
@@ -2252,10 +2319,13 @@ test("a keystroke in a route field becomes the draft's value", async () => {
   // 取消 discards it, and the field is back to the applied value. This is
   // the discard path a user has; it must not leave edits in the module
   // state for the next visit.
-  await app.press("取消");
+  await app.press("id:cancel-settings");
   expect(app.shows("id:panel")).toBe(true);
   await app.press("设置");
+  await openRouteEditor(app, 0);
   expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
   expect(app.texts().join("\n")).toContain("与内核配置一致");
 });
 
@@ -2270,15 +2340,17 @@ test("a keystroke in a route field becomes the draft's value", async () => {
 test("立即应用 sends the edited routes into the kernel's configuration", async () => {
   const app = await openSettings();
 
+  await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:28446");
   await app.clear("id:field-route-0-sni");
   await app.type("id:field-route-0-sni", "tunnel.example.test");
+  await saveRouteEditor(app);
   // The switch: a press reports the next value, and the row's state follows.
   await app.press("id:switch-route-1-enabled");
   expect(app.texts().join("\n")).toContain("有改动尚未生效");
 
-  await app.press("立即应用");
+  await app.press("id:apply-settings");
   await app.waitFor("id:apply-note");
 
   // The kernel's configuration is the edit: server, SNI, and the second
@@ -2321,9 +2393,11 @@ test("an invalid edit is refused with the kernel's reason and nothing changes", 
   const app = await openSettings();
   const applied = await app.fake("reply9842-native/accumulator", "activeRoutes", []);
 
+  await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "");
-  await app.press("立即应用");
+  await saveRouteEditor(app);
+  await app.press("id:apply-settings");
 
   expect(app.texts().join("\n")).toContain("服务器地址不能为空");
   // Nothing was applied: the kernel's routes are the ones it started with.
@@ -2332,8 +2406,11 @@ test("an invalid edit is refused with the kernel's reason and nothing changes", 
   expect(after.map(({ id, server, enabled }) => ({ id, server, enabled }))).toEqual(
     (applied as ActiveRoute[]).map(({ id, server, enabled }) => ({ id, server, enabled })),
   );
-  // And the user's (bad) edit is still in the field, not silently reverted.
+  // And the user's (bad) edit is still in the draft, not silently reverted.
+  await openRouteEditor(app, 0);
   expect(app.value("id:field-route-0-server")).toBe("");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
 /// A route can be added and the added route is in the applied configuration.
@@ -2344,18 +2421,23 @@ test("an invalid edit is refused with the kernel's reason and nothing changes", 
 /// row is a real configuration entry, applied like any other.
 test("添加线路 adds a row the apply sends to the kernel", async () => {
   const app = await openSettings();
+  await openRouteEditor(app, 0);
   const before = app.value("id:field-route-0-server");
   expect(before).toBe("118.26.39.57:28444");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 
   await app.press("id:add-route");
   // The new row is at the end, disabled and empty: it is a configuration the
-  // user has to fill, not one the kernel would dial.
+  // user has to fill, not one the kernel would dial. Open its editor to fill.
+  await openRouteEditor(app, 3);
   expect(app.value("id:field-route-3-server")).toBe("");
   await app.type("id:field-route-3-server", "127.0.0.1:28447");
   await app.type("id:field-route-3-id", "");
+  await saveRouteEditor(app);
   expect(app.texts().join("\n")).toContain("有改动尚未生效");
 
-  await app.press("立即应用");
+  await app.press("id:apply-settings");
   await app.waitFor("id:apply-note");
 
   const active = await app.fake("reply9842-native/accumulator", "activeRoutes", []);
@@ -2481,19 +2563,24 @@ test("a two-paragraph probe failure stays one line on the probe row", async () =
   }
 
   // …then failed, through a real dial: a closed port answers nothing, and the
-  // kernel's rejection is what the note prints. The row must not grow to
-  // make room for a diagnostics paragraph.
+  // kernel's rejection is what the editor's note prints. The row's probe note
+  // must stay one line tall too.
+  await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:1");
-  await app.press("id:probe-route-0");
+  await app.press("id:editor-probe");
   await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
     timeout: 10_000,
   });
+  await saveRouteEditor(app);
+  await app.waitUntil(() => app.texts().some((text) => text.includes("失败：")), { timeout: 10_000 });
   const failed = app.layout("id:probe-note-0");
   expect(failed).not.toBeNull();
   if (failed) {
     expect(failed.height).toBeLessThanOrEqual(15);
   }
+  // The editor is closed and the settings tab's row note survived the save.
+  await app.press("id:cancel-settings");
 });
 
 /// `numberOfLines: 1` on the probe row is **load-bearing**, and this is the
@@ -2516,6 +2603,7 @@ test("a two-paragraph probe failure stays one line on the probe row", async () =
 /// makes this red.
 test("a long single-paragraph probe failure is clamped to one line", async () => {
   const app = await openSettings();
+  await openRouteEditor(app, 0);
   // Route 0 becomes a proxy route (the existing 类型 test drives the same
   // choice from the keyboard: a headless run answers keys, not a native popup).
   await app.press("id:choice-route-0-kind");
@@ -2526,10 +2614,12 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
   // The proxy itself is the closed port: nothing listens, so the probe fails
   // with the long proxy-path sentence before any target is contacted.
   await app.type("id:field-route-0-proxy", "http://127.0.0.1:1");
-  await app.press("id:probe-route-0");
+  await app.press("id:editor-probe");
   await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
     timeout: 15_000,
   });
+  await saveRouteEditor(app);
+  await app.waitUntil(() => app.texts().some((text) => text.includes("失败：")), { timeout: 15_000 });
 
   // The note really carries the long text — a clamp tested on an empty or
   // short line would prove nothing.
@@ -2551,6 +2641,7 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
   // A one-paragraph failure has no explanation to fold away: the 怎么排查
   // trigger exists only when `probeHint` has text.
   expect(app.shows("id:probe-hint-0")).toBe(false);
+  await app.press("id:cancel-settings");
 });
 
 /// A 测试连接 press runs on the **draft's** fields and its outcome is the
@@ -2567,25 +2658,28 @@ test("测试连接 dials the draft's fields and shows the kernel's answer", asyn
   expect(app.texts().join("\n")).toContain("建议先测一次再应用");
 
   // A closed port: the dial fails for a real reason (nothing listens), so the
-  // row must show the kernel's own words rather than a stub's.
+  // editor shows the kernel's own words rather than a stub's.
+  await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:1");
-  await app.press("id:probe-route-0");
+  await app.press("id:editor-probe");
   // A refused connection returns at once, but the probe runs on a thread of
-  // its own: wait for the row to leave 正在拨号… .
+  // its own: wait for the editor to leave 正在拨号… .
   await app.waitUntil(
     () => !app.texts().join("\n").includes("正在拨号…"),
     { timeout: 10_000 },
   );
 
   const screen = app.texts().join("\n");
-  // The failure is in the row that was tested, with the kernel's text: an
+  // The failure is in the editor that was tested, with the kernel's text: an
   // address that answers nothing is a `connection` error from the transport.
   expect(screen).toMatch(/握手|connection|unreachable|refused/i);
-  // The draft kept the address the user typed: a probe asks a question, it
-  // never applies an edit.
+  // The editor kept the address the user typed: a probe asks a question, it
+  // never applies an edit or commits the copy to the draft.
   expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:1");
+  await saveRouteEditor(app);
   expect(app.texts().join("\n")).toContain("有改动尚未生效");
+  await app.press("id:cancel-settings");
 });
 
 /// A probe result describes the fields that were dialled, so editing a
@@ -2603,13 +2697,15 @@ test("editing a dial-affecting field drops the old probe result", async () => {
   const failures = (): string[] => app.texts().filter((text) => text.includes("失败："));
   expect(failures()).toEqual([]);
 
+  await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:1");
-  await app.press("id:probe-route-0");
+  await app.press("id:editor-probe");
   await app.waitUntil(() => !app.texts().join("\n").includes("正在拨号…"), {
     timeout: 10_000,
   });
-  expect(failures().length).toBe(1);
+  await saveRouteEditor(app);
+  await app.waitUntil(() => failures().length === 1, { timeout: 10_000 });
 
   // `enabled` does not change what a probe dials: the result stays.
   await app.press("id:switch-route-0-enabled");
@@ -2617,8 +2713,11 @@ test("editing a dial-affecting field drops the old probe result", async () => {
 
   // The server does: the note goes back to the next action, so a stale
   // failure cannot pose as the new configuration's verdict.
+  await openRouteEditor(app, 0);
   await app.type("id:field-route-0-server", "0");
+  await saveRouteEditor(app);
   expect(failures()).toEqual([]);
+  await app.press("id:cancel-settings");
 });
 
 /// Enabling a route that ships disabled retires its 「未启用：…」 sentence.
@@ -2641,8 +2740,12 @@ test("enabling a default-disabled route drops its disabledWhy sentence", async (
   // that hides every explanation.
   expect(screen).not.toContain(clash);
   expect(screen).toContain("未启用：Go 服务端只支持 reply9842/1、/2");
-  // The field still holds the shipped proxy: enabling is the only edit.
+  // The editor still holds the shipped proxy: enabling is the only edit.
+  await openRouteEditor(app, 2);
   expect(app.value("id:field-route-2-proxy")).toBe("http://127.0.0.1:17890");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
+  await app.press("id:cancel-settings");
 });
 
 /// 测试连接 against the **working** shipped route reports one measured
@@ -2674,7 +2777,10 @@ test("测试连接 reports a real handshake to the shipped Rust server, or its r
   }
   // A probe is a question: the draft is unchanged, and the kernel is still
   // running with its applied configuration.
+  await openRouteEditor(app, 0);
   expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
 /// A **disabled** route is still dialable from the settings page.
@@ -2719,7 +2825,11 @@ test("测试连接 dials a route that is switched off", async () => {
   );
   // The route is still switched off, and the kernel's configuration is
   // untouched: a probe never applies.
+  await openRouteEditor(app, 1);
   expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
+  expect(app.shows("id:editor-route-enabled")).toBe(true);
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
   expect(app.shows("id:switch-route-1-enabled")).toBe(true);
   const menuOff = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as {
     id: string;
@@ -2744,8 +2854,20 @@ test("测试连接 dials a route that is switched off", async () => {
 /// rows: a rewrite that replaces 「host:port 格式」 with nothing has to fail.
 test("every route field carries a hint saying what to type", async () => {
   const app = await openSettings();
-  const screen = app.texts().join("\n");
+  // The Clash route's label carries the routing trap from #22 in the route
+  // list: a rule-based router can send this flow into a node through
+  // GEOIP/`MATCH`, and the symptom proves nothing about the target.
+  const list = app.texts().join("\n");
+  expect(list).toContain("Clash 按 GEOIP 分流");
+  expect(list).toContain("GEOIP,CN,DIRECT 不匹配");
+  expect(list).toContain("IP-CIDR,118.26.39.57/32,DIRECT");
+  expect(list).toContain("这条路可能到不了 28444");
+  expect(list).toContain("CONNECT 200 后握手失败");
+  expect(list).toContain("换一个能到达 28444 的节点");
 
+  // The field hints live in the route editor window.
+  await openRouteEditor(app, 0);
+  const screen = app.texts().join("\n");
   // 服务器: the shape and the shipped address.
   expect(screen).toContain("服务器地址，host:port 格式");
   expect(screen).toContain("如 118.26.39.57:28444");
@@ -2757,23 +2879,18 @@ test("every route field carries a hint saying what to type", async () => {
   expect(screen).toContain("填 118.26.39.57 就会用 118.26.39.57");
   // 名称: uniqueness is the rule, and it is stated.
   expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
+
   // 代理 (the proxy route's own hint): the required scheme and the
   // supported protocols/credentials.
-  expect(screen).toContain("必须带协议头");
-  expect(screen).toContain("支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://");
-  expect(screen).toContain("认证写在 URL 里");
-  // The Clash route's label carries the routing trap from #22: a rule-based
-  // router can send this flow into a node through GEOIP/`MATCH`, and the
-  // symptom (`CONNECT 200` then a dead handshake) proves nothing about the
-  // target. The label names the exact rule to add (DIRECT — the same rule the
-  // kernel's error suggests), not "a node", which is the fault being
-  // demonstrated.
-  expect(screen).toContain("Clash 按 GEOIP 分流");
-  expect(screen).toContain("GEOIP,CN,DIRECT 不匹配");
-  expect(screen).toContain("IP-CIDR,118.26.39.57/32,DIRECT");
-  expect(screen).toContain("这条路可能到不了 28444");
-  expect(screen).toContain("CONNECT 200 后握手失败");
-  expect(screen).toContain("换一个能到达 28444 的节点");
+  await openRouteEditor(app, 2);
+  const proxy = app.texts().join("\n");
+  expect(proxy).toContain("必须带协议头");
+  expect(proxy).toContain("支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://");
+  expect(proxy).toContain("认证写在 URL 里");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
 /// 类型 is a real choice, and choosing 代理 reveals the proxy field.
@@ -2789,6 +2906,7 @@ test("every route field carries a hint saying what to type", async () => {
 /// `enter` chooses (`nsh test`'s own listbox tests do exactly this).
 test("the 类型 choice switches a route between direct and proxy", async () => {
   const app = await openSettings();
+  await openRouteEditor(app, 0);
   // A direct route has no 代理 field: a direct route with a proxy is refused
   // by the kernel, so the field would invite an invalid configuration.
   expect(app.shows("id:field-route-0-proxy")).toBe(false);
@@ -2796,8 +2914,7 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
   await app.press("id:choice-route-0-kind");
   await app.press("role:option[代理]");
   await app.wait(50);
-  // The proxy field appears, and the row's tag says 代理 — the control and
-  // the label agree.
+  // The proxy field appears, and the list tag says 代理 after saving.
   expect(app.shows("id:field-route-0-proxy")).toBe(true);
   expect(app.texts().join("\n")).toContain("代理");
 
@@ -2807,6 +2924,8 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
   await app.press("role:option[直连]");
   await app.wait(50);
   expect(app.shows("id:field-route-0-proxy")).toBe(false);
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
 /// The worked example exists, is folded away by default, and opens.
@@ -2845,6 +2964,7 @@ test("the example configuration is folded away and opens with a real config", as
 /// reading describes.
 test("显示区间 changes the chart's bucket grid and its caption", async () => {
   const app = await openSettings();
+  await openSettingsTab(app, "general");
   expect(app.texts().join("\n")).toContain("每格 2 分钟");
 
   // One `down` moves the highlight from the **chosen** row (1 小时) to the
@@ -2868,6 +2988,7 @@ test("显示区间 changes the chart's bucket grid and its caption", async () =>
 /// missing row and an answered question.
 test("日志保留 states what the kernel does instead of offering a dead control", async () => {
   const app = await openSettings();
+  await openSettingsTab(app, "general");
   const screen = app.texts().join("\n");
   expect(screen).toContain("日志保留");
   expect(screen).toContain("内核不支持：不落盘请求历史，只有内存里最近 50 条请求");
@@ -2884,11 +3005,16 @@ test("日志保留 states what the kernel does instead of offering a dead contro
 /// press, without touching the network.
 test("the 更新 group names what this build can do, and checks for real", async () => {
   const app = await openSettings();
+  await openSettingsTab(app, "update");
   const screen = app.texts().join("\n");
   expect(screen).toContain("更新");
   expect(screen).toContain("自动更新");
   expect(screen).toContain("更新镜像");
   expect(screen).toContain("软件更新");
+  // The update check reports the same version the footer and the npm package
+  // carry, not an "unknown" placeholder in dev/headless runs.
+  expect(screen).toContain("当前版本 v0.8.4");
+  expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.
   expect(screen).toMatch(/当前环境不支持自动更新|启动时检查签名更新清单/);
