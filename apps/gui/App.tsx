@@ -15,12 +15,35 @@ import {
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { Application, Tray, Window, isAvailable } from "nsh/desktop";
+import { host as nshHost } from "nsh";
 import { Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
 import { AppShell, IconButton as GlassIconButton, Input, Select, type ShellItem } from "./solid-glass";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
+import {
+  DEFAULT_UPDATE_SETTINGS,
+  UPDATE_SETTINGS_KEY,
+  initialUpdateStatus,
+  isNewerVersion,
+  isUpdateLine,
+  parseUpdateSettings,
+  serializeUpdateSettings,
+  toUpdateProgress,
+  updateIsBusy,
+  updateLineLabel,
+  updateLineTargets,
+  updateProgressPercent,
+  updateProgressText,
+  updateStateLabel,
+  updateErrorMessage,
+  updateVersionLine,
+  type UpdateLine,
+  type UpdateProgressRaw,
+  type UpdateSettings,
+  type UpdateStatus,
+} from "./update";
 import {
   axisTicks,
   axisTickYs,
@@ -1896,7 +1919,7 @@ function Footer(props: { bare?: boolean }) {
         class="text-muted-foreground"
         style={{ fontSize: 9.5, fontFamily: token("font-mono"), marginLeft: 8 }}
       >
-        v0.1.0
+        {shellVersion() ? `v${shellVersion()}` : `v${GUI_VERSION_FALLBACK}`}
       </Text>
     </View>
   );
@@ -2781,54 +2804,245 @@ const launchAtLogin = signal(false);
 const loginItemAvailable = signal<boolean | null>(null);
 
 /// What the app says about version and updates: whether this build can
-/// replace itself, and what the last check found.
+/// replace itself, what the last check found, and the user's update prefs.
 ///
-/// The Go panel's `updateRow` reads the same three facts from its `update`
-/// package. This build has no update manifest (`nsh.json` has no `"updater"`,
-/// and the app is installed from a local package), so the honest state is
-/// "the updater reports nothing" — which is a **stated** result, not a
-/// silently missing row: 什么都没显示 and 显示「不支持」 are two different
-/// things, and the Owner's complaint is about the first.
+/// The Rust GUI ships with an NSH updater config (`apps/gui/nsh.json` has
+/// `"updater": { "source": "runtime", "publicKey": ... }`), so a packaged
+/// build can read the signed feed (`latest.json` + `latest.json.sig`) and
+/// replace itself. `nsh/updater` is driven through a small adapter so headless
+/// tests can inject a fake without touching the host.
+/// Development runs have no packaged shell version; keep this in sync with
+/// `apps/gui/nsh.json` `"version"` so the footer does not read a stale tag.
+const GUI_VERSION_FALLBACK = "1.0.1";
 const shellVersion = signal("");
-/// `true` when `nsh/updater`'s `shellInfo()` names a version: that is the
-/// only case in which a check could ever find a newer build.
+/// Whether `nsh/updater` reports a packaged build (`shellInfo().version` is
+/// set). `null` until the first read; `false` in development/web runs, where
+/// there is no update source.
 const updaterPresent = signal<boolean | null>(null);
-/// The last check's outcome: `"checking"`, the kernel's message, or the
-/// sentence a successful check produced.
-const updateNote = signal("");
-const updateErr = signal(false);
+const updateSettings = signal<UpdateSettings>({ ...DEFAULT_UPDATE_SETTINGS });
+const updateStatus = signal<UpdateStatus>(initialUpdateStatus(""));
+let updateCheckSeq = 0;
+let updateActionBusy = false;
+let autoCheckDone = false;
+let updateSettingsLoaded = false;
 
-/// Asks the updater whether a newer build exists — the Go `checkUpdate`.
-///
-/// No manifest means `checkForUpdate` resolves `null`: the app is not behind,
-/// or it does not update here. The two cases produce different sentences, and
-/// `shellInfo()` is what tells them apart (`version` is `null` when the app
-/// has no `"updater"` in `nsh.json`).
-function checkUpdates(): void {
-  updateNote.set("正在检查更新…");
-  updateErr.set(false);
-  void updater.checkForUpdate({ locale: "zh-CN" }).then(
-    (update) => {
-      if (update === null) {
-        updateNote.set(
-          updaterPresent() === false
-            ? "本构建没有更新源（nsh.json 未配置 updater），检查更新不会找到新版本"
-            : "已是最新版本",
-        );
-        updateErr.set(false);
-        return;
-      }
-      updateNote.set(
-        `发现新版本 ${update.version}${update.canInstall ? "，可在下次启动时安装" : "，需手动下载"}`,
-      );
-      updateErr.set(false);
+function currentAppVersion(): string {
+  return shellVersion() || "—";
+}
+
+/// Persists the update prefs (`reply9842.update`) defensively: a failed write
+/// keeps the previous in-memory choice rather than surfacing an error.
+function persistUpdateSettings(next: UpdateSettings): void {
+  updateSettings.set(next);
+  void Storage.setItem(UPDATE_SETTINGS_KEY, serializeUpdateSettings(next)).catch(() => {});
+}
+
+function loadUpdateSettingsOnce(): Promise<void> {
+  if (updateSettingsLoaded) return Promise.resolve();
+  return Storage.getItem(UPDATE_SETTINGS_KEY).then(
+    (raw) => {
+      updateSettings.set(parseUpdateSettings(raw));
+      updateSettingsLoaded = true;
     },
-    (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      updateNote.set(`检查失败：${message}`);
-      updateErr.set(true);
+    () => {
+      updateSettingsLoaded = true;
     },
   );
+}
+
+/// The adapter shape `update.ts` defines; production wraps `nsh/updater`.
+function runtimeUpdater() {
+  return {
+    available: async (): Promise<boolean> => {
+      try {
+        const info = updater.shellInfo();
+        return Boolean(info && info.version);
+      } catch {
+        return false;
+      }
+    },
+    shellInfo: async () => {
+      try {
+        return updater.shellInfo();
+      } catch {
+        return null;
+      }
+    },
+    checkForUpdate: (options: { url: string; locale?: string | null }) =>
+      updater.checkForUpdate({ url: options.url, locale: options.locale ?? "zh-CN" }),
+    downloadUpdate: (onProgress?: (progress: UpdateProgressRaw) => void) =>
+      updater.downloadUpdate((progress) => onProgress?.(progress)),
+    installAndRestart: () => updater.installAndRestart(),
+  };
+}
+
+/// A test can supply its own updater through `host.params` (nsh test's
+/// embedding host), so headless runs never hit the real network feed.
+function activeUpdater() {
+  const injected = (nshHost.params as { updater?: ReturnType<typeof runtimeUpdater> } | undefined)?.updater;
+  return injected ?? runtimeUpdater();
+}
+
+/// Reflects the installed package metadata and the persisted update prefs.
+/// Both are asynchronous reads of things outside the app, so the first frame
+/// shows the default and the answers replace it.
+void Promise.resolve()
+  .then(() => loadUpdateSettingsOnce())
+  .then(() => activeUpdater().shellInfo())
+  .then(
+    (info) => {
+      const version = info && typeof info.version === "string" ? info.version : "";
+      if (version) shellVersion.set(version);
+      updaterPresent.set(Boolean(version));
+      const current = version || "—";
+      updateStatus.set({ ...initialUpdateStatus(current), current });
+    },
+    () => {
+      shellVersion.set("");
+      updaterPresent.set(false);
+    },
+  );
+
+/// Asks the signed update feed whether a newer build exists.
+///
+/// 「双线路」 tries gh-proxy first and falls back to GitHub direct; a single
+/// line never silently switches (so a failed proxy line is the answer the
+/// user asked for). When the feed says nothing new, the state is `up-to-date`
+/// — never a fake `available`. On a dev/web build without `nsh.json` updater
+/// config the honest answer is an error sentence naming the absence.
+async function runUpdateCheck(): Promise<void> {
+  if (updateActionBusy || updateIsBusy(updateStatus().state)) return;
+  await loadUpdateSettingsOnce();
+  const seq = ++updateCheckSeq;
+  const current = currentAppVersion();
+  updateActionBusy = true;
+  updateStatus.set({ ...initialUpdateStatus(current), state: "checking", current });
+  const adapter = activeUpdater();
+  try {
+    if (updaterPresent() === false) {
+      updateStatus.update((now) => ({
+        ...now,
+        state: "error",
+        error: "当前环境不支持自动更新（开发运行或网页版）；打包后的应用才启用签名更新，请手动下载安装包",
+      }));
+      return;
+    }
+    if (!(await adapter.available())) {
+      updateStatus.update((now) => ({
+        ...now,
+        state: "error",
+        error: "当前环境不支持自动更新（开发运行或网页版），请手动下载安装包",
+      }));
+      return;
+    }
+    const targets = updateLineTargets(updateSettings().line);
+    const failures: string[] = [];
+    for (const target of targets) {
+      if (seq !== updateCheckSeq) return;
+      try {
+        const update = await adapter.checkForUpdate({ url: target.url, locale: "zh-CN" });
+        if (seq !== updateCheckSeq) return;
+        const checkedAt = String(Date.now());
+        if (!update || !isNewerVersion(update.version, current)) {
+          updateStatus.set({
+            ...initialUpdateStatus(current),
+            state: "up-to-date",
+            current,
+            latest: update?.version ?? current,
+            canInstall: Boolean(update?.canInstall),
+            url: update?.url ?? "",
+            line: target.id,
+            triedLines: [target.id],
+            checkedAt,
+          });
+          return;
+        }
+        updateStatus.set({
+          ...initialUpdateStatus(current),
+          state: "available",
+          current,
+          latest: update.version,
+          notes: update.notes ?? "",
+          canInstall: update.canInstall,
+          updateAvailable: true,
+          url: update.url,
+          line: target.id,
+          triedLines: [target.id],
+          checkedAt,
+        });
+        return;
+      } catch (error) {
+        if (seq !== updateCheckSeq) return;
+        failures.push(`${target.label}：${updateErrorMessage(error)}`);
+        if (updateSettings().line !== "auto") break;
+      }
+    }
+    if (seq !== updateCheckSeq) return;
+    updateStatus.set({
+      ...initialUpdateStatus(current),
+      state: "error",
+      current,
+      error: failures.length > 1 ? `双线路均失败：${failures.join("；")}` : failures[0] ?? "更新检查失败，请稍后重试",
+    });
+  } finally {
+    updateActionBusy = false;
+  }
+}
+
+async function applyUpdate(): Promise<void> {
+  const status = updateStatus();
+  if (updateActionBusy || !status.updateAvailable) return;
+  if (!status.canInstall) {
+    updateStatus.update((now) => ({ ...now, state: "error", error: "当前平台不支持自动安装，请手动下载安装包" }));
+    return;
+  }
+  updateActionBusy = true;
+  const adapter = activeUpdater();
+  const seq = ++updateCheckSeq;
+  try {
+    updateStatus.update((now) => ({ ...now, state: "downloading", progress: { received: 0, percent: 0 }, error: "" }));
+    await adapter.downloadUpdate((progress) => {
+      if (seq !== updateCheckSeq) return;
+      updateStatus.update((now) => ({ ...now, state: "downloading", progress: toUpdateProgress(progress) }));
+    });
+    if (seq !== updateCheckSeq) return;
+    updateStatus.update((now) => ({ ...now, state: "installing", error: "" }));
+    await adapter.installAndRestart();
+    if (seq !== updateCheckSeq) return;
+    updateStatus.update((now) => ({ ...now, state: "restart-required", installed: true, restartRequired: true }));
+  } catch (error) {
+    if (seq !== updateCheckSeq) return;
+    updateStatus.update((now) => ({ ...now, state: "error", error: updateErrorMessage(error) }));
+  } finally {
+    updateActionBusy = false;
+  }
+}
+
+/// 启动后后台检查一次更新（`启动时检查更新` 打开时）。只做一次，失败也不弹窗：
+/// 检查结果留在设置页的状态行。
+function maybeAutoCheckUpdate(): void {
+  if (autoCheckDone) return;
+  autoCheckDone = true;
+  void loadUpdateSettingsOnce().then(() => {
+    if (!updateSettings().checkOnLaunch) return;
+    if (updaterPresent() !== true) return;
+    void runUpdateCheck();
+  });
+}
+
+function changeUpdateLine(value: string): void {
+  if (!isUpdateLine(value) || updateSettings().line === value) return;
+  persistUpdateSettings({ ...updateSettings(), line: value });
+  if (updaterPresent() === true && !updateActionBusy && !updateIsBusy(updateStatus().state)) {
+    void runUpdateCheck();
+  }
+}
+
+function changeCheckOnLaunch(checked: boolean): void {
+  persistUpdateSettings({ ...updateSettings(), checkOnLaunch: checked });
+  if (checked && updaterPresent() === true && !updateActionBusy && !updateIsBusy(updateStatus().state)) {
+    void runUpdateCheck();
+  }
 }
 
 function SettingsPane(props: {
@@ -3257,73 +3471,90 @@ function SettingsPane(props: {
           {slotLabel(windowMs())}。只影响绘图与摘要，不改内核配置。
         </Hint>
 
-        {/* 更新: the Go `autoUpdateRow` / `mirrorRow` / `updateRow` group.
-            This build has no update source (`nsh.json` has no `"updater"`),
-            so the switch and the mirror are **named and disabled with the
-            reason**, and 检查更新 is a real press that reports what the
-            updater said. Declaring the absence is the point: the Owner's
-            report is 「这个设置页面还是少了很多东西」, and a block that
-            silently does not exist is exactly that complaint. */}
+        {/* 更新: signed NSH updater feed (`latest.json` + `latest.json.sig`).
+            The switch, the line selector and the check/install controls are
+            real: they call `nsh/updater` (`update.ts` owns URLs, semver, line
+            order and readable error mapping). Without updater config (dev or
+            web runs) the rows say so instead of pretending an update is
+            possible. */}
         <GroupTitle text="更新" />
         <SettingRow label="自动更新">
           <Toggle
             testID="switch-auto-update"
             label="自动更新"
-            checked={false}
-            // Disabled, not a switch that takes presses and forgets them: the
-            // Go panel greys its switch out on a dev build for the same
-            // reason («让开关看起来可用、点下去却什么都不做，比灰掉它更让人困惑»).
-            disabled
-            onChange={() => {}}
+            checked={updateSettings().checkOnLaunch}
+            disabled={updaterPresent() !== true}
+            onChange={(checked) => changeCheckOnLaunch(checked)}
           />
           <Text
             testID="note-auto-update"
             class="text-muted-foreground"
             style={{ flex: 1, fontSize: 10.5, lineHeight: 14 }}
           >
-            本构建不支持自动更新（无更新源，也不可替换自身）
+            {updaterPresent() === true
+              ? "启动时检查签名更新清单；有新版本时可下载并重启"
+              : updaterPresent() === false
+                ? "当前环境不支持自动更新（开发运行或网页版）"
+                : "正在读取更新配置…"}
           </Text>
         </SettingRow>
         <Hint>
-          Go 版会在启动时检查并安装新版本；这里安装的是本地打包的 .app，
-          没有签名更新源，进程替换不了自己。开关保留为禁用，是为了说清缺的是什么。
+          更新源：{updateLineLabel(updateSettings().line)}；清单由发版流程用 Ed25519 签名，
+          客户端以 `nsh.json` 的 updater.publicKey 校验后才接受。
         </Hint>
         <SettingRow label="更新镜像">
-          {/* A read-only field, not a dead input: `<Input>` has no `disabled`
-              on this build, and `readonly` says the same thing the row's text
-              does — the value is a fact, not something to type. */}
-          <Field
-            testID="field-update-mirror"
+          <Choice
+            testID="choice-update-line"
             label="更新镜像"
-            value=""
-            placeholder="留空＝自动（内置加速链）"
-            readonly
-            onChange={() => {}}
+            value={() => updateSettings().line}
+            items={[
+              { value: "auto", title: "双线路" },
+              { value: "proxy", title: "gh-proxy 优先" },
+              { value: "github", title: "GitHub 直连" },
+            ]}
+            disabled={updaterPresent() !== true}
+            onChange={(value) => changeUpdateLine(value)}
           />
-          <Text
-            class="text-muted-foreground"
-            style={{ flex: 1, fontSize: 10.5, numberOfLines: 1 }}
-          >
-            本构建无更新源
-          </Text>
         </SettingRow>
         <Hint>
-          下载更新包用的镜像前缀，多个用英文逗号分隔。本构建没有更新源，填入不会生效。
+          双线路先试 gh-proxy 再回退 GitHub 直连；单线路失败不会悄悄切换。
         </Hint>
         <SettingRow label="软件更新">
-          <View
-            role="button"
-            accessibilityLabel="检查更新"
-            testID="check-update"
-            class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
-            style={{ paddingVertical: 4 }}
-            hoverStyle={{ backgroundColor: token("hover") }}
-            activeStyle={{ backgroundColor: token("selected") }}
-            onPress={() => checkUpdates()}
-          >
-            <Text class="text-foreground" style={{ fontSize: 11 }}>
-              检查更新
-            </Text>
+          <View class="flex-row items-center" style={{ gap: 8 }}>
+            <View
+              role="button"
+              accessibilityLabel="检查更新"
+              testID="check-update"
+              class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+              style={{ paddingVertical: 4 }}
+              hoverStyle={{ backgroundColor: token("hover") }}
+              activeStyle={{ backgroundColor: token("selected") }}
+              onPress={() => void runUpdateCheck()}
+            >
+              <Text class="text-foreground" style={{ fontSize: 11 }}>
+                {updateStatus().state === "checking" ? "检查中…" : "检查更新"}
+              </Text>
+            </View>
+            <If when={updateStatus().updateAvailable && updateStatus().canInstall}>
+              <View
+                role="button"
+                accessibilityLabel="下载并安装"
+                testID="apply-update"
+                class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
+                style={{ paddingVertical: 4 }}
+                hoverStyle={{ backgroundColor: token("hover") }}
+                activeStyle={{ backgroundColor: token("selected") }}
+                onPress={() => void applyUpdate()}
+              >
+                <Text class="text-foreground" style={{ fontSize: 11 }}>
+                  {updateStatus().state === "downloading"
+                    ? `下载中 ${updateProgressPercent(updateStatus().progress)}%`
+                    : updateStatus().state === "installing"
+                      ? "安装中…"
+                      : "下载并安装"}
+                </Text>
+              </View>
+            </If>
           </View>
           <Text
             testID="note-update"
@@ -3331,18 +3562,23 @@ function SettingsPane(props: {
               flex: 1,
               fontSize: 10.5,
               lineHeight: 14,
-              color: updateErr() ? token("danger") : token("muted-foreground"),
+              color: updateStatus().state === "error" ? token("danger") : token("muted-foreground"),
             }}
           >
-            {updateNote() ||
-              (shellVersion() !== ""
-                ? `当前版本 ${shellVersion()}`
-                : "当前版本未知（运行时未报告）")}
+            {updateStatus().state === "error"
+              ? updateStatus().error
+              : updateProgressText(updateStatus()) ||
+                (shellVersion() !== ""
+                  ? updateVersionLine(updateStatus(), shellVersion())
+                  : "当前版本未知（运行时未报告）")}
           </Text>
         </SettingRow>
         <Hint>
-          按一次真的问更新源（`nsh/updater` 的 checkForUpdate）；没有更新源时它会
-          如实回答「本构建没有更新源」，而不是假装已是最新。
+          {updateStatus().state === "available"
+            ? `发现 ${updateStatus().latest}（${updateStatus().notes ? updateStatus().notes : "点击下载并安装后重启生效"}）`
+            : updateStatus().state === "up-to-date"
+              ? "已是最新版本"
+              : "按一次真的问签名更新源（nsh/updater）；状态会显示最近一次结果。"}
         </Hint>
 
         <GroupTitle text="诊断" />
@@ -3741,6 +3977,11 @@ function App() {
       updated.set(Date.now());
     }, 1000);
     return () => clearInterval(timer);
+  });
+  // One background update check per launch when the pref is on; the updater
+  // adapter is only read once the packaged metadata settled.
+  effect(() => {
+    maybeAutoCheckUpdate();
   });
 
   // ---------------------------------------------------------------------

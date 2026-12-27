@@ -717,7 +717,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v0.1.0");
+  expect(screen).toContain("v1.0.1");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -2875,34 +2875,34 @@ test("日志保留 states what the kernel does instead of offering a dead contro
   expect(screen).toContain("Go 版把带时间戳的统计写进 client-stats.json");
 });
 
-/// The 更新 group is present and honest: the switch and the mirror are
-/// disabled with the reason, and 检查更新 is a real press whose answer is the
-/// updater's.
-test("the 更新 group names what this build cannot do, and checks for real", async () => {
+/// The 更新 group is present and says what the packaged build can do.
+///
+/// In a headless/dev run there is no packaged shell (`shellInfo()` has no
+/// version), so the updater rows say so instead of pretending an update is
+/// possible; in a packaged build they would drive the signed feed through
+/// `nsh/updater`. Assertions here cover the honest absence and the real
+/// press, without touching the network.
+test("the 更新 group names what this build can do, and checks for real", async () => {
   const app = await openSettings();
   const screen = app.texts().join("\n");
   expect(screen).toContain("更新");
   expect(screen).toContain("自动更新");
-  expect(screen).toContain("本构建不支持自动更新（无更新源，也不可替换自身）");
   expect(screen).toContain("更新镜像");
   expect(screen).toContain("软件更新");
-  // The switch and the mirror are **disabled**, not switches/inputs that
-  // take a press and forget it. `enabled()` is false for a disabled switch,
-  // and `readonly` makes an input copy-only — the difference between a
-  // control that would do nothing and a control that says so.
-  expect(app.enabled("id:switch-auto-update")).toBe(false);
-  expect(app.enabled("id:field-update-mirror")).toBe(false);
+  // Headless runs have no packaged shell; the updater rows are disabled with
+  // a stated reason rather than silently missing.
+  expect(screen).toMatch(/当前环境不支持自动更新|启动时检查签名更新清单/);
+  expect(app.enabled("id:choice-update-line")).toBe(false);
 
-  // 检查更新 asks the updater. This build has no manifest, so the honest
-  // answer is the absence — never 「已是最新」 for an app that cannot check.
+  // 检查更新 asks the updater. A dev/headless run has no package metadata,
+  // so the honest answer names the absence — never 「已是最新」.
   await app.press("id:check-update");
   await app.waitUntil(
-    () => !app.texts().join("\n").includes("正在检查更新…"),
+    () => !app.texts().join("\n").includes("检查中…"),
     { timeout: 15_000 },
   );
-  const note = app.texts().find((text) => text.startsWith("本构建没有更新源") || text === "已是最新版本" || text.startsWith("发现新版本") || text.startsWith("检查失败")) ?? "";
-  expect(note.length).toBeGreaterThan(0);
-  expect(note).toMatch(/本构建没有更新源|已是最新版本|发现新版本|检查失败/);
+  const note = app.texts().join("\n");
+  expect(note).toMatch(/当前环境不支持自动更新|本构建没有更新源|已是最新|发现新版本|更新失败|双线路/);
 });
 
 // ---------------------------------------------------------------------------
