@@ -382,8 +382,10 @@ const routeProbes = signal<Record<string, ProbeState>>({});
 /// one draft route; 保存 commits it, 不保存 discards it.
 const routeEditorOpen = signal(false);
 const routeEditorIndex = signal<number | null>(null);
+const routeEditorId = signal<string | null>(null);
 const routeEditorDraft = signal<Route | null>(null);
 const routeEditorProbe = signal<ProbeState>({ phase: "idle" });
+let routeEditorProbeSeq = 0;
 
 /// A stable comparison key for a route list: every field the kernel acts on,
 /// in a fixed order, joined per route.
@@ -2636,11 +2638,19 @@ function RouteEditor(props: {
             label={props.probe().phase === "testing" ? "测试中…" : "测试连接"}
             variant="secondary"
             size="sm"
+            disabled={props.probe().phase === "testing"}
             onPress={() => props.onProbe()}
           />
           <View style={{ flex: 1 }} />
           <GlassButton testID="editor-cancel" label="不保存" variant="ghost" size="sm" onPress={() => props.onCancel()} />
-          <GlassButton testID="editor-save" label="保存" variant="primary" size="sm" onPress={() => props.onSave()} />
+          <GlassButton
+            testID="editor-save"
+            label="保存"
+            variant="primary"
+            size="sm"
+            disabled={props.probe().phase === "testing"}
+            onPress={() => props.onSave()}
+          />
         </>
       }
     >
@@ -2785,15 +2795,19 @@ function RouteEditor(props: {
 function openRouteEditor(index: number): void {
   const route = draftRoutes()[index];
   if (!route) return;
+  routeEditorProbeSeq += 1;
   routeEditorDraft.set({ ...route });
   routeEditorIndex.set(index);
+  routeEditorId.set(route.id);
   routeEditorProbe.set({ phase: "idle" });
   routeEditorOpen.set(true);
 }
 
 function closeRouteEditor(): void {
+  routeEditorProbeSeq += 1;
   routeEditorOpen.set(false);
   routeEditorIndex.set(null);
+  routeEditorId.set(null);
   routeEditorDraft.set(null);
   routeEditorProbe.set({ phase: "idle" });
 }
@@ -2805,16 +2819,19 @@ function editRouteEditor(patch: Partial<Route>): void {
     patch.enabled === true ? { ...patch, disabledWhy: undefined } : patch;
   routeEditorDraft.set({ ...before, ...withDefaults });
   if (DIAL_FIELDS.some((field) => field in patch)) {
+    routeEditorProbeSeq += 1;
     routeEditorProbe.set({ phase: "idle" });
   }
 }
 
 function probeRouteEditor(): void {
   const route = routeEditorDraft();
-  if (!route) return;
+  if (!route || routeEditorProbe().phase === "testing") return;
+  const seq = ++routeEditorProbeSeq;
   routeEditorProbe.set({ phase: "testing" });
   void listener.probe(toSpec(route)).then(
     (report) => {
+      if (seq !== routeEditorProbeSeq || !routeEditorOpen()) return;
       routeEditorProbe.set({
         phase: "ok",
         protocol: report.protocol,
@@ -2825,6 +2842,7 @@ function probeRouteEditor(): void {
       });
     },
     (error: unknown) => {
+      if (seq !== routeEditorProbeSeq || !routeEditorOpen()) return;
       const message = error instanceof Error ? error.message : String(error);
       routeEditorProbe.set({ phase: "failed", message });
     },
@@ -2838,13 +2856,21 @@ function saveRouteEditor(): void {
   const index = routeEditorIndex();
   const edited = routeEditorDraft();
   if (index === null || !edited) return;
+  if (routeEditorProbe().phase === "testing") return;
   const routes = draftRoutes();
-  const before = routes[index];
-  if (!before) {
+  // Address the route by the id captured when the editor opened; the index is
+  // only a fallback. A modal editor should make the list fixed, but a signal
+  // or async edit could still have changed either list, and committing onto
+  // the wrong route is worse than not committing.
+  const originalId = routeEditorId();
+  const located = routes.findIndex((route) => route.id === originalId);
+  const at = located >= 0 ? located : index;
+  const before = routes[at];
+  if (!before || (originalId !== null && before.id !== originalId)) {
     closeRouteEditor();
     return;
   }
-  draftRoutes.set(routes.map((route, at) => (at === index ? { ...edited } : route)));
+  draftRoutes.set(routes.map((route, i) => (i === at ? { ...edited } : route)));
   const dialChanged = DIAL_FIELDS.some((field) => before[field] !== edited[field]);
   const probe = routeEditorProbe();
   const next = { ...routeProbes() };
@@ -2854,7 +2880,7 @@ function saveRouteEditor(): void {
   }
   // The editor's probe describes the copy being saved; carry a live result
   // back to the list row so it stays visible after the window closes.
-  if (probe.phase !== "idle") next[edited.id] = probe;
+  if (probe.phase === "ok" || probe.phase === "failed") next[edited.id] = probe;
   routeProbes.set(next);
   closeRouteEditor();
 }
@@ -2996,7 +3022,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "0.8.4";
+const GUI_VERSION_FALLBACK = "1.0.2";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
@@ -4378,6 +4404,7 @@ function App() {
         id="route-editor"
         kind="dialog"
         parent="main"
+        modal
         open={routeEditorOpen()}
         onOpenChange={(event) => {
           if (!event.open) closeRouteEditor();

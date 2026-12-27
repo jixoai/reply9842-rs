@@ -376,7 +376,7 @@ jobs:
             echo "::error::nsh $nsh_version 低于 0.11.0（Solid Glass sg-v2.9.9 需要）"
             exit 1
           fi
-          # GUI 应用版本（nsh.json，例如 0.8.4）——与仓库的 v0.2.x tag 不同；
+          # GUI 应用版本（nsh.json，例如 1.0.2）——与仓库的 v0.2.x tag 不同；
           # NSH updater 的归档名与清单 version 都用它。
           appver="$(node -p "require('./apps/gui/nsh.json').version")"
           echo "GUI 应用版本: $appver"
@@ -766,7 +766,7 @@ jobs:
           $zip = Join-Path $dist 'gui-windows-amd64.zip'
           Copy-Item $src $zip -Force
 
-          # GUI 应用版本（nsh.json，例如 0.8.4）——NSH updater 归档名与清单 version 用它。
+          # GUI 应用版本（nsh.json，例如 1.0.2）——NSH updater 归档名与清单 version 用它。
           $appver = (Get-Content (Join-Path $root 'apps\gui\nsh.json') -Raw | ConvertFrom-Json).version
           Write-Host "GUI 应用版本: $appver"
           $updater = Join-Path $dist "reply9842-${appver}-windows-x86_64.zip"
