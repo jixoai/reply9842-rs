@@ -2209,11 +2209,11 @@ test("closing the window leaves the app running, with the tray still there", asy
 
 /// Open the app at a desktop width.
 ///
-/// `NativeShell` is a responsive layout: below 600 pt it is a phone shell
-/// (bottom nav, no status line) and below 960 pt a drawer. The headless
-/// default is narrower than either, which would make every assertion about
-/// the sidebar, the status footer or a 设置 press read a layout the desktop
-/// app never shows. Tests that need the phone or drawer shape can pass
+/// `AppShell` is a responsive layout: below 960 pt its rail collapses to an
+/// icon rail and below 600 pt it becomes a drawer behind the menu button.
+/// The headless default is narrower than either, which would make every
+/// assertion about the sidebar, the status dock or a 设置 press read a layout
+/// the desktop app never shows. Tests that need the narrow shape can pass
 /// `width` explicitly.
 function openApp(options: Parameters<typeof open>[1] = {}) {
   return open("./App.tsx", { width: 1100, height: 900, ...options });
@@ -3363,3 +3363,32 @@ test("hovering the health card shows the fine detail in a tooltip", async () => 
   expect(screen).toContain("重放命中 0（最近 2 条中）");
 });
 
+/// The window uses the Solid Glass Glass Shell + Floating Canvas: one
+/// full-window chrome layer and one inset content card (`sg-shell-canvas`),
+/// not the classic split (`sg-shell-content`).
+///
+/// The card's inset is the design's own 12 pt from the window edge; asserting
+/// the card is strictly inside the window proves the floating frame is really
+/// laid out, not just that a prop was passed.
+test("the window renders the glass shell's floating canvas", async () => {
+  const app = await openApp();
+  expect(app.shows("id:sg-shell-chrome")).toBe(true);
+  expect(app.shows("id:sg-shell-canvas")).toBe(true);
+  expect(app.shows("id:sg-shell-content")).toBe(false);
+  expect(app.shows("id:sg-shell-scroll")).toBe(true);
+
+  const shell = app.layout("id:sg-shell");
+  const canvas = app.layout("id:sg-shell-canvas");
+  expect(shell).toBeDefined();
+  expect(canvas).toBeDefined();
+  // The card is inset from the window on every side, and wider than the old
+  // classic content column would have been at this window width.
+  expect(canvas!.x).toBeGreaterThan(shell!.x);
+  expect(canvas!.y).toBeGreaterThan(shell!.y);
+  expect(canvas!.x + canvas!.width).toBeLessThan(shell!.x + shell!.width);
+  expect(canvas!.y + canvas!.height).toBeLessThan(shell!.y + shell!.height);
+  // Both pages still draw inside the card: the panel, then settings.
+  expect(app.shows("id:panel")).toBe(true);
+  await app.press("设置");
+  expect(app.shows("id:settings-page")).toBe(true);
+});

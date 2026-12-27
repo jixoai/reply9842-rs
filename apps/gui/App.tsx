@@ -2,6 +2,7 @@ import {
   Clipboard,
   effect,
   mount,
+  platform,
   Scroll,
   setColorScheme,
   signal,
@@ -17,7 +18,7 @@ import { Application, Tray, Window, isAvailable } from "nsh/desktop";
 import { Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
 import { Listener } from "reply9842-native";
-import { IconButton as GlassIconButton, Input, NativeShell, Select, type ShellItem } from "./solid-glass";
+import { AppShell, IconButton as GlassIconButton, Input, Select, type ShellItem } from "./solid-glass";
 import trayIcon from "./assets/tray.svg";
 import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
 import {
@@ -157,7 +158,7 @@ const DIAL_FIELDS: readonly (keyof Route)[] = [
   "insecure",
 ];
 
-/// The sidebar's two destinations, for `NativeShell`.
+/// The sidebar's two destinations, for `AppShell`.
 ///
 /// The ids are the existing tab signal's values, so `activeId` / `onNavigate`
 /// and every test that presses 「面板」/「设置」 keep meaning the same view.
@@ -1853,7 +1854,7 @@ function HostChip() {
 ///  * **requests / failures** — the count belongs on this line because it is
 ///    a whole-run fact, not a window reading; the window's own count is in
 ///    the charts' summary lines, where Go puts it.
-/// `bare` is the status-bar slot of `NativeShell`: the shell draws the
+/// `bare` is the status-bar slot of the Solid Glass shell: the shell draws the
 /// separator and padding, so the footer must not draw a second one. The facts
 /// (state, transport, rate, requests, version) are the same either way.
 function Footer(props: { bare?: boolean }) {
@@ -2952,7 +2953,7 @@ function SettingsPane(props: {
     refresh();
   }
 
-  // `NativeShell` (padded content mode) already owns the outer Scroll; a
+  // `AppShell` (padded content mode) already owns the outer Scroll; a
   // second `flex: 1` Scroll inside an unbounded page column collapsed to zero
   // height under nsh 0.11, leaving the whole Settings page blank on macOS
   // (field y=500 clipped, settings-scroll not found). The shell scrolls this
@@ -3669,7 +3670,7 @@ function Panel() {
       testID="panel"
       style={{
         flex: 1,
-        // `NativeShell` scrolls its content, so this column has no bounded
+        // `AppShell` scrolls its content, so this column has no bounded
         // height to flex into: without a floor the two chart cards collapse to
         // their content and leave the lower half of the window empty. The
         // floor is the window minus the chrome the shell draws (44 title bar
@@ -3895,9 +3896,18 @@ function App() {
     return Application.on("reopen", () => openPanel());
   });
 
+  // The Windows desktop window is the opaque, framed Mica path; everywhere
+  // else the nsh.json launch defaults (transparent window, hidden title bar)
+  // apply. Kept identical to the Solid Glass demo: on Windows the native
+  // caption controls only render when the window is opaque, and Mica paints
+  // behind the whole client area so the shell draws only its 40% token wash
+  // (no per-view host blur).
+  const windowsMica = platform.desktop && platform.os === "windows" && platform.idiom !== "terminal";
+
   return (
     // Transparent window + the system's own material behind the content is
-    // what actually puts the wallpaper through the cards.
+    // what actually puts the wallpaper through the cards on macOS; Windows
+    // overrides the launch defaults with an opaque Mica window instead.
     <Window
       id="main"
       open={windowOpen()}
@@ -3905,15 +3915,18 @@ function App() {
       defaultSize={{ width: 1040, height: 900 }}
       minSize={{ width: 720, height: 560 }}
       titleBar={{ style: "hidden", height: 44 }}
-      transparent
-      backdrop="window"
+      transparent={windowsMica ? false : undefined}
+      backdrop={windowsMica ? "window" : undefined}
     >
-      {/* The native-app shell from the Solid Glass layer (`NativeShell`): the
-          sidebar carries the two destinations, the toolbar carries the address
-          chip and the power switch, and the status line is the footer's facts.
-          The shell draws the window chrome itself, so the old hand-built
-          title bar and tab strip are gone. */}
-      <NativeShell
+      {/* The Glass Shell + Floating Canvas from the Solid Glass layer
+          (`AppShell`): one full-window chrome layer (top bar + rail) and one
+          floating content card inset 12 pt, carrying the page scroll and the
+          status dock. The rail carries the two destinations, the toolbar
+          carries the address chip and the power switch, and the status dock
+          is the footer's facts. */}
+      <AppShell
+        floatingCanvas
+        windowBackdrop={platform.os === "windows" ? "window" : undefined}
         items={SHELL_ITEMS}
         activeId={tab()}
         onNavigate={(id) => tab.set(id === "settings" ? "settings" : "panel")}
@@ -3942,14 +3955,14 @@ function App() {
         <If when={tab() === "settings"}>
           <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />
         </If>
-      </NativeShell>
+      </AppShell>
     </Window>
   );
 }
 
 // The panel is a dark instrument: the Go panel's material, and the only
 // appearance this app has designed and tested. `nsh.json` already asks for
-// dark, but `NativeShell` follows `colorScheme()`, which starts from the
+// dark, but the shell follows `colorScheme()`, which starts from the
 // system — on a light Mac the chrome came up light around dark chart cards.
 setColorScheme("dark");
 mount(App);
