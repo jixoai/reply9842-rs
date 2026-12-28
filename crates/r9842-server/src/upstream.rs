@@ -58,8 +58,8 @@ pub struct UpstreamBase {
 /// without extra flags.
 ///
 /// The distinction matters: a deployment that forwards to loopback ports (the
-/// blue-green `127.0.0.1:3425,127.0.0.1:3426` pair) must still send
-/// `Host: magpie.aiweb.xin`, or the upstream's virtual-host routing answers
+/// blue-green `127.0.0.1:8080,127.0.0.1:8081` pair) must still send
+/// `Host: tunnel.example.com`, or the upstream's virtual-host routing answers
 /// with the wrong vhost. Copying the dial address into `Host` is a routing
 /// error, not a simplification.
 #[derive(Debug, Clone)]
@@ -673,19 +673,19 @@ mod tests {
     ///
     /// This is the deployment shape that needs it: two loopback candidates
     /// (blue-green) behind one virtual host. Without the override the upstream
-    /// receives `127.0.0.1:3425` as `Host` and answers with the wrong vhost.
+    /// receives `127.0.0.1:8080` as `Host` and answers with the wrong vhost.
     #[test]
     fn an_uphost_override_wins_over_the_first_base() {
         let set = UpstreamSet::parse_with_host(
-            "http://127.0.0.1:3425,http://127.0.0.1:3426",
-            Some("magpie.aiweb.xin"),
+            "http://127.0.0.1:8080,http://127.0.0.1:8081",
+            Some("tunnel.example.com"),
         )
         .expect("parse");
         assert_eq!(set.len(), 2, "the override must not change the candidates");
-        assert_eq!(set.candidates()[0].port(), 3425);
-        assert_eq!(set.candidates()[1].port(), 3426);
-        assert_eq!(set.authority(), "magpie.aiweb.xin");
-        assert_eq!(set.host_override(), Some("magpie.aiweb.xin"));
+        assert_eq!(set.candidates()[0].port(), 8080);
+        assert_eq!(set.candidates()[1].port(), 8081);
+        assert_eq!(set.authority(), "tunnel.example.com");
+        assert_eq!(set.host_override(), Some("tunnel.example.com"));
     }
 
     /// Empty and missing overrides are the same thing: "no override".
@@ -724,10 +724,10 @@ mod tests {
             headers,
             body: Bytes::new(),
         };
-        let built = build_http_request("magpie.aiweb.xin", request).expect("build");
+        let built = build_http_request("tunnel.example.com", request).expect("build");
         assert_eq!(
             built.headers().get(hyper::header::HOST).unwrap(),
-            "magpie.aiweb.xin"
+            "tunnel.example.com"
         );
         assert_eq!(built.headers().get("accept").unwrap(), "*/*");
         assert!(built.headers().get("host").is_some());

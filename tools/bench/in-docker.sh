@@ -5,7 +5,7 @@
 # macOS the ephemeral range is only 16384 ports and TIME_WAIT holds them for
 # 30 s, so the host's *entire* port pool — not just the benchmark's — runs dry
 # and every other outbound connection fails. That is how a local run once took
-# the owner's AI clients offline. In the container the port table, TIME_WAIT
+# local clients offline. In the container the port table, TIME_WAIT
 # entries and fds are per-netns, so nothing escapes. Do not add `--network host`.
 #
 # Usage:

@@ -1,7 +1,7 @@
 # Tasks: fix-kernel-proxy-failover-magpie
 
 ## 0. 复现与证据
-- [x] 0.1 记录代理失败根因与复现（本地 Clash 对 154.81.12.236:28444、socks5/https 支持缺口、CLI -route SNI 继承缺口）
+- [x] 0.1 记录代理失败根因与复现（本地代理对 198.51.100.20:28443、socks5/https 支持缺口、CLI -route SNI 继承缺口）
 - [x] 0.2 记录双线路实机证据（主线路失败时 service 200；-local-addr 首请求 dial 超时）
 
 ## 1. 代理传输补齐
@@ -19,13 +19,13 @@
 - [x] 2.4 双线路 e2e：主线路 proven → 故障 → 切 service 成功 → 持续走 service；恢复后切回
 - [x] 2.5 真实/准真实脚本验证并保存证据（不把外部网络依赖放进 CI 单测）
 
-## 3. Magpie 9842 兼容
-- [x] 3.1 Rust 隧道全链路 passthrough 测试（5 个 X-Magpie 头、重复头、Content-Encoding dcz、伪 dcz body、400 miss 响应、多值响应头）
-- [x] 3.2 service 线路（HTTPS）Magpie 头/body 透传测试
-- [x] 3.3 验证/明确 Rust 客户端不发起 Magpie HTTP 级协商（与 Go 参考一致，由本地 Magpie 作为 Remote Magpie 发起），内核逐字节透传协商头与 dcz body；实机验证 EdgeOne 服务线协商可用
-- [x] 3.4 文档说明 v3 dcz2 与 Magpie HTTP dcz 的边界与兼容结论
+## 3. gateway 9842 兼容
+- [x] 3.1 Rust 隧道全链路 passthrough 测试（5 个 X-gateway 头、重复头、Content-Encoding dcz、伪 dcz body、400 miss 响应、多值响应头）
+- [x] 3.2 service 线路（HTTPS）gateway 头/body 透传测试
+- [x] 3.3 验证/明确 Rust 客户端不发起 gateway HTTP 级协商（与 Go 参考一致，由本地 gateway 作为 Remote gateway 发起），内核逐字节透传协商头与 dcz body；实机验证 CDN edge 服务线协商可用
+- [x] 3.4 文档说明 v3 dcz2 与 gateway HTTP dcz 的边界与兼容结论
 
 ## 4. 收口
 - [x] 4.1 更新 OpenSpec specs 增量并 validate
 - [x] 4.2 `cargo test --workspace --all-features`、fmt、clippy、GUI nsh check/test 全绿
-- [x] 4.3 汇总证据与未决项（见 docs/kernel-proxy-failover-magpie.md）
+- [x] 4.3 汇总证据与未决项（见 docs/kernel-proxy-failover-dictionary.md）

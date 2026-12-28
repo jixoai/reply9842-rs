@@ -1,6 +1,6 @@
 //! Proxy-path dial attribution (#22).
 //!
-//! A routing proxy such as Clash can answer `CONNECT 200` and then fail to
+//! A routing proxy can answer `CONNECT 200` and then fail to
 //! carry the flow to the target: the TLS handshake receives no bytes. Without
 //! attribution the client reports that as `protocol violation: TLS handshake
 //! timed out after 5s`, which reads like a server or certificate fault. These
@@ -75,7 +75,7 @@ fn config_for(route: &RouteConfig) -> Config {
 }
 
 /// Accepts one proxy connection, answers `CONNECT 200`, and closes without
-/// forwarding a byte — the Clash `MATCH`-into-a-node-that-cannot-reach-the-port
+/// forwarding a byte — a `MATCH`-into-a-node-that-cannot-reach-the-port
 /// failure, reduced to its observable shape.
 async fn start_dead_end_proxy() -> (SocketAddr, tokio::task::JoinHandle<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -99,7 +99,7 @@ async fn start_dead_end_proxy() -> (SocketAddr, tokio::task::JoinHandle<String>)
 #[tokio::test]
 async fn a_proxy_that_acknowledges_connect_and_closes_is_a_proxy_tunnel_error() {
     let (proxy_addr, proxy) = start_dead_end_proxy().await;
-    let route = proxy_route(proxy_addr, "127.0.0.1:28444");
+    let route = proxy_route(proxy_addr, "127.0.0.1:28443");
     let cfg = config_for(&route);
     let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
 
@@ -110,7 +110,7 @@ async fn a_proxy_that_acknowledges_connect_and_closes_is_a_proxy_tunnel_error() 
         .expect("a dead-end proxy cannot complete a session");
     let head = proxy.await.expect("proxy task joins");
     assert!(
-        head.starts_with("CONNECT 127.0.0.1:28444 HTTP/1.1\r\n"),
+        head.starts_with("CONNECT 127.0.0.1:28443 HTTP/1.1\r\n"),
         "unexpected CONNECT request: {head:?}"
     );
 
@@ -120,7 +120,7 @@ async fn a_proxy_that_acknowledges_connect_and_closes_is_a_proxy_tunnel_error() 
     // The short line: what was observed. It fits a narrow row and never calls
     // itself a protocol violation.
     assert!(
-        message.contains("proxy CONNECT to 127.0.0.1:28444"),
+        message.contains("proxy CONNECT to 127.0.0.1:28443"),
         "{message}"
     );
     assert!(message.contains("no TLS handshake followed"), "{message}");
@@ -196,8 +196,8 @@ async fn a_direct_handshake_timeout_is_never_a_proxy_tunnel_error() {
 
 /// A proxy that is not running is attributed to the proxy (#23 item 1).
 ///
-/// This is the case the GUI's own route hint anticipates ("需要 Clash 在
-/// 17890 上运行时才启用"), and the most common failure on that route. Before
+/// This is the case the GUI's own route hint anticipates ("the proxy must run on
+/// 127.0.0.1:3128 before enabling it"), and the most common failure on that route. Before
 /// #23 the client reported a bare TCP error (`Connection refused (os error
 /// 61)`), which names no proxy; `shortError` cut it and `failureCause` filed
 /// it under 「其它」. The error must now be a `Proxy` and its text must name
@@ -209,7 +209,7 @@ async fn a_proxy_that_is_not_running_is_a_proxy_error_naming_the_proxy() {
     let proxy_addr = listener.local_addr().unwrap();
     drop(listener);
 
-    let route = proxy_route(proxy_addr, "127.0.0.1:28444");
+    let route = proxy_route(proxy_addr, "127.0.0.1:28443");
     let cfg = config_for(&route);
     let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
 
@@ -254,7 +254,7 @@ async fn a_proxy_407_is_a_proxy_refusal_naming_both_ends() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     });
 
-    let route = proxy_route(proxy_addr, "127.0.0.1:28444");
+    let route = proxy_route(proxy_addr, "127.0.0.1:28443");
     let cfg = config_for(&route);
     let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
     let error = pool
@@ -266,7 +266,7 @@ async fn a_proxy_407_is_a_proxy_refusal_naming_both_ends() {
     assert!(matches!(error, SessionError::Proxy(_)), "{error:?}");
     assert!(text.contains("407"), "{text}");
     assert!(text.contains("requires authentication"), "{text}");
-    assert!(text.contains("127.0.0.1:28444"), "{text}");
+    assert!(text.contains("127.0.0.1:28443"), "{text}");
     assert!(text.contains(&proxy_addr.to_string()), "{text}");
     assert!(!text.contains("protocol violation"), "{text}");
     server.await.expect("proxy task joins");
@@ -281,7 +281,7 @@ async fn a_proxy_407_is_a_proxy_refusal_naming_both_ends() {
 ///
 /// ```text
 /// protocol violation: invalid transport configuration: proxy URL must start
-/// with http://, socks5:// or socks5h://: 127.0.0.1:17890
+/// with http://, socks5:// or socks5h://: 127.0.0.1:3128
 /// ```
 ///
 /// It is now `SessionError::Proxy`: the `proxy error:` prefix says which
@@ -294,7 +294,7 @@ async fn a_bad_proxy_url_is_a_proxy_error_not_a_protocol_violation() {
     let route = RouteConfig {
         insecure: true,
         server_name: Some("localhost".to_owned()),
-        ..RouteConfig::proxy("proxy-route", "127.0.0.1:28444", "127.0.0.1:17890")
+        ..RouteConfig::proxy("proxy-route", "127.0.0.1:28443", "127.0.0.1:3128")
     };
     let cfg = config_for(&route);
     let pool = RoutePool::with_limits(1, PROXY_TARGET_TIMEOUT);
@@ -340,7 +340,7 @@ async fn proxy_route_carries_a_request_through_a_working_connect_proxy() {
         let (mut client, _peer) = listener.accept().await.unwrap();
         let head = read_head(&mut client).await;
         assert!(
-            head.starts_with("CONNECT tunnel.invalid-test-host:28444 HTTP/1.1\r\n"),
+            head.starts_with("CONNECT tunnel.invalid-test-host:28443 HTTP/1.1\r\n"),
             "unexpected CONNECT: {head:?}"
         );
         let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
@@ -359,7 +359,7 @@ async fn proxy_route_carries_a_request_through_a_working_connect_proxy() {
         server_name: Some("localhost".to_owned()),
         ..RouteConfig::proxy(
             "via-proxy",
-            "tunnel.invalid-test-host:28444",
+            "tunnel.invalid-test-host:28443",
             format!("http://{proxy_addr}"),
         )
     };

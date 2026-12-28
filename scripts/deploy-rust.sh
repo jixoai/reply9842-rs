@@ -1,45 +1,16 @@
 #!/usr/bin/env bash
-# 部署 r9842-server（Rust wire-v3）到生产主机，**与 Go 的 reply9842-server 并行**。
+# Deploy r9842-server (Rust wire-v3) to a host, optionally alongside another
+# reply9842 service. Secrets/addresses come from the environment; nothing here
+# carries a production host, certificate path, or upstream authority.
 #
-# ── 这个脚本为什么不复用 Go 的 deploy.sh ─────────────────────────────────
-# Go 的 scripts/deploy.sh 里有三条踩过事故留下的铁律，本脚本原样保留：
-#
-#  1. **传输不设短 timeout**。2026-11-13 事故：跨境链路慢，用 `timeout 50`
-#     包住了 scp，只传了 2.5MB / 9.9MB 就被杀，随后把半截文件装成 systemd
-#     服务，得到 `Main process exited, code=killed, status=11/SEGV`；而 `file`
-#     仍报告 ELF 完整（因为 ELF header 在前 64 字节）。本地编译本地跑都正常，
-#     极具误导性。所以这里 scp 不包 timeout，慢就等。
-#  2. **传输后必须比对 sha256**，不一致立即中止，绝不部署。
-#  3. **部署后验证服务真的起来了**（`systemctl is-active` + 日志无 SEGV +
-#     端口在监听 + banner 里 `resume` 走到 disk 路径）。
-#
-# 与 Go 脚本的差异，都是并行运行带来的：
-#
-#  * 服务名 `reply9842-rs-server`，与 Go 的 `reply9842-server` 彼此独立；
-#    **本脚本从不 stop/start/restart Go 的 unit**，只读它的状态做前置检查。
-#  * 端口 28444（TCP；不开 QUIC 时 UDP 无监听）。Go 占着 28443。
-#  * 数据目录 `/var/lib/reply9842-rs/{dicts,idem}`，与 Go 的
-#    `/var/lib/rfc9842-reply/` 完全隔离。
-#  * 复用 Go 的证书 `/opt/reply9842/{cert,key}.pem`（只读拷贝到新路径，不改
-#    动 Go 的目录内容）。
-#  * `-idem-dir` 是**必配**：DEPLOY.md 实测，无它时唯一 body 负载下 RSS 到
-#    403.3 MiB 且不收敛；有它 33.0 MiB。脚本在部署后读 banner 的
-#    `resume` 行校验这一点，读不到 disk 路径就判定部署失败。
-#  * 交叉编译用 `cargo zigbuild --target x86_64-unknown-linux-gnu.2.17`：
-#    远程是 CentOS 7 / glibc 2.17，本机没有 x86_64-linux-gnu-gcc，直接
-#    `--target x86_64-unknown-linux-gnu` 会在 cc-rs（zstd-sys）处失败；按
-#    默认 target 编出的二进制在远程会 `GLIBC_2.34 not found`。
-#
-# 用法：
-#   ./scripts/deploy-rust.sh                 # 交叉编译 + 部署到 gaubee-cloud
-#   ./scripts/deploy-rust.sh --build-only    # 只编译 + 打印校验和
-#   ./scripts/deploy-rust.sh --rollback      # 一条命令回滚到上一版（实测过）
-#   ./scripts/deploy-rust.sh --host HOST     # 指定 ssh 别名
-#   SSH_BIND=192.168.1.106 ./scripts/deploy-rust.sh
-#       # 代理 TUN 全局模式会劫持 ssh/scp（kex 阶段断开）；绑到物理网卡即可
+# Usage:
+#   R9842_HOST=deploy-host ./scripts/deploy-rust.sh
+#   R9842_HOST=deploy-host ./scripts/deploy-rust.sh --build-only
+#   R9842_HOST=deploy-host ./scripts/deploy-rust.sh --rollback
+#   SSH_BIND=<local-ip> ./scripts/deploy-rust.sh
 set -euo pipefail
 
-HOST="gaubee-cloud"
+HOST="${R9842_HOST:-deploy-host}"
 BUILD_ONLY=0
 ROLLBACK=0
 while [ $# -gt 0 ]; do
@@ -63,23 +34,32 @@ if [ -n "${SSH_BIND:-}" ]; then
 	echo "（绑定源地址 ${SSH_BIND}）"
 fi
 
-SERVICE=reply9842-rs-server
-GO_SERVICE=reply9842-server
-PORT=28444
-HEALTH_ADDR="127.0.0.1:8081"
-REMOTE_BIN="/opt/reply9842-rs/r9842-server"
-STATE_DIR="/var/lib/reply9842-rs"
-CERT_DIR="/opt/reply9842-rs"
-TARGET=x86_64-unknown-linux-gnu.2.17
+SERVICE="${R9842_SERVICE:-r9842-server}"
+OTHER_SERVICE="${R9842_OTHER_SERVICE:-}"
+OTHER_PORT="${R9842_OTHER_PORT:-28444}"
+PORT="${R9842_PORT:-28443}"
+HEALTH_ADDR="${R9842_HEALTH_ADDR:-127.0.0.1:8081}"
+REMOTE_BIN="${R9842_REMOTE_BIN:-/opt/r9842-server/r9842-server}"
+STATE_DIR="${R9842_STATE_DIR:-/var/lib/r9842-server}"
+CERT_DIR="${R9842_CERT_DIR:-/opt/r9842-server}"
+TARGET="${R9842_TARGET:-x86_64-unknown-linux-gnu.2.17}"
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 
+UPSTREAM="${R9842_UPSTREAM:-http://127.0.0.1:8080}"
+UPHOST="${R9842_UPHOST:-}"
+UPHOST_FLAG=""
+if [ -n "$UPHOST" ]; then
+	UPHOST_FLAG="-uphost $UPHOST"
+fi
+CERT_SOURCE="${R9842_CERT_SOURCE:-$CERT_DIR/cert.pem}"
+KEY_SOURCE="${R9842_KEY_SOURCE:-$CERT_DIR/key.pem}"
 BIN_LOCAL="/tmp/r9842-server-deploy"
 GZ_LOCAL="/tmp/r9842-server-deploy.gz"
 PKG_DIR="/tmp/r9842-server-deploy-pkg"
 
 # ── 回滚分支 ─────────────────────────────────────────────────────────────
 # 只做一件事：把上一次部署保留的 `.prev` 换回 `$REMOTE_BIN`，重启本服务。
-# 不重新编译、不重新传输、不碰 Go、不碰数据目录（字典和幂等区与版本无关，
+# 不重新编译、不重新传输、不影响其它服务、不碰数据目录（字典和幂等区与版本无关，
 # 换回旧二进制后它们仍然有效：spill 的格式标记在两版之间没有变化）。
 #
 # 这条分支是实测过的（2026-12-05：8b9baa6 → e6f66e9 → 8b9baa6 双向切换），
@@ -110,8 +90,10 @@ if [ "$ROLLBACK" = "1" ]; then
 		echo \"   healthz: \$code\"
 		[ \"\$code\" = 200 ] || exit 1
 		echo \"   现在跑的 sha256: \$(sha256sum $REMOTE_BIN | cut -d' ' -f1)\"
-		ss -ltn | grep ':28443 ' >/dev/null || { echo '❌ Go 的 28443 不在监听了' >&2; exit 1; }
-		echo '   ✓ 已回滚，Go 仍在 28443'
+		if [ -n "$OTHER_SERVICE" ]; then
+			ss -ltn | grep ':$OTHER_PORT ' >/dev/null || { echo '❌ 其它服务端口不再监听' >&2; exit 1; }
+		fi
+		echo '   ✓ 已回滚，其它服务仍正常'
 	"
 	echo
 	echo "✅ 回滚完成  service=$SERVICE  port=$PORT"
@@ -150,12 +132,15 @@ GZ_SHA=$(shasum -a 256 "$GZ_LOCAL" 2>/dev/null | cut -d' ' -f1 || sha256sum "$GZ
 GZ_SIZE=$(stat -f%z "$GZ_LOCAL" 2>/dev/null || stat -c%s "$GZ_LOCAL")
 echo "   $GZ_SIZE 字节, sha256: $GZ_SHA"
 
-echo "== 4/8 前置检查（只读：Go 仍在服务、新端口由本服务或无人占用）=="
+echo "== 4/8 前置检查（只读：其它服务状态、新端口由本服务或无人占用）=="
 "$SSH_BIN" "${SSH_OPTS[@]}" "$HOST" "
 	set -eu
-	go_state=\$(systemctl is-active $GO_SERVICE 2>/dev/null || true)
-	if [ \"\$go_state\" != active ]; then
-		echo \"NOTE: $GO_SERVICE 当前是 \$go_state（$SERVICE 照常部署，但它此时不承载流量）\"
+	other_state=none
+	if [ -n "$OTHER_SERVICE" ]; then
+		other_state=\$(systemctl is-active $OTHER_SERVICE 2>/dev/null || true)
+		if [ \"\$other_state\" != active ]; then
+			echo \"NOTE: $OTHER_SERVICE 当前是 \$other_state（$SERVICE 照常部署）\"
+		fi
 	fi
 	if ss -ltn | grep -q ':$PORT '; then
 		# 允许「上一版就是本服务」的重部署：restart 会先停掉它再绑端口。
@@ -178,7 +163,9 @@ echo "== 4/8 前置检查（只读：Go 仍在服务、新端口由本服务或�
 	else
 		echo \"   $PORT 空闲\"
 	fi
-	echo \"   Go $GO_SERVICE: \$go_state\"
+	if [ -n "$OTHER_SERVICE" ]; then
+		echo \"   $OTHER_SERVICE: \$other_state\"
+	fi
 "
 
 echo "== 5/8 打包（二进制 + unit；传输不设短 timeout，慢就等）=="
@@ -187,7 +174,7 @@ mkdir -p "$PKG_DIR"
 cp "$BIN_LOCAL" "$PKG_DIR/r9842-server"
 cat > "$PKG_DIR/$SERVICE.service" <<EOF
 [Unit]
-Description=reply9842 tunnel server (Rust wire-v3, parallel to the Go one)
+Description=reply9842 tunnel server (Rust wire-v3)
 After=network-online.target
 
 [Service]
@@ -196,8 +183,8 @@ ExecStart=$REMOTE_BIN \\
   -listen 0.0.0.0:$PORT \\
   -cert $CERT_DIR/cert.pem \\
   -key $CERT_DIR/key.pem \\
-  -upstream http://127.0.0.1:3425,http://127.0.0.1:3426 \\
-  -uphost magpie.aiweb.xin \\
+  -upstream $UPSTREAM \\
+  $UPHOST_FLAG \\
   -health-addr $HEALTH_ADDR \\
   -dict-dir $STATE_DIR/dicts \\
   -dict-mb 256 \\
@@ -243,9 +230,9 @@ echo "   ✓ 校验通过"
 
 	sudo install -d -m 0755 $CERT_DIR
 	sudo install -d -m 0755 $STATE_DIR $STATE_DIR/dicts $STATE_DIR/idem
-	# 复用 Go 的证书：只读拷贝，Go 的 /opt/reply9842 一个字节都不动
-	sudo install -m 0600 /opt/reply9842/cert.pem $CERT_DIR/cert.pem
-	sudo install -m 0600 /opt/reply9842/key.pem $CERT_DIR/key.pem
+	# Install the configured certificate/key into the new service's own directory.
+	sudo install -m 0600 $CERT_SOURCE $CERT_DIR/cert.pem
+	sudo install -m 0600 $KEY_SOURCE $CERT_DIR/key.pem
 
 	# Keep the previous binary as the rollback target. One slot is enough: a
 	# rollback restores what was serving immediately before this deploy, which
@@ -260,7 +247,7 @@ echo "   ✓ 校验通过"
 
 	sudo systemctl daemon-reload
 	sudo systemctl enable $SERVICE >/dev/null 2>&1 || true
-	# 只重启本服务；Go 的 unit 不在此命令中
+	# Only restart this service; other services are never touched.
 	sudo systemctl restart $SERVICE
 "
 
@@ -306,15 +293,17 @@ sleep 3
 		exit 1
 	fi
 
-	# Go 必须还在：本脚本从不碰它，这里只是把事实写进日志
-	go_state=\$(systemctl is-active $GO_SERVICE 2>&1 || true)
-	echo \"   并行检查: Go $GO_SERVICE = \$go_state\"
-	ss -ltn | grep ':28443 ' >/dev/null || { echo '❌ Go 的 28443 不在监听了' >&2; exit 1; }
+	# An optional co-hosted service must still be running: this script never touches it.
+	if [ -n "$OTHER_SERVICE" ]; then
+		other_state=\$(systemctl is-active $OTHER_SERVICE 2>&1 || true)
+		echo \"   并行检查: $OTHER_SERVICE = \$other_state\"
+		ss -ltn | grep ':$OTHER_PORT ' >/dev/null || { echo \"❌ 其它服务端口 $OTHER_PORT 不在监听了\" >&2; exit 1; }
+	fi
 "
 
 echo "== 8/8 完成 =="
 echo
 echo "✅ 部署完成  service=$SERVICE  port=$PORT  version=$VERSION  binary_sha256=$LOCAL_SHA"
 echo "   健康检查: http://${HEALTH_ADDR}/healthz（仅本机回环，未对外暴露）"
-echo "   数据目录: ${STATE_DIR}（dicts / idem；与 Go 的 /var/lib/rfc9842-reply 隔离）"
-echo "   切回 Go: 客户端指回 28443 即可，Go 的 unit 与数据一个字节都没动。"
+echo "   数据目录: ${STATE_DIR}（dicts / idem）"
+echo "   切回原服务: 客户端指回原服务端口即可。"

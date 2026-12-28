@@ -124,7 +124,7 @@ jobs:
           ```
           EOF
 
-          title="🤖 reply9842-rs $tag (canary, darwin-arm64 + linux-amd64 + windows-amd64 + GUI)"
+          title="🤖 reply9842-rs $tag (darwin-arm64 + linux-amd64 + windows-amd64 + GUI)"
           if gh release view "$tag" >/dev/null 2>&1; then
             # 重跑同一 tag：把 Release 拉回 draft 并刷新标题/说明，避免
             # 上一轮遗留的草稿状态挡住本轮发布。

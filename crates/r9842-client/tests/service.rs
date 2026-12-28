@@ -200,6 +200,29 @@ async fn raw_http(addr: SocketAddr, request: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn service_probe_reports_https_handshake_and_head() {
+    let server = start_service_server().await;
+    let route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::service("https-probe", server.addr.to_string())
+    };
+    let cfg = base_config(vec![route.clone()]);
+    let report = r9842_client::service::probe(&route, &cfg, Duration::from_secs(2))
+        .await
+        .expect("the HTTPS service answers one HEAD request");
+    assert_eq!(report.protocol, "http/1.1");
+    assert_eq!(report.transport, "https");
+    assert_eq!(report.status, 200);
+    assert!(report.rtt_ms < 10_000, "a loopback response head is fast");
+
+    let seen = server.seen.lock().await.clone();
+    assert_eq!(seen.len(), 1, "one probe request reached the service");
+    assert_eq!(seen[0].method, "HEAD");
+    assert_eq!(seen[0].path, "/");
+}
+
+#[tokio::test]
 async fn service_route_forwards_over_https_with_edge_vhost() {
     let server = start_service_server().await;
     let route = RouteConfig {
@@ -214,7 +237,7 @@ async fn service_route_forwards_over_https_with_edge_vhost() {
 
     let response = raw_http(
         handle.local_addr(),
-        "POST /v1/magpie/me?x=1 HTTP/1.1\r\nHost: magpie.aiweb.xin\r\nAuthorization: Bearer token-api-test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/magpie/me?x=1 HTTP/1.1\r\nHost: tunnel.example.com\r\nAuthorization: Bearer example-bearer\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await;
     let text = String::from_utf8_lossy(&response);
@@ -238,7 +261,7 @@ async fn service_route_forwards_over_https_with_edge_vhost() {
     );
     assert_eq!(
         request.authorization.as_deref(),
-        Some("Bearer token-api-test")
+        Some("Bearer example-bearer")
     );
     assert_eq!(request.body, b"{}");
 
@@ -323,7 +346,7 @@ async fn dead_tunnel_primary_falls_back_to_service_route() {
 
 /// Magpie HTTP-level RFC 9842 negotiation headers and body pass through the
 /// service-direct (HTTPS) line unchanged, including duplicates and response
-/// headers (the EdgeOne path to a Magpie upstream).
+/// headers (a CDN edge path to an upstream).
 #[tokio::test]
 async fn service_route_preserves_magpie_negotiation_headers_and_body() {
     let server = start_service_server().await;

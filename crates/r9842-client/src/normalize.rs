@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn strips_hop_by_hop_and_replaces_host() {
         let input = headers(&[
-            ("Host", "magpie.aiweb.xin:28443"),
+            ("Host", "tunnel.example.com:28443"),
             ("Connection", "keep-alive, x-noise"),
             ("Keep-Alive", "timeout=5"),
             ("X-Noise", "1"),
@@ -448,7 +448,7 @@ mod tests {
             ("Upgrade", "h2"),
             ("Content-Type", "application/json"),
         ]);
-        let filtered = filter_headers(&input, "magpie.aiweb.xin:28443");
+        let filtered = filter_headers(&input, "tunnel.example.com:28443");
         let names: Vec<String> = filtered
             .iter()
             .map(|header| header.name.to_ascii_lowercase())
@@ -470,7 +470,7 @@ mod tests {
             );
         }
         assert_eq!(names, vec!["content-type", "host"]);
-        assert_eq!(filtered.get("host"), Some("magpie.aiweb.xin:28443"));
+        assert_eq!(filtered.get("host"), Some("tunnel.example.com:28443"));
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn rejects_absolute_form_and_bad_syntax() {
-        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalizer = Normalizer::new("tunnel.example.com:28443");
         for target in ["http://evil/x", "https://evil/x", "*", "host:443"] {
             let rejected = normalizer
                 .normalize("GET", &Target::parse(target), &Headers::new(), Vec::new())
@@ -519,7 +519,7 @@ mod tests {
         // The real deployment shape: an agent SDK talks to the local proxy but
         // keeps its own `Host`. The client must accept it and overwrite it with
         // the configured authority.
-        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalizer = Normalizer::new("tunnel.example.com:28443");
         let normalized = normalizer
             .normalize(
                 "POST",
@@ -533,7 +533,7 @@ mod tests {
             .expect("a foreign Host must be accepted");
         assert_eq!(
             normalized.headers.get("host"),
-            Some("magpie.aiweb.xin:28443"),
+            Some("tunnel.example.com:28443"),
             "Host must be the configured authority, not the client value"
         );
         assert_eq!(normalized.headers.get_all("host").count(), 1);
@@ -543,7 +543,7 @@ mod tests {
     fn accepts_a_request_without_a_host_header() {
         // HTTP/1.1 requires `Host`, but hyper and some test harnesses can hand
         // us a request without one; the normalizer supplies it.
-        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalizer = Normalizer::new("tunnel.example.com:28443");
         let normalized = normalizer
             .normalize(
                 "POST",
@@ -554,19 +554,19 @@ mod tests {
             .expect("a request without Host must be accepted");
         assert_eq!(
             normalized.headers.get("host"),
-            Some("magpie.aiweb.xin:28443")
+            Some("tunnel.example.com:28443")
         );
     }
 
     #[test]
     fn accepts_normal_request_and_extracts_content_type() {
-        let normalizer = Normalizer::new("magpie.aiweb.xin:28443");
+        let normalizer = Normalizer::new("tunnel.example.com:28443");
         let normalized = normalizer
             .normalize(
                 "POST",
                 &Target::parse("/v1/messages?beta=true"),
                 &headers(&[
-                    ("Host", "magpie.aiweb.xin"),
+                    ("Host", "tunnel.example.com"),
                     ("Content-Type", "application/json"),
                 ]),
                 b"{}".to_vec(),
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(normalized.content_type.as_deref(), Some("application/json"));
         assert_eq!(
             normalized.headers.get("host"),
-            Some("magpie.aiweb.xin:28443")
+            Some("tunnel.example.com:28443")
         );
     }
 
@@ -701,12 +701,12 @@ mod tests {
 
     #[test]
     fn injected_headers_replace_client_values() {
-        let normalizer = Normalizer::new("magpie.aiweb.xin:28443").with_inject_headers(vec![
+        let normalizer = Normalizer::new("tunnel.example.com:28443").with_inject_headers(vec![
             (
                 "Authorization".to_owned(),
-                "Bearer token-api-key".to_owned(),
+                "Bearer example-local-key".to_owned(),
             ),
-            ("x-api-key".to_owned(), "token-api-key".to_owned()),
+            ("x-api-key".to_owned(), "example-local-key".to_owned()),
         ]);
         let normalized = normalizer
             .normalize(
@@ -723,10 +723,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             normalized.headers.get("authorization"),
-            Some("Bearer token-api-key")
+            Some("Bearer example-local-key")
         );
         assert_eq!(normalized.headers.get_all("authorization").count(), 1);
-        assert_eq!(normalized.headers.get("x-api-key"), Some("token-api-key"));
+        assert_eq!(
+            normalized.headers.get("x-api-key"),
+            Some("example-local-key")
+        );
         assert_eq!(
             normalized.headers.get("content-type"),
             Some("application/json")
@@ -734,7 +737,7 @@ mod tests {
         // Debug never prints injected values.
         let debug = format!("{normalizer:?} {normalized:?}");
         assert!(debug.contains("Authorization"));
-        assert!(!debug.contains("Bearer token-api-key"));
-        assert!(!debug.contains("token-api-key"));
+        assert!(!debug.contains("Bearer example-local-key"));
+        assert!(!debug.contains("example-local-key"));
     }
 }

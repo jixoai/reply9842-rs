@@ -878,7 +878,7 @@ async fn connect_bound(
 ///
 /// A **direct** route keeps a plain diagnostic without inventing a proxy: an
 /// `IO` error for a resolver failure, and the transport's own sentence for an
-/// ALPN mismatch. Calling the shipped `Go 28443` route's `No ALPN negotiated`
+/// ALPN mismatch. Calling a legacy route's `No ALPN negotiated`
 /// a *proxy* failure would be the same false attribution #23 is about, in the
 /// other direction.
 ///
@@ -940,7 +940,7 @@ fn transport_error_on(
                 // A resolver failure, an ALPN mismatch or a capability refusal
                 // on a direct route is a fault of this dial: `SessionError::Io`'s
                 // Display is transparent, so the text stays the transport's own
-                // words with no prefix invented. The shipped `Go 28443` route is
+                // words with no prefix invented. A legacy `Go 28443` route is
                 // exactly this case (`No ALPN negotiated`).
                 RouteAttribution::Direct => {
                     SessionError::Io(std::io::Error::other(source.to_string()))
@@ -1037,14 +1037,14 @@ mod tests {
         );
         assert_eq!(direct.hint(), None);
 
-        let message = "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+        let message = "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake \
                        followed (TLS handshake timed out after 5s)";
         let hint = "CONNECT 200 only says the proxy accepted the request; it does not prove the \
                     flow reached the target. Check in this order: (1) dial the same target with \
-                    a direct route; (2) put `IP-CIDR,118.26.39.57/32,DIRECT` ahead of `MATCH`; \
+                    a direct route; (2) put `IP-CIDR,198.51.100.10/32,DIRECT` ahead of `MATCH`; \
                     (3) try another node.";
         let proxied = transport_error(TransportError::ProxyTunnel {
-            target: "118.26.39.57:28444".to_owned(),
+            target: "198.51.100.10:28443".to_owned(),
             phase: "TLS handshake",
             timeout: Some(Duration::from_secs(5)),
             message: message.to_owned(),
@@ -1068,7 +1068,7 @@ mod tests {
         // A `CONNECT`-phase failure is a proxy error, not a session protocol
         // event: nothing the target does has been observed yet.
         let connect = transport_error(TransportError::Proxy {
-            message: "CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 did not complete \
+            message: "CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 did not complete \
                       within 10s"
                 .to_owned(),
             source: None,
@@ -1079,7 +1079,7 @@ mod tests {
         // rule matches, and never claims a protocol violation.
         assert_eq!(
             connect.summary(),
-            "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 did not complete within 10s"
+            "proxy error: CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 did not complete within 10s"
         );
         assert!(!connect.summary().contains("protocol violation"));
     }
@@ -1095,7 +1095,7 @@ mod tests {
     /// The attribution follows the route (#23): the same `Dns`/`Alpn` value on
     /// a proxy route reads `proxy error:` (it is the proxy path that failed),
     /// and on a direct route keeps the transport's own words without inventing
-    /// a proxy. The shipped `Go 28443` route is a **direct** dial whose
+    /// a proxy. A legacy `Go 28443` route is a **direct** dial whose
     /// `No ALPN negotiated` must not be filed as a proxy fault.
     #[test]
     fn dial_faults_and_alpn_mismatches_are_not_protocol_violations() {
@@ -1103,7 +1103,7 @@ mod tests {
 
         let dns = || TransportError::Dns {
             host: "no-such-host.example.invalid".to_owned(),
-            port: 17890,
+            port: 3128,
             source: std::io::Error::from(std::io::ErrorKind::NotFound),
         };
         let unsupported = || TransportError::Unsupported {
@@ -1119,10 +1119,7 @@ mod tests {
         assert!(matches!(proxied, SessionError::Proxy(_)), "{proxied:?}");
         let text = proxied.summary();
         assert!(text.starts_with("proxy error: DNS lookup for "), "{text}");
-        assert!(
-            text.contains("no-such-host.example.invalid:17890"),
-            "{text}"
-        );
+        assert!(text.contains("no-such-host.example.invalid:3128"), "{text}");
         assert!(!text.contains("protocol violation"), "{text}");
 
         // Direct route: a resolver failure is this dial's IO error. It must
@@ -1148,7 +1145,7 @@ mod tests {
             "{direct:?}"
         );
 
-        // The direct route is the shipped `Go 28443` case: the address
+        // The direct route is the legacy direct-route case: the address
         // answered TLS with another protocol.
         let direct = transport_error_on(alpn(), RouteAttribution::Direct);
         assert!(!matches!(direct, SessionError::Proxy(_)), "{direct:?}");
@@ -1178,7 +1175,7 @@ mod tests {
         use r9842_transport::TransportError;
 
         let refused = transport_error(TransportError::Proxy {
-            message: "TCP connect to the proxy 127.0.0.1:17890 failed: Connection refused \
+            message: "TCP connect to the proxy 127.0.0.1:3128 failed: Connection refused \
                       (os error 61) (is the proxy running?)"
                 .to_owned(),
             source: None,
@@ -1186,7 +1183,7 @@ mod tests {
         assert!(matches!(refused, SessionError::Proxy(_)), "{refused:?}");
         let text = refused.summary();
         assert!(text.starts_with("proxy error: "), "{text}");
-        assert!(text.contains("127.0.0.1:17890"), "{text}");
+        assert!(text.contains("127.0.0.1:3128"), "{text}");
         assert!(text.contains("the proxy"), "{text}");
         assert!(text.contains("proxy running"), "{text}");
         assert!(!text.contains("protocol violation"), "{text}");
@@ -1213,7 +1210,7 @@ mod tests {
     /// below (`protocol violation: DNS lookup for …`).
     #[test]
     fn target_dns_failures_are_attributed_by_route_kind_not_as_protocol_violations() {
-        let message = "DNS lookup for no-such-target.example.invalid:28444 failed: \
+        let message = "DNS lookup for no-such-target.example.invalid:28443 failed: \
                        Temporary failure in name resolution";
 
         // Proxy route: the flow that could not be carried is the proxy path's,
@@ -1223,7 +1220,7 @@ mod tests {
         let text = proxied.summary();
         assert!(text.starts_with("proxy error: "), "{text}");
         assert!(
-            text.contains("DNS lookup for no-such-target.example.invalid:28444 failed"),
+            text.contains("DNS lookup for no-such-target.example.invalid:28443 failed"),
             "{text}"
         );
         assert!(!text.contains("protocol violation"), "{text}");
@@ -1236,7 +1233,7 @@ mod tests {
         assert!(!text.contains("protocol violation"), "{text}");
         assert!(!text.contains("proxy"), "no proxy was involved: {text}");
         assert!(
-            text.contains("DNS lookup for no-such-target.example.invalid:28444 failed"),
+            text.contains("DNS lookup for no-such-target.example.invalid:28443 failed"),
             "{text}"
         );
 

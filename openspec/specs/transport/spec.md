@@ -1,7 +1,7 @@
 # transport Specification
 
 ## Purpose
-传输层能力契约：HTTP/HTTPS CONNECT 与 SOCKS5/SOCKS5h 代理拨号（含认证与远端 DNS）、代理线路拒绝 QUIC，以及 Magpie HTTP 级 9842 协商透传（隧道与 service 直连线路）。
+传输层能力契约：HTTP/HTTPS CONNECT 与 SOCKS5/SOCKS5h 代理拨号（含认证与远端 DNS）、代理线路拒绝 QUIC，以及 gateway HTTP 级 9842 协商透传（隧道与 service 直连线路）。
 
 ## Requirements
 
@@ -53,32 +53,32 @@
 
 ### Requirement: 客户端线路配置继承全局拨号参数
 
-CLI `-route` 追加的线路 SHALL 继承全局 `-server-name` 与 `-insecure`（显式按 route 需要），使 `-route 'clash:proxy:<ip>:28444|http://127.0.0.1:17890'` 在 `-server-name` 指定证书域名时不会因 SNI 退化为 IP 而失败；各 route 自己的字段优先。
+CLI `-route` 追加的线路 SHALL 继承全局 `-server-name` 与 `-insecure`（显式按 route 需要），使 `-route 'local-proxy:proxy:<ip>:28443|http://127.0.0.1:3128'` 在 `-server-name` 指定证书域名时不会因 SNI 退化为 IP 而失败；各 route 自己的字段优先。
 
 #### Scenario: 代理线路继承 SNI
-- GIVEN `-server 154.81.12.236:28444 -server-name fde2e.aiweb.xin -route 'clash:proxy:154.81.12.236:28444|http://...'`
+- GIVEN `-server 198.51.100.20:28443 -server-name edge.example.com -route 'local-proxy:proxy:198.51.100.20:28443|http://...'`
 - WHEN 构建配置
-- THEN default 与 clash 两条线路的 SNI 都是 fde2e.aiweb.xin
+- THEN default 与 local-proxy 两条线路的 SNI 都是 edge.example.com
 
-### Requirement: Magpie HTTP 级 9842 协商透传
+### Requirement: gateway HTTP 级 9842 协商透传
 
-隧道与 service 直连路径 SHALL 逐字节透传 Magpie 的 HTTP 级 RFC 9842 字典协商头（`X-Magpie-Keep-Body`、`X-Magpie-Kept-Body`、`Available-Dictionary`、`X-Magpie-Body-Digest`、`X-Magpie-Dictionary-Miss`）、重复头与 `Content-Encoding: dcz`/`zstd` 的 body，不按 zstd/dcz2 解码、不改写 body 或状态码；响应中的 400 + `X-Magpie-Dictionary-Miss` 与多值 `X-Magpie-Kept-Body` 必须原样返回。
+隧道与 service 直连路径 SHALL 逐字节透传 gateway 的 HTTP 级 RFC 9842 字典协商头（`X-Magpie-Keep-Body`、`X-Magpie-Kept-Body`、`Available-Dictionary`、`X-Magpie-Body-Digest`、`X-Magpie-Dictionary-Miss`）、重复头与 `Content-Encoding: dcz`/`zstd` 的 body，不按 zstd/dcz2 解码、不改写 body 或状态码；响应中的 400 + `X-Magpie-Dictionary-Miss` 与多值 `X-Magpie-Kept-Body` 必须原样返回。
 
-#### Scenario: 隧道透传 Magpie 协商
-- GIVEN 客户端发送带 5 个 Magpie 头与伪 dcz body 的请求经隧道服务端
+#### Scenario: 隧道透传 gateway 协商
+- GIVEN 客户端发送带 5 个 gateway 头与伪 dcz body 的请求经隧道服务端
 - WHEN 请求到达上游
 - THEN 上游收到等价头、原样 body 与正确状态；400 miss 与多值响应头原样回到客户端
 
-#### Scenario: service 线路透传 Magpie 协商
-- GIVEN 客户端经 service（HTTPS ALPN http/1.1）线路发送带 Magpie 头/body 的请求
-- WHEN 上游返回 200/400 带 Magpie 响应头
+#### Scenario: service 线路透传 gateway 协商
+- GIVEN 客户端经 service（HTTPS ALPN http/1.1）线路发送带 gateway 头/body 的请求
+- WHEN 上游返回 200/400 带 gateway 响应头
 - THEN 与隧道路径等价地逐字节透传
 
-### Requirement: Magpie HTTP 级客户端协商（可选）
+### Requirement: gateway HTTP 级客户端协商（可选）
 
-当 Rust 客户端以 Magpie 协议上游为直接目标（或经 service 线路到 Magpie）且存在可用字典时，MAY 发起 RFC 9842 HTTP 级字典协商（`Keep-Body`/`Kept-Body`/`Available-Dictionary`/`Body-Digest` + `Content-Encoding: dcz`/`zstd`），并在 400 miss 时重发全量、415 时停止 dcz；实现 MUST 与 Magpie `remote_dict.go` 语义一致（40 字节 dcz 头 = 8 字节 magic + SHA-256(dict)；仅 ≥16 KiB body；同 key/地址作用域）。
+当 Rust 客户端以 gateway 协议上游为直接目标（或经 service 线路到 gateway）且存在可用字典时，MAY 发起 RFC 9842 HTTP 级字典协商（`Keep-Body`/`Kept-Body`/`Available-Dictionary`/`Body-Digest` + `Content-Encoding: dcz`/`zstd`），并在 400 miss 时重发全量、415 时停止 dcz；实现 MUST 与 gateway `remote_dict.go` 语义一致（40 字节 dcz 头 = 8 字节 magic + SHA-256(dict)；仅 ≥16 KiB body；同 key/地址作用域）。
 
 #### Scenario: 客户端协商启用与降级
-- GIVEN 面向 Magpie 上游的线路启用 HTTP 级字典协商
+- GIVEN 面向 gateway 上游的线路启用 HTTP 级字典协商
 - WHEN 首个大 POST 获响应 `X-Magpie-Kept-Body`，后续请求共享足够内容，或上游返回 400 `X-Magpie-Dictionary-Miss`
 - THEN 后续请求以 `Content-Encoding: dcz` + `Available-Dictionary` + `X-Magpie-Body-Digest` 发送缩小后的 body；miss 时自动重发全量且不损坏请求

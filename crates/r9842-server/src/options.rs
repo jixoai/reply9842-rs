@@ -14,7 +14,7 @@ pub const DEFAULT_SERVER_NAME: &str = "r9842-testserver";
 
 /// Total process-memory target this server is designed to fit.
 ///
-/// The Owner's constraint for the production Rust server is **64 MB of process
+/// The maintainer's constraint for the production Rust server is **64 MB of process
 /// memory**, not 64 MB of cache. The constants below derive from that number
 /// rather than from the Go server's flags: the Go server sized its knobs for a
 /// ~90 MB RSS host, and its `-tmp-mb 512` was a ceiling it never approached
@@ -71,7 +71,7 @@ pub const DEFAULT_MAX_CONNS: usize = 32;
 /// Default budget for retained responses: **64 MiB of disk, not of RAM**.
 ///
 /// A retained response is immutable once written, so it is spooled to
-/// `<idem-dir>` and read back with `pread` — the Owner's rule is "持久化后，后续
+/// `<idem-dir>` and read back with `pread` — the maintainer's rule is "持久化后，后续
 /// 就是流式读取而已". This budget therefore bounds **disk**, never process
 /// memory: only the index (key, status, headers, length, path) is resident.
 ///
@@ -171,8 +171,8 @@ pub struct ServerOptions {
     ///
     /// This is the server-side twin of the Go `-uphost`: the deployment dial
     /// addresses are loopback ports of a blue-green pair
-    /// (`127.0.0.1:3425,127.0.0.1:3426`) while the real authority is a
-    /// virtual host (`magpie.aiweb.xin`). Sending the dial address as `Host`
+    /// (`127.0.0.1:8080,127.0.0.1:8081`) while the real authority is a
+    /// virtual host (`tunnel.example.com`). Sending the dial address as `Host`
     /// would make the upstream answer as the wrong vhost.
     ///
     /// It lives in `ServerOptions` rather than `ServerConfig` because
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn replay_is_offered_separately_from_the_compression_group() {
-        // The Owner's requirement: replay is an optional plugin, not a
+        // The maintainer's requirement: replay is an optional plugin, not a
         // hard-wired part of the AI-SSE group. `AI_SSE` must therefore **not**
         // contain it — an operator turning replay off keeps every compression
         // layer, and a client that does not negotiate the bit is unaffected.

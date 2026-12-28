@@ -1,6 +1,6 @@
 //! A non-retained response must be streamed, not accumulated.
 //!
-//! The Owner's constraint is 64 MB of process memory, and the rule behind it is
+//! The maintainer's constraint is 64 MB of process memory, and the rule behind it is
 //! that immutable content is streamed rather than held. A response without
 //! `RESUME_ENABLED` is exactly that case: nothing can ever replay it, so keeping
 //! its whole body resident buys nothing.

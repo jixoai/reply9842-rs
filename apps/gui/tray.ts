@@ -100,7 +100,7 @@ export type TrayFacts = {
 /// The two fields of a record the hour line needs.
 export type TrayRecord = { ok: boolean; upRaw: number; upWire: number; timeMs: number };
 
-/// The saving as a share of the plaintext: `0.919` for the Owner's measured
+/// The saving as a share of the plaintext: `0.919` for the maintainer's measured
 /// pair. `null` when there is no plaintext to compare against (nothing has
 /// been sent, or the counter went backwards).
 ///

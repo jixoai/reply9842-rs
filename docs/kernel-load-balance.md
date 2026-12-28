@@ -5,7 +5,7 @@ This note documents the route-selection algorithm in `r9842-client::route`
 
 ## Goal
 
-Two available lines (for example IP direct + EdgeOne service direct) must both
+Two available lines (for example IP direct + CDN edge service direct) must both
 carry traffic. The line that can move more data gets proportionally more
 requests, anomalies shift traffic away automatically, and the distribution is
 smooth enough to feel deterministic rather than random.

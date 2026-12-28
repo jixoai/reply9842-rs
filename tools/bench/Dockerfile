@@ -6,7 +6,7 @@
 # enough sockets to exhaust the host's ephemeral port range (macOS gives
 # 16384 ports and holds closed ones in TIME_WAIT for 30 s). When that happens
 # *every* new outbound connection on the machine fails, not just the benchmark's
-# — that is how a 10-concurrency run once knocked the owner's AI clients offline.
+# — that is how a 10-concurrency run once knocked local clients offline.
 # Inside a container the port pool, the TIME_WAIT table and the file descriptors
 # are all scoped to the container, so a pathological run harms nothing outside.
 #

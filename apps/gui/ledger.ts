@@ -3,7 +3,7 @@
 /// This file holds the panel's arithmetic and its formatting, and nothing
 /// else — no components, no signals, no native calls. `App.tsx` renders what
 /// these functions return; `ledger.test.ts` asserts them against **real
-/// records** the Owner measured through the Rust chain:
+/// records** the maintainer measured through the Rust chain:
 ///
 /// ```text
 /// 103,883 B → 38,244 B   zstd    0 reused       2.7×
@@ -34,7 +34,7 @@
 /// the same functions, not through a copy.
 
 /// The three observations the screen can total. Every one is request-side
-/// (`up_*`): the tunnel compresses both directions, but the figure the Owner
+/// (`up_*`): the tunnel compresses both directions, but the figure the maintainer
 /// asked for is the upload, and mixing the two would make one number mean two
 /// things.
 export type Totals = {
@@ -299,7 +299,7 @@ export function shortPath(path: string): string {
 /// | `… answered status <n> …` | `代理<n>` | the proxy answered with that status |
 /// | `… uses SOCKS5, which this build does not dial …` | `代理S5` | HTTP `CONNECT` only |
 /// | `… DNS lookup for … failed …` | `代理域名` | a name did not resolve (proxy or target) |
-/// | `TCP connect to the proxy … failed …` | `代理未启` | nothing listened — Clash is off |
+/// | `TCP connect to the proxy … failed …` | `代理未启` | nothing listened — the proxy is off |
 /// | `… did not complete … never answered …` | `代理超时` | accepted, then silent |
 /// | any other `proxy error:` | `代理/<port>` | no cause to state; the code keeps lines apart |
 ///
@@ -320,10 +320,9 @@ export function shortPath(path: string): string {
 ///    invented here.
 ///  * the unknown-cause fallback's **`代理/<port>`**, which keeps two proxy
 ///    lines apart in the row itself without a hover. The code is the proxy
-///    port's first three digits (`代理/178` for `17890`, `代理/789` for
-///    `7890`): a suffix would map those two — the very ports this app uses —
-///    to the same code, and a prefix separates them within the column
-///    (44.4 pt). Any truncation collides for some pair; the kernel's exact
+///    port's first three digits (`代理/180` for `18080`, `代理/789` for
+///    `3128`): a suffix would collide for some pairs, and a prefix separates
+///    them within the column. Any truncation collides for some pair; the kernel's exact
 ///    address, in the accessible text, settles the rest — and that
 ///    imprecision is stated rather than hidden.
 ///
@@ -354,7 +353,7 @@ export function shortError(err: string): string {
     // target's — both are resolved before TLS).
     if (/DNS lookup for /.test(text)) return "代理域名";
     // Nothing listened on the proxy's socket: the most common real-world case
-    // on the shipped `Clash` route (`127.0.0.1:17890`, proxy not started).
+    // on the shipped `代理` route (`127.0.0.1:3128`, proxy not started).
     if (/TCP connect to the proxy .*failed/.test(text)) return "代理未启";
     // Accepted, then silent: the `CONNECT` exchange's own deadline.
     if (/did not complete|never answered/.test(text)) return "代理超时";
@@ -373,9 +372,9 @@ export function shortError(err: string): string {
 /// are the shapes the match is written against:
 ///
 /// ```text
-/// CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 answered status 407 …
-/// TCP connect to the proxy 127.0.0.1:17890 failed: Connection refused …
-/// DNS lookup for the proxy 127.0.0.1:17890 failed: …
+/// CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 answered status 407 …
+/// TCP connect to the proxy 127.0.0.1:3128 failed: Connection refused …
+/// DNS lookup for the proxy 127.0.0.1:3128 failed: …
 /// ```
 function proxyPortOf(text: string): number | null {
   const after = text.match(/\bthrough ([^ ]+)/) ?? text.match(/\bthe proxy ([^ ]+)/);
@@ -390,11 +389,9 @@ function proxyPortOf(text: string): number | null {
 /// fits beside `代理/` with room to spare (44.4 pt measured of the 56 pt
 /// column; four digits would be 51.1 pt and five 57.8 pt, over).
 ///
-/// The **prefix** rather than the suffix is deliberate: the two ports this app
-/// actually meets are `17890` (the shipped `Clash` route) and `7890` (Clash's
-/// mixed port), and a four-digit suffix maps both to `7890` — the same code for
-/// the two lines a reader is trying to tell apart (#23). Leading digits
-/// separate them (`178` vs `789`) while staying inside the column. Ports
+/// The **prefix** rather than the suffix is deliberate: a four-digit suffix
+/// collides for pairs of similar ports; leading digits separate
+/// them while staying inside the column. Ports
 /// shorter than three digits are kept whole (`代理/80`).
 ///
 /// Any truncation collides for *some* pair; three leading digits keep every
@@ -475,7 +472,7 @@ export function formatRate(rate: number | null): string | null {
 /// The share of the plaintext that never entered the tunnel, as
 /// `减少 86%`; `null` when there is no plaintext to compare against.
 ///
-/// A percentage is the caption here, never the headline: the Owner's unit is
+/// A percentage is the caption here, never the headline: the maintainer's unit is
 /// bytes, and a share of an unknown total can look impressive while the
 /// absolute number is trivial.
 export function savedShare(total: Totals): string | null {
@@ -1036,7 +1033,7 @@ export function trafficSummary(
 /// holes, if any.
 ///
 /// `延迟 当前 58 ms / 峰值 180 ms / 均值 96 ms` — the Go wording, with one
-/// addition the Owner asked for: `（毫秒）` after the word 延迟, because the
+/// addition the maintainer asked for: `（毫秒）` after the word 延迟, because the
 /// line shares a card with a byte axis and `58 ms` alone could be read as
 /// bytes by someone scanning quickly.
 export function trafficLatencySummary(buckets: VolumeBucket[], gaps: boolean): string {
@@ -1237,7 +1234,7 @@ export function emptyChartNote(
   if (latest !== null) {
     return `最近 ${windowLabel(windowMs)}没有请求（最近一条在 ${clockOf(latest.timeMs)}）`;
   }
-  return "等待第一个请求经过本地代理";
+  return "等待第一个请求经过本地监听";
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,7 +1665,7 @@ export type TimeTick = {
 /// # Why these three, and why they are clocks
 ///
 /// A reader who sees 30 columns and no labels can only say "the right-hand
-/// ones are recent". The Owner's complaint was exactly that: "图看不出在
+/// ones are recent". The maintainer's complaint was exactly that: "图看不出在
 /// 说什么" — there is a bar, but which two minutes does it cover? The Go
 /// panel's axis said `60 分前 / 30 分前 / 现在`, which is a duration the reader
 /// has to subtract from the clock in their head; printing the actual times
@@ -1774,7 +1771,7 @@ export function emptyTrafficNote(
   if (latest !== null) {
     return "窗口内的请求没有可计的隧道字节（上下行都是 0）";
   }
-  return "等待第一个请求经过本地代理";
+  return "等待第一个请求经过本地监听";
 }
 
 // ---------------------------------------------------------------------------
@@ -1887,7 +1884,7 @@ export function routeMix(
 ///
 /// Structured rather than pre-formatted, so the view can put a colour dot in
 /// front of each without re-splitting a sentence: `label` is the text
-/// (`Rust 28444 100%`), `index` is the dot's palette slot. Formatting a
+/// (`IP 直连 100%`), `index` is the dot's palette slot. Formatting a
 /// number and colouring a dot are two different jobs, and the strip is the
 /// only place that needs both.
 export type RouteMixChip = {
@@ -2039,7 +2036,7 @@ export type ProbeState =
 export function probeLine(state: ProbeState): string {
   switch (state.phase) {
     case "idle":
-      return "建议先测一次再应用";
+      return "";
     case "testing":
       return "正在拨号…";
     case "failed":
@@ -2073,24 +2070,6 @@ export function probeNoteFullText(state: ProbeState): string {
   return state.phase === "failed" ? state.message : probeLine(state);
 }
 
-/// The long explanation behind a failed probe, for the collapsible block
-/// under the one-line note (#22/#23).
-///
-/// `SessionError::ProxyTunnel`'s `Display` is `{message}\n{hint}`: the
-/// observation fits the row, and the hint is the part that says what to check
-/// and in what order. Before this the hint existed only in the row's
-/// accessible description, so a sighted user saw a truncated sentence and
-/// never the one piece of advice that makes a proxy failure actionable.
-///
-/// Returns `""` for a one-paragraph message — a direct dial failure, a
-/// success, or the idle/testing states — so the block is rendered only when
-/// the kernel actually wrote an explanation.
-export function probeHint(state: ProbeState): string {
-  if (state.phase !== "failed") return "";
-  const cut = state.message.search(/\r\n|\r|\n/);
-  return cut === -1 ? "" : state.message.slice(cut).trim();
-}
-
 /// Whether the protocol the peer negotiated is a reply9842 tunnel.
 ///
 /// A TLS handshake that completed with a **different** ALPN is a real
@@ -2103,7 +2082,7 @@ export function probeIsTunnel(state: ProbeState): boolean {
 }
 
 /// The kernel's configuration as one line per route, for the 内核配置 row:
-/// `Rust 28444 → 118.26.39.57:28444 (magpie.aiweb.xin)`.
+/// `IP 直连 → 198.51.100.10:28443 (tunnel.example.com)`.
 ///
 /// A **disabled** route is marked `（停用）` so the line states what the kernel
 /// may dial instead of listing a route it will never select, and no route is
@@ -2137,7 +2116,7 @@ export type ActiveRouteReading = {
 
 /// # What this card may and may not count
 ///
-/// The Owner's ruling (2026-12-09): 「A 算成功，属于是重试之后成功」 —
+/// The maintainer's ruling (2026-12-09): 「A 算成功，属于是重试之后成功」 —
 /// a replay hit is a success (the request eventually got its answer), and a
 /// replay **reject** is not a failure either (the plugin stepped aside and the
 /// request went upstream; its own outcome is counted separately).
@@ -2153,7 +2132,7 @@ export type ActiveRouteReading = {
 ///
 ///  * **成功** — `requestsCompleted`, the kernel's own count of responses that
 ///    fully arrived. Replay hits are already inside it and are counted as the
-///    success they are, per the Owner's framing. Since
+///    success they are, per the maintainer's framing. Since
 ///    `ResponseEncoding::Replay` landed the client *can* also recognise them:
 ///    the replayed head declares it, `pipeline.rs` records it as `"replay"`,
 ///    and `healthTotals` counts those over the ring. That is a refinement on
@@ -2322,7 +2301,7 @@ export function failureCause(err: string): FailureCause {
     text.includes("route pool is closed") ||
     text.includes("tls") ||
     // An ALPN mismatch is a completed TLS handshake that negotiated another
-    // protocol (the shipped `Go 28443` route's `No ALPN negotiated`): the
+    // protocol (a legacy route's `No ALPN negotiated`): the
     // address answers, but not this tunnel. A transport fact, not a
     // configuration field — and before #23 it fell through to 其它, which is
     // exactly the bucket this rule exists to keep empty (#23).
@@ -2470,7 +2449,7 @@ export function classifiedFailures(totals: HealthTotals): number {
 /// states say their own scope:
 ///
 /// ```text
-/// 还没有请求   →  等第一个请求经过本地代理        (nothing to judge)
+/// 还没有请求   →  等第一个请求经过本地监听        (nothing to judge)
 /// 失败 0       →  全部到达                        (healthy, no cause to list)
 /// 全部可归类   →  连接 3 · 配置 1                  (the ring holds every failure)
 /// 部分可归类   →  连接 3 · 配置 1（其余 9 次更早）  (the rest fell out of the ring)
@@ -2482,7 +2461,7 @@ export function classifiedFailures(totals: HealthTotals): number {
 /// would make the healthy case read like a category with no entries.
 export function healthCausesLine(totals: HealthTotals): string {
   if (totals.started === 0 && totals.ok === 0 && totals.failed === 0) {
-    return "等第一个请求经过本地代理";
+    return "等第一个请求经过本地监听";
   }
   if (totals.failed === 0) return "全部到达";
   const classified = classifiedFailures(totals);
@@ -2504,7 +2483,7 @@ export function healthCausesLine(totals: HealthTotals): string {
 
 /// The tooltip's fine detail, one string per line.
 ///
-/// The Owner asked for coarse buckets on the card and fine detail under the
+/// The maintainer asked for coarse buckets on the card and fine detail under the
 /// pointer, so everything this side can say at a finer grain is here and
 /// nowhere else. What it can say — and, importantly, what it cannot:
 ///

@@ -1,6 +1,6 @@
 //! Opening a populated dictionary must not read its bodies.
 //!
-//! The idle footprint of the server is part of its contract: the Owner's target
+//! The idle footprint of the server is part of its contract: the maintainer's target
 //! is 64 MB of process memory, and a dictionary is **on-disk** content whose
 //! only in-memory part is an index. `Dictionary::open` used to `fs::read` every
 //! body just to learn a length that `metadata()` had already returned, so

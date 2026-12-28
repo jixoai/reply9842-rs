@@ -838,9 +838,9 @@ pub(crate) fn dns_target_error(
 /// each is wrapped as [`TransportError::Proxy`] carrying the proxy's own
 /// `host:port` — the target never enters this function.
 ///
-/// Before #23 a refused proxy (`Clash` not running on `127.0.0.1:17890`) came
+/// Before #23 a refused proxy (local proxy not running on `127.0.0.1:3128`) came
 /// back as a bare [`TransportError::Connect`], which the client mapped to
-/// `SessionError::Io`. Its text read `TCP connect to 127.0.0.1:17890 failed:
+/// `SessionError::Io`. Its text read `TCP connect to 127.0.0.1:3128 failed:
 /// connection refused` — no mention of a proxy, so the GUI's failure buckets
 /// filed the most common real-world failure (the proxy is not started) under
 /// 「其它」. Wrapping it keeps the proxy attribution that the rest of this
@@ -1029,13 +1029,13 @@ mod tests {
     #[test]
     fn a_proxy_dns_failure_is_a_proxy_error_naming_the_proxy() {
         let source = std::io::Error::other("Temporary failure in name resolution");
-        let error = dns_proxy_error("no-such-proxy-host.example.invalid:17890", source);
+        let error = dns_proxy_error("no-such-proxy-host.example.invalid:3128", source);
 
         let TransportError::Proxy { message, .. } = &error else {
             panic!("an unresolvable proxy is a proxy fault, got {error:?}");
         };
         assert!(
-            message.contains("no-such-proxy-host.example.invalid:17890"),
+            message.contains("no-such-proxy-host.example.invalid:3128"),
             "the message must name the proxy: {message}"
         );
         assert!(message.contains("DNS lookup"), "{message}");
@@ -1060,7 +1060,7 @@ mod tests {
     fn a_target_dns_failure_on_a_proxy_route_names_both_ends() {
         let source = std::io::Error::other("Temporary failure in name resolution");
         let error = dns_target_error(
-            "127.0.0.1:17890",
+            "127.0.0.1:3128",
             "no-such-target.example.invalid:443",
             source,
         );
@@ -1073,7 +1073,7 @@ mod tests {
             "the message must name the target: {message}"
         );
         assert!(
-            message.contains("127.0.0.1:17890"),
+            message.contains("127.0.0.1:3128"),
             "the message must name the proxy: {message}"
         );
         assert!(message.contains("DNS lookup"), "{message}");

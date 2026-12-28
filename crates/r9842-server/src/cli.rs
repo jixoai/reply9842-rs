@@ -19,7 +19,7 @@ use r9842_wire::Feature;
 /// This is a **on-disk** budget. `Dictionary` keeps only an index
 /// (`BaseId → (size, path)`, roughly 100 B per entry) in memory and reads each
 /// base off disk per request, so 256 MB here costs no measurable RSS. It is
-/// deliberately not counted against [`crate::MEMORY_BUDGET_BYTES`]: the owner's
+/// deliberately not counted against [`crate::MEMORY_BUDGET_BYTES`]: the design
 /// rule is that immutable content persists and streams, and a dictionary base
 /// is exactly that.
 pub const DEFAULT_DICT_MB: u64 = 256;
@@ -62,7 +62,7 @@ pub struct Options {
     ///
     /// `None` keeps the previous behaviour: the first base's authority is sent.
     /// A deployment that forwards to loopback ports (blue-green
-    /// `127.0.0.1:3425,127.0.0.1:3426`) sets this to the upstream's virtual
+    /// `127.0.0.1:8080,127.0.0.1:8081`) sets this to the upstream's virtual
     /// host, which is what the Go server's `-uphost` does.
     pub uphost: Option<String>,
     /// Directory holding the dictionary bodies.
@@ -88,7 +88,7 @@ pub struct Options {
     pub quic: bool,
     /// Disable the idempotent-replay plugin.
     ///
-    /// Replay is on by default (the Owner's requirement) and this is the one
+    /// Replay is on by default (the maintainer's requirement) and this is the one
     /// way to turn it off without giving up any compression layer. The server
     /// then stops offering `IDEMPOTENT_REPLAY`, so a client negotiating the
     /// full AI-SSE set simply does not get it — no traffic changes shape and
@@ -167,7 +167,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let dict_dir = flags
         .remove("dict-dir")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/reply9842/dicts"));
+        .unwrap_or_else(|| PathBuf::from("/var/lib/r9842-server/dicts"));
     let dict_mb = match flags.remove("dict-mb") {
         Some(value) => value
             .parse::<u64>()
@@ -254,7 +254,9 @@ fn usage() -> String {
     out.push_str("  -uphost HOST     Host header override, decoupled from the dial address\n");
     out.push_str("                   (default: the first base's authority)\n");
     out.push_str("  -health-addr ADDR  health-check listener; GET /healthz (default off)\n");
-    out.push_str("  -dict-dir DIR    dictionary bodies root (default /var/lib/reply9842/dicts)\n");
+    out.push_str(
+        "  -dict-dir DIR    dictionary bodies root (default /var/lib/r9842-server/dicts)\n",
+    );
     out.push_str("  -dict-mb N       dictionary budget in MB, on disk (default 256)\n");
     out.push_str("  -max-conns N     concurrent connection cap (default 32)\n");
     out.push_str("  -log PATH        per-request JSONL log (default off)\n");
@@ -606,8 +608,8 @@ mod tests {
     /// `-uphost` sets the override, and an empty value means "unset".
     #[test]
     fn uphost_is_parsed_and_empty_means_no_override() {
-        let options = parse(&required_args(&["-uphost", "magpie.aiweb.xin"])).expect("uphost");
-        assert_eq!(options.uphost.as_deref(), Some("magpie.aiweb.xin"));
+        let options = parse(&required_args(&["-uphost", "tunnel.example.com"])).expect("uphost");
+        assert_eq!(options.uphost.as_deref(), Some("tunnel.example.com"));
 
         // A deploy script that expands an unset variable must not produce
         // `Host: `.

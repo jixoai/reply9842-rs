@@ -19,16 +19,12 @@ const DEFAULT_HISTORY_SUBDIR: &str = ".r9842-rs/history";
 /// Default listener address.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:18899";
 
-/// Default tunnel server authority: the public Rust canary.
-///
-/// Kept in one place so the parser defaults and [`help`] cannot drift.
-pub const DEFAULT_SERVER: &str = "118.26.39.57:28444";
+/// Default tunnel server authority. Kept in one place so the parser defaults
+/// and [`help`] cannot drift.
+pub const DEFAULT_SERVER: &str = "tunnel.example.invalid:28443";
 
 /// TLS SNI presented to [`DEFAULT_SERVER`].
-///
-/// The canary is dialled by IP, so the host part of the authority cannot be
-/// used as SNI. Its Let's Encrypt certificate is issued for this name.
-pub const DEFAULT_SERVER_NAME: &str = "magpie.aiweb.xin";
+pub const DEFAULT_SERVER_NAME: &str = "tunnel.example.invalid";
 
 /// Default history budget in MiB.
 pub const DEFAULT_HISTORY_MB: u64 = 64;
@@ -52,7 +48,7 @@ r9842 - reply9842 streaming tunnel client
 Usage:
   r9842 [flags]
 
-  With no flags, r9842 connects to the public canary server {DEFAULT_SERVER}
+  With no flags, r9842 connects to {DEFAULT_SERVER}
   (TLS SNI {DEFAULT_SERVER_NAME}) and listens on {DEFAULT_LISTEN}.
 
 Flags:
@@ -63,7 +59,7 @@ Flags:
   -insecure[=BOOL]     disable TLS certificate verification (default false)
   -transport KIND      auto | tcp | quic (default tcp)
   -local-addr IP       bind outbound source address for direct routes
-                       (e.g. 192.168.1.106; leave empty to let the kernel pick).
+                       (e.g. 192.0.2.10; leave empty to let the kernel pick).
                        For proxy TUN global mode, which hijacks the route to the
                        tunnel server and cuts the TLS handshake mid-way.
   -history-dir DIR     delta base history directory (default ~/.r9842-rs/history)
@@ -114,7 +110,7 @@ pub struct Args {
     pub insecure: bool,
     /// Transport for the single route.
     pub transport: TransportKind,
-    /// Outbound source address for direct routes (`192.168.1.106`).
+    /// Outbound source address for direct routes (`192.0.2.10`).
     ///
     /// The client-level default, matching Go's `-local-addr`. The CLI builds
     /// exactly one route, and it leaves the route's own
@@ -688,10 +684,10 @@ mod tests {
         assert_eq!(args.history_dir.file_name(), Some(OsStr::new("history")));
     }
 
-    /// No flags is the public canary invocation: the authority is the default
+    /// No flags uses the default authority:
     /// server and the SNI is its certificate name, not the IP.
     #[test]
-    fn no_flags_select_the_canary_and_its_certificate_name() {
+    fn no_flags_select_the_default_authority_and_its_certificate_name() {
         let args = run_args(&[]);
         assert_eq!(args.server, DEFAULT_SERVER);
         assert_eq!(args.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
@@ -707,7 +703,7 @@ mod tests {
 
     /// `Args::default()` is the same invocation as an empty command line.
     #[test]
-    fn default_args_are_the_canary_invocation() {
+    fn default_args_use_the_default_authority() {
         let args = Args::default();
         assert_eq!(args.server, DEFAULT_SERVER);
         assert_eq!(args.server_name.as_deref(), Some(DEFAULT_SERVER_NAME));
@@ -768,8 +764,8 @@ mod tests {
         assert_eq!(default_server_name("tunnel.example.com:28443"), None);
         assert_eq!(default_server_name(""), None);
         // Exact match: an authority that merely looks similar is not the
-        // canary and must fall back to host-derived SNI.
-        assert_eq!(default_server_name("118.26.39.57:28444 "), None);
+        // default and must fall back to host-derived SNI.
+        assert_eq!(default_server_name("198.51.100.10:28443 "), None);
     }
 
     #[test]
@@ -777,8 +773,8 @@ mod tests {
         let text = help();
         assert!(text.contains(&format!("(default {DEFAULT_SERVER})")));
         assert!(text.contains(DEFAULT_SERVER_NAME));
-        assert!(text.contains("public canary server"));
         assert!(text.contains("With no flags"));
+        assert!(text.contains(DEFAULT_SERVER));
         assert!(text.contains("127.0.0.1:18899"));
     }
 
@@ -1013,21 +1009,19 @@ mod tests {
             "-server",
             "tunnel.example.com:28443",
             "-local-addr",
-            "192.168.1.106",
+            "192.0.2.10",
         ]);
         let config = args
             .config()
             .normalize()
             .expect("a valid local addr normalizes");
-        assert_eq!(config.local_addr.as_deref(), Some("192.168.1.106"));
+        assert_eq!(config.local_addr.as_deref(), Some("192.0.2.10"));
         let route = config.routes.first().expect("one route");
         match &route.target {
             RouteTarget::Direct { local_addr } => {
                 assert_eq!(
                     *local_addr,
-                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                        192, 168, 1, 106
-                    )))
+                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)))
                 );
             }
             RouteTarget::Proxy { .. } | RouteTarget::Service { .. } => {
@@ -1078,31 +1072,32 @@ mod route_flag_tests {
 
     #[test]
     fn service_route_flag_builds_service_fallback() {
-        let parsed = RouteSpec::parse("service-direct:service:magpie.aiweb.xin:443").unwrap();
+        let parsed = RouteSpec::parse("service-direct:service:tunnel.example.com:443").unwrap();
         assert_eq!(parsed.id, "service-direct");
         assert_eq!(parsed.kind, "service");
-        assert_eq!(parsed.server, "magpie.aiweb.xin:443");
+        assert_eq!(parsed.server, "tunnel.example.com:443");
         let route = parsed.to_route();
         assert!(matches!(route.target, RouteTarget::Service { .. }));
-        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+        assert_eq!(route.service_authority(), "tunnel.example.com");
     }
 
     #[test]
     fn proxy_route_flag_uses_pipe_for_proxy_url() {
         let parsed =
-            RouteSpec::parse("clash:proxy:154.81.12.236:28444|http://127.0.0.1:17890").unwrap();
-        assert_eq!(parsed.proxy.as_deref(), Some("http://127.0.0.1:17890"));
-        assert_eq!(parsed.server, "154.81.12.236:28444");
+            RouteSpec::parse("local-proxy:proxy:198.51.100.20:28443|http://127.0.0.1:3128")
+                .unwrap();
+        assert_eq!(parsed.proxy.as_deref(), Some("http://127.0.0.1:3128"));
+        assert_eq!(parsed.server, "198.51.100.20:28443");
         assert!(matches!(
             parsed.to_route().target,
             RouteTarget::Proxy { .. }
         ));
-        assert!(RouteSpec::parse("clash:proxy:154.81.12.236:28444").is_err());
+        assert!(RouteSpec::parse("local-proxy:proxy:198.51.100.20:28443").is_err());
     }
 
     #[test]
     fn unknown_route_kind_is_rejected() {
-        let err = RouteSpec::parse("edge:edge:magpie.aiweb.xin:443").unwrap_err();
+        let err = RouteSpec::parse("edge:edge:tunnel.example.com:443").unwrap_err();
         assert!(
             err.message()
                 .contains("expected direct, proxy, relay or service")
@@ -1114,12 +1109,12 @@ mod route_flag_tests {
         let Parsed::Run(args) = parse(
             [
                 "-server",
-                "154.81.12.236:28444",
+                "198.51.100.20:28443",
                 "-server-name",
-                "fde2e.aiweb.xin",
+                "edge.example.com",
                 "-insecure",
                 "-route",
-                "clash:proxy:154.81.12.236:28444|http://127.0.0.1:17890",
+                "local-proxy:proxy:198.51.100.20:28443|http://127.0.0.1:3128",
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -1131,7 +1126,7 @@ mod route_flag_tests {
         assert_eq!(config.routes.len(), 2);
         assert_eq!(
             config.routes[1].server_name.as_deref(),
-            Some("fde2e.aiweb.xin")
+            Some("edge.example.com")
         );
         assert!(config.routes[1].insecure);
         assert!(matches!(config.routes[1].target, RouteTarget::Proxy { .. }));
@@ -1142,11 +1137,11 @@ mod route_flag_tests {
         let Parsed::Run(args) = parse(
             [
                 "-server",
-                "154.81.12.236:28444",
+                "198.51.100.20:28443",
                 "-server-name",
-                "magpie.aiweb.xin",
+                "tunnel.example.com",
                 "-route",
-                "service-direct:service:magpie.aiweb.xin:443",
+                "service-direct:service:tunnel.example.com:443",
             ]
             .iter()
             .map(|s| s.to_string()),

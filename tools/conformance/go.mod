@@ -14,7 +14,7 @@ go 1.27.3
 
 require github.com/jixoai/reply9842 v0.0.0
 
-replace github.com/jixoai/reply9842 => /Users/kzf/dev/GitHub/reply9842
+replace github.com/jixoai/reply9842 => ../../reply9842
 
 require (
 	github.com/klauspost/compress v1.20.4 // indirect

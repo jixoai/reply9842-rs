@@ -1,7 +1,7 @@
-# Kernel: proxy transport, dual-route failover, and Magpie HTTP-level 9842
+# Kernel: proxy transport, dual-route failover, and HTTP-level 9842
 
 This note documents three kernel behaviours fixed in the 2026-12-23 change
-`fix-kernel-proxy-failover-magpie` and how they relate to the Magpie gateway.
+`fix-kernel-proxy-failover-magpie` and how they relate to the gateway.
 
 ## 1. Proxy routes (`r9842-transport::proxy`)
 
@@ -47,10 +47,11 @@ dial budget, so the real dial error surfaces instead of a generic pool
 timeout; rebinding a pool compares the full `RouteConfig` plus head timeout,
 not only id/server.
 
-## 3. Magpie's HTTP-level 9842 (`remote_dict.go`)
+## 3. Gateway HTTP-level 9842
 
-Magpie's "9842" is **not** the reply9842 wire-v3 tunnel protocol. It is HTTP
-level RFC 9842 Dictionary-Compressed Zstandard between two Magpie instances:
+The gateway's "9842" is **not** the reply9842 wire-v3 tunnel protocol. It is
+HTTP-level RFC 9842 Dictionary-Compressed Zstandard between two gateway
+instances:
 
 - request: `User-Agent: magpie/<version>`, `X-Magpie-Keep-Body: dcz`, and for
   a dictionary-compressed body `Content-Encoding: dcz`,
@@ -62,38 +63,38 @@ level RFC 9842 Dictionary-Compressed Zstandard between two Magpie instances:
   dict ID`.
 
 The Rust kernel does not originate this negotiation (the Go client does not
-either). When a local Magpie is configured as a Remote Magpie pointing at the
-Token API's local listener, the local Magpie produces these headers and the
+either). When a gateway instance is configured to point at the upstream
+service's local listener, it produces these headers and the
 `dcz` body. The kernel preserves the headers (including duplicate lines),
 query string, status code, and `Content-Encoding: dcz` body byte for byte over
-both the wire-v3 tunnel and the service-direct HTTPS/EdgeOne line. Wire-v3
+both the wire-v3 tunnel and the service-direct HTTPS/CDN edge line. Wire-v3
 `dcz2` is a separate tunnel-internal encoding and is not interchangeable with
-Magpie's HTTP-level `dcz`; it may be used on the tunnel leg without corrupting
+gateway's HTTP-level `dcz`; it may be used on the tunnel leg without corrupting
 the opaque HTTP body, including the client's dcz2 baseline path and downlink
 zstd.
 
 ### Live verification (2026-12-23)
 
-A Go probe using `klauspost/compress` spoke Magpie's protocol to
-`https://fde2e.aiweb.xin` (EdgeOne) and to the same destination through a
+A Go probe using `klauspost/compress` tested the gateway protocol against
+`https://edge.example.com` (CDN edge) and to the same destination through a
 running Rust kernel service route:
 
 1. `POST` an 26,800-byte body with `User-Agent: magpie/0.0.1` and
    `X-Magpie-Keep-Body: dcz` → HTTP 404, `X-Magpie-Kept-Body` equal to
    `:base64(sha256(body)):`, `EO-LOG-UUID` present.
-2. `POST` the same body altered in its first bytes, encoded as Magpie `dcz`
+2. `POST` the same body altered in its first bytes, encoded as gateway `dcz`
    against the kept body (134 bytes on the wire), with `Content-Encoding: dcz`,
    `Available-Dictionary` and `X-Magpie-Body-Digest` → HTTP 404 with no
    `X-Magpie-Dictionary-Miss` and the digest of the new plaintext echoed in
    `X-Magpie-Kept-Body`.
-3. The same two requests through `r9842 -route edge:service:fde2e.aiweb.xin:443|`
+3. The same two requests through `r9842 -route edge:service:edge.example.com:443|`
    produced the same responses and headers; the kernel log shows
    `route=edge`, `transport=https`, `request_encoding=identity`, `up_raw=134`
    for the compressed request, proving the body was forwarded unchanged.
 
-This means Magpie↔Magpie dictionary compression works over the EdgeOne service
-line whenever the local Magpie uses the Token API kernel as its Remote Magpie.
-It requires the Magpie upstream to receive `User-Agent: magpie/...`; the
+This means Gateway↔gateway dictionary compression works over the CDN edge service
+line whenever the local gateway uses this kernel as its Remote gateway.
+It requires the gateway upstream to receive `User-Agent: magpie/...`; the
 kernel does not rewrite a client's `User-Agent`.
 
 ### Tests in the repository
@@ -103,10 +104,10 @@ kernel does not rewrite a client's `User-Agent`.
 - `crates/r9842-client/tests/proxy.rs`: proxy route carries a request end to
   end through a CONNECT proxy; target host is resolved by the proxy.
 - `crates/r9842-client/tests/service.rs`: service line HTTPS forwarding,
-  primary→service failover with no redial while cooling down, Magpie headers
+  primary→service failover with no redial while cooling down, gateway headers
   and body passthrough, and 400 + `X-Magpie-Dictionary-Miss` passthrough.
 - `crates/r9842-server/tests/magpie_passthrough.rs`: real client → real
-  `r9842-server` → fake upstream: 5 Magpie headers, duplicate headers,
+  `r9842-server` → fake upstream: 5 gateway headers, duplicate headers,
   `dcz` body byte-identical, 400 miss and multi-value response headers,
   two similar `dcz` bodies through the client's zstd/dcz2 delta path, and a
   large `Content-Encoding: dcz` response through downlink zstd.

@@ -87,27 +87,25 @@ const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One route, as `App.tsx` configures it.
 ///
-/// `kind` follows the Go GUI's three kinds: `direct` dials the server, `relay`
-/// dials another server (the same direct path; the kind is shown, not acted
-/// on), `proxy` dials through an HTTP `CONNECT` proxy named by `proxy`.
-/// `server` is always the remote authority; for a proxy route the proxy
-/// itself is `proxy`, not `server`.
+/// `kind` is `direct` (reply9842 tunnel, including IP direct), `proxy`
+/// (reply9842 tunnel through an HTTP/SOCKS proxy named by `proxy`), `relay`
+/// (the same direct tunnel path; kept as a label for imported configs), or
+/// `service` (plain HTTPS/ALPN `http/1.1` to the endpoint). `server` is always
+/// the remote authority; for a proxy route the proxy itself is `proxy`, not
+/// `server`.
 #[derive(Debug, Clone, JsObject)]
 pub struct RouteSpec {
     /// Stable, user-visible id; the counter key the panel reads back.
     id: String,
-    /// `direct`, `proxy` or `relay`.
+    /// `direct`, `proxy`, `relay` or `service`.
     kind: String,
     /// Server `host:port` this route dials.
     server: String,
     /// TLS SNI (and certificate name) to present, when it differs from
-    /// `server`'s host. The shipped deployment needs exactly this:
-    /// `server` is `118.26.39.57:28444` but the certificate is issued to
-    /// `magpie.aiweb.xin`, and the kernel's default SNI would be the IP
-    /// (which the certificate does not cover). Empty or absent means "the host
-    /// part of `server`", the kernel's own default.
+    /// `server`'s host. Empty or absent means "the host part of `server`",
+    /// the kernel's own default.
     server_name: Option<String>,
-    /// Proxy URL (`http://127.0.0.1:17890`); a proxy route without one will
+    /// Proxy URL (`http://127.0.0.1:3128`); a proxy route without one will
     /// fail to dial, and that failure is counted.
     proxy: Option<String>,
     /// Skip certificate verification; absent means verify. Only a
@@ -167,7 +165,7 @@ impl RouteSpec {
     ///
     /// A message here has to answer two questions: *which* field is wrong, and
     /// *what a correct value looks like*. 「不能为空」 alone leaves a first-time
-    /// user with the same question they had before the press (the Owner's
+    /// user with the same question they had before the press (the maintainer's
     /// 「中级程序员要能自己基于直觉或错误信息实现配置」), so every message names the
     /// field, the mistake, and an example — and the kernel's own parse errors
     /// are re-worded into the same shape rather than passed through with
@@ -176,10 +174,10 @@ impl RouteSpec {
     fn checked_route(&self) -> Result<RouteConfig, String> {
         let route = self.to_route().ok_or_else(|| {
             if self.id.is_empty() {
-                "线路名称不能为空：填一个在统计里认得出的名字，如「Rust 28444」".to_owned()
+                "线路名称不能为空：填一个在统计里认得出的名字，如「IP 直连」".to_owned()
             } else {
                 format!(
-                    "「{}」的服务器地址不能为空：填服务器地址，host:port 格式，如 118.26.39.57:28444",
+                    "「{}」的服务器地址不能为空：填服务器地址，host:port 格式，如 198.51.100.10:28443",
                     self.id
                 )
             }
@@ -197,7 +195,7 @@ impl RouteSpec {
         // the sentence can say what to remove.
         if self.server.contains("://") {
             return Err(format!(
-                "「{}」的服务器地址不能带协议头：去掉 http:// 之类，只写 host:port，如 118.26.39.57:28444",
+                "「{}」的服务器地址不能带协议头：去掉 http:// 之类，只写 host:port，如 198.51.100.10:28443",
                 self.id
             ));
         }
@@ -214,7 +212,7 @@ impl RouteSpec {
             if proxy.is_empty() {
                 return Err(format!(
                     "「{}」是代理线路，代理地址不能为空：填本机代理的完整 URL，\
-                     如 http://127.0.0.1:17890",
+                     如 http://127.0.0.1:3128",
                     self.id
                 ));
             }
@@ -234,17 +232,17 @@ impl RouteSpec {
 fn explain_target(server: &str) -> String {
     let trimmed = server.trim();
     if trimmed.is_empty() {
-        return "它是空的。填 host:port，如 118.26.39.57:28444".to_owned();
+        return "它是空的。填 host:port，如 198.51.100.10:28443".to_owned();
     }
     if !trimmed.contains(':') {
         return format!(
-            "{server:?} 少了端口。写成 host:port，如 118.26.39.57:28444（只写主机名时内核按 28443，\
+            "{server:?} 少了端口。写成 host:port，如 198.51.100.10:28443（只写主机名时内核按 28443，\
              但显式写端口更清楚）"
         );
     }
     if let Some((_, port)) = trimmed.rsplit_once(':') {
         if port.is_empty() {
-            return format!("{server:?} 的冒号后面没有端口。写成 host:port，如 118.26.39.57:28444");
+            return format!("{server:?} 的冒号后面没有端口。写成 host:port，如 198.51.100.10:28443");
         }
         if port.parse::<u16>().is_err() {
             return format!(
@@ -255,7 +253,7 @@ fn explain_target(server: &str) -> String {
             return format!("{server:?} 的端口是 0，但 0 表示「随便挑一个」，拨号没有意义");
         }
     }
-    format!("{server:?} 不是 host:port：前缀不能带协议（去掉 http:// 之类），如 118.26.39.57:28444")
+    format!("{server:?} 不是 host:port：前缀不能带协议（去掉 http:// 之类），如 198.51.100.10:28443")
 }
 
 /// What is wrong with a proxy URL, or `None` when the parser would accept it.
@@ -267,7 +265,7 @@ fn explain_target(server: &str) -> String {
 fn explain_proxy(proxy: &str) -> Option<String> {
     let Some((scheme, rest)) = proxy.split_once("://") else {
         return Some(format!(
-            "{proxy:?} 少了协议头：写成 http:// 、https:// 、socks5:// 或 socks5h:// 开头，如 http://127.0.0.1:17890"
+            "{proxy:?} 少了协议头：写成 http:// 、https:// 、socks5:// 或 socks5h:// 开头，如 http://127.0.0.1:3128"
         ));
     };
     if !matches!(
@@ -279,18 +277,18 @@ fn explain_proxy(proxy: &str) -> Option<String> {
         ));
     }
     if rest.is_empty() {
-        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:17890"));
+        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:3128"));
     }
     if rest.matches('@').count() > 1 {
         return Some("代理 URL 里用户名/密码中的 @ 要写成 %40，只保留一个 @".to_owned());
     }
     let hostpart = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
     if hostpart.is_empty() {
-        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:17890"));
+        return Some(format!("{proxy:?} 没有 host:port，如 http://127.0.0.1:3128"));
     }
     if hostpart.contains('/') || hostpart.contains('?') || hostpart.contains('#') {
         return Some(format!(
-            "{proxy:?} 带了路径/查询：只写协议 + host:port，如 http://127.0.0.1:17890"
+            "{proxy:?} 带了路径/查询：只写协议 + host:port，如 http://127.0.0.1:3128"
         ));
     }
     if let Some((user, _)) = rest.split_once('@').map(|(u, _)| (u, ())) {
@@ -312,6 +310,8 @@ fn explain_proxy(proxy: &str) -> Option<String> {
 pub struct RouteReading {
     /// Stable, user-visible id; the counter key the panel reads back.
     id: String,
+    /// `direct`, `proxy`, `relay` or `service`.
+    kind: String,
     /// Server `host:port` this route dials.
     server: String,
     /// TLS SNI the kernel presents (the route's own, or its default).
@@ -611,8 +611,8 @@ impl Accumulator {
         match event {
             Event::Started { route, .. } => {
                 state.started = state.started.saturating_add(1);
-                state.routes.entry(route.clone()).or_default().carried =
-                    state.routes[route].carried.saturating_add(1);
+                let row = state.routes.entry(route.clone()).or_default();
+                row.carried = row.carried.saturating_add(1);
             }
             Event::RouteChanged { from, to, .. } => {
                 // The kernel emits this when a *new* attempt begins on another
@@ -757,7 +757,7 @@ static LAST_POLICY: Mutex<Option<Weak<RoutePolicy>>> = Mutex::new(None);
 /// **The same objects the kernel runs with**, not a copy of the app's intent:
 /// `apply` replaces this slot with the validated routes it handed the next
 /// `spawn`, so a test asserts what *reached* the kernel. That is the assertion
-/// the Owner's complaint needs — 「看着能输入但实际不生效」 is exactly the
+/// the maintainer's complaint needs — 「看着能输入但实际不生效」 is exactly the
 /// difference between this slot and the panel's text.
 static LAST_ROUTES: Mutex<Option<Vec<RouteConfig>>> = Mutex::new(None);
 static FAKE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -779,6 +779,10 @@ fn route_rows(routes: &[RouteConfig]) -> Vec<nsh_core::JsonValue> {
             nsh_core::JsonValue::Object(
                 [
                     ("id", nsh_core::JsonValue::String(route.id.clone())),
+                    (
+                        "kind",
+                        nsh_core::JsonValue::String(route.target.kind_str().to_owned()),
+                    ),
                     ("server", nsh_core::JsonValue::String(route.server.clone())),
                     (
                         "sni",
@@ -1177,6 +1181,7 @@ impl Listener {
             .iter()
             .map(|route| RouteReading {
                 id: route.id.clone(),
+                kind: route.target.kind_str().to_owned(),
                 server: route.server.clone(),
                 server_name: route.server_name.clone(),
                 proxy: match &route.target {
@@ -1789,7 +1794,7 @@ impl Listener {
     ///
     /// If the port is still taken it falls back to `:0`, and the panel says so
     /// (`port_fallback`): a second instance of this app is a real case (the
-    /// Owner's `.app` is already running while a new build starts, and the
+    /// maintainer's `.app` is already running while a new build starts, and the
     /// headless tests open two apps at once), and a second instance that
     /// refused to start would be a worse answer than one that listens
     /// somewhere and says where. The fallback is never silent, because the one
@@ -1851,7 +1856,7 @@ impl Listener {
             // The delta layer on, which is what this panel exists to show.
             //
             // Without it every request is `identity` — delta defaults to
-            // `Toggle::Off` — and the figure the Owner asked for ("how many
+            // `Toggle::Off` — and the figure the maintainer asked for ("how many
             // bytes did the tunnel save") would be structurally impossible to
             // produce: a panel that can only ever show `identity` is a panel
             // about a passthrough socket. `dcz2` needs a history directory to
@@ -1862,7 +1867,7 @@ impl Listener {
             // screen does not headline, and leaving it on would make the
             // response half of a row differ for no gain the panel shows.
             //
-            // Replay is on, which is the Owner's requirement ("可选功能，在设置
+            // Replay is on, which is the maintainer's requirement ("可选功能，在设置
             // 默认开启"). It is a plugin whose per-request flag is set only
             // when the *server* offers the bit back, so a deployment without it
             // costs nothing and never rejects the request.
@@ -2045,6 +2050,18 @@ fn run_probe(cfg: r9842_client::Config, dial_budget: Duration) -> Result<ProbeRe
         .build()
         .map_err(|error| format!("无法建立探测用的运行时：{error}"))?;
     let result = runtime.block_on(async move {
+        if matches!(route.target, r9842_client::RouteTarget::Service { .. }) {
+            let probe = r9842_client::service::probe(&route, &cfg, dial_budget)
+                .await
+                .map_err(|error| format!("HTTPS 握手到 {} 失败：{error}", route.server))?;
+            return Ok(ProbeReport {
+                protocol: probe.protocol,
+                handshake_ms: probe.handshake_ms,
+                rtt_ms: probe.rtt_ms,
+                transport: probe.transport,
+                dcz2: false,
+            });
+        }
         let pool = r9842_client::tunnel::RoutePool::with_limits(1, dial_budget);
         let start = Instant::now();
         let mut leased = pool
@@ -2105,7 +2122,7 @@ mod tests {
         }
     }
 
-    /// The Owner's three measured requests through the Rust chain
+    /// The maintainer's three measured requests through the Rust chain
     /// (2026-12-06): the numbers the panel's headline has to reproduce.
     ///
     /// `raw`, `wire`, `encoding`, `reused` — as the kernel's own `Record`
@@ -2311,7 +2328,7 @@ mod tests {
         let stats = Accumulator::new(&[
             "默认线路".to_owned(),
             "直达443".to_owned(),
-            "Clash".to_owned(),
+            "代理".to_owned(),
         ]);
         stats.emit(&Event::Completed {
             record: record("直达443", 16, 4096),
@@ -2323,8 +2340,8 @@ mod tests {
         // The other two rows stay at their real reading: zero.
         assert_eq!(stats.state().routes["默认线路"].completed, 0);
         assert_eq!(stats.state().routes["默认线路"].down_raw, 0);
-        assert_eq!(stats.state().routes["Clash"].completed, 0);
-        assert_eq!(stats.state().routes["Clash"].failed, 0);
+        assert_eq!(stats.state().routes["代理"].completed, 0);
+        assert_eq!(stats.state().routes["代理"].failed, 0);
         // And nothing fell into a synthesized route.
         assert!(!stats.state().routes.contains_key("default"));
     }
@@ -2387,14 +2404,14 @@ mod tests {
             Some(vec![
                 spec("默认线路", "127.0.0.1:1", "direct"),
                 spec("直达443", "127.0.0.1:2", "direct"),
-                spec("Clash", "127.0.0.1:3", "proxy"),
+                spec("代理", "127.0.0.1:3", "proxy"),
             ]),
             None,
         );
         assert!(listener.running());
         assert_eq!(
             listener.route_ids(),
-            vec!["默认线路", "直达443", "Clash"],
+            vec!["默认线路", "直达443", "代理"],
             "the kernel must know three routes, not a synthesized `default`"
         );
         // Before any request: a real zero for 承载, no rate to print.
@@ -2417,7 +2434,7 @@ mod tests {
         assert_eq!(listener.requests_failed(), 1);
         assert_eq!(listener.route_carried("直达443".to_owned()), 1);
         assert_eq!(listener.route_carried("默认线路".to_owned()), 0);
-        assert_eq!(listener.route_carried("Clash".to_owned()), 0);
+        assert_eq!(listener.route_carried("代理".to_owned()), 0);
         assert_eq!(listener.route_failed("直达443".to_owned()), 1);
         assert_eq!(listener.route_failed("默认线路".to_owned()), 0);
         // A row that tried and failed is 0%, not "unknown".
@@ -2434,11 +2451,11 @@ mod tests {
     fn a_proxy_route_without_a_proxy_is_still_a_configured_route() {
         // It will fail to dial, and that failure is a counted attempt —
         // `spawn` must still start, because dialing is lazy.
-        let mut clash = spec("Clash", "127.0.0.1:3", "proxy");
-        clash.proxy = None;
-        let listener = Listener::new(Some(vec![clash]), None);
+        let mut proxy_route = spec("代理", "127.0.0.1:3", "proxy");
+        proxy_route.proxy = None;
+        let listener = Listener::new(Some(vec![proxy_route]), None);
         assert!(listener.running(), "{:?}", listener.error());
-        assert_eq!(listener.route_ids(), vec!["Clash"]);
+        assert_eq!(listener.route_ids(), vec!["代理"]);
         listener.stop();
     }
 
@@ -2448,25 +2465,25 @@ mod tests {
     ///
     /// This is the regression the acceptance run exposed: with only
     /// `server`/`proxy`/`enabled` passed, the kernel defaulted the SNI to the
-    /// host part of `server` (`118.26.39.57`), which the server's certificate
+    /// host part of `server` (`198.51.100.10`), which the server's certificate
     /// does not cover, so every attempt failed with `tls handshake eof`
     /// downstream as a 502. The spec's `server_name`/`insecure` must reach
     /// `RouteConfig`, or the panel can configure a route it cannot dial.
     #[test]
     fn a_spec_s_server_name_and_insecure_reach_the_kernel_route() {
-        let mut shipped = spec("Rust 28444", "118.26.39.57:28444", "direct");
-        shipped.server_name = Some("magpie.aiweb.xin".to_owned());
+        let mut shipped = spec("IP 直连", "198.51.100.10:28443", "direct");
+        shipped.server_name = Some("tunnel.example.com".to_owned());
         shipped.insecure = Some(true);
         let route = shipped.to_route().expect("a valid spec");
-        assert_eq!(route.server, "118.26.39.57:28444");
+        assert_eq!(route.server, "198.51.100.10:28443");
         assert_eq!(
             route.server_name.as_deref(),
-            Some("magpie.aiweb.xin"),
+            Some("tunnel.example.com"),
             "the SNI must be the certificate's name, not the IP"
         );
         assert!(route.insecure, "the spec's verification switch must reach the kernel");
         // And the kernel's own view agrees: `sni()` prefers `server_name`.
-        assert_eq!(route.sni().unwrap(), "magpie.aiweb.xin");
+        assert_eq!(route.sni().unwrap(), "tunnel.example.com");
     }
 
     /// Absent fields keep the kernel defaults rather than becoming `""`/`true`.
@@ -2572,7 +2589,7 @@ mod tests {
         listener.stats.emit(&Event::Failed {
             record: Record {
                 route: "x".to_owned(),
-                err: "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+                err: "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake \
                       followed (TLS handshake timed out after 5s)"
                     .to_owned(),
                 err_hint: "CONNECT 200 only says the proxy accepted the request; it does not \
@@ -2583,7 +2600,7 @@ mod tests {
             },
         });
         let short = listener.last_failure();
-        assert!(short.starts_with("x: proxy CONNECT to 118.26.39.57:28444"), "{short}");
+        assert!(short.starts_with("x: proxy CONNECT to 198.51.100.10:28443"), "{short}");
         assert!(
             !short.contains("Check in this order"),
             "the row's line must not carry the long paragraph: {short}"
@@ -2634,10 +2651,10 @@ mod tests {
 
     // -----------------------------------------------------------------
     // The configuration is writable: apply really changes what the kernel
-    // is configured with, which is the defect the Owner reported.
+    // is configured with, which is the defect the maintainer reported.
     // -----------------------------------------------------------------
 
-    /// The Owner's complaint in one test: 「设置页面没对啊，我改不了设置」.
+    /// The maintainer's complaint in one test: 「设置页面没对啊，我改不了设置」.
     ///
     /// An edit that reaches `apply` must be the configuration the kernel
     /// **runs**, and the readback must be the edited values — not the app's
@@ -2646,19 +2663,19 @@ mod tests {
     /// `proxy` and `enabled` independently.
     #[test]
     fn an_apply_changes_the_configuration_the_kernel_runs_with() {
-        let listener = Listener::new(Some(vec![spec("Rust 28444", "127.0.0.1:1", "direct")]), None);
+        let listener = Listener::new(Some(vec![spec("IP 直连", "127.0.0.1:1", "direct")]), None);
         assert!(listener.running(), "{:?}", listener.error());
 
         let edited = vec![
             RouteSpec {
-                server_name: Some("magpie.aiweb.xin".to_owned()),
-                server: "118.26.39.57:28444".to_owned(),
-                ..spec("Rust 28444", "118.26.39.57:28444", "direct")
+                server_name: Some("tunnel.example.com".to_owned()),
+                server: "198.51.100.10:28443".to_owned(),
+                ..spec("IP 直连", "198.51.100.10:28443", "direct")
             },
             RouteSpec {
-                proxy: Some("http://127.0.0.1:17890".to_owned()),
+                proxy: Some("http://127.0.0.1:3128".to_owned()),
                 enabled: Some(false),
-                ..spec("Clash", "118.26.39.57:28444", "proxy")
+                ..spec("代理", "198.51.100.10:28443", "proxy")
             },
         ];
         let outcome = listener
@@ -2670,15 +2687,15 @@ mod tests {
 
         let active = listener.active_routes();
         assert_eq!(active.len(), 2, "the new list, not the old one");
-        assert_eq!(active[0].id, "Rust 28444");
-        assert_eq!(active[0].server, "118.26.39.57:28444", "the edited server is what the kernel holds");
-        assert_eq!(active[0].server_name.as_deref(), Some("magpie.aiweb.xin"));
+        assert_eq!(active[0].id, "IP 直连");
+        assert_eq!(active[0].server, "198.51.100.10:28443", "the edited server is what the kernel holds");
+        assert_eq!(active[0].server_name.as_deref(), Some("tunnel.example.com"));
         assert!(active[0].enabled);
-        assert_eq!(active[1].id, "Clash");
-        assert_eq!(active[1].proxy.as_deref(), Some("http://127.0.0.1:17890"));
+        assert_eq!(active[1].id, "代理");
+        assert_eq!(active[1].proxy.as_deref(), Some("http://127.0.0.1:3128"));
         assert!(!active[1].enabled, "the switch reaches the kernel too");
         // And the ids are what the panel reads back for its rows and counters.
-        assert_eq!(listener.route_ids(), vec!["Rust 28444", "Clash"]);
+        assert_eq!(listener.route_ids(), vec!["IP 直连", "代理"]);
         // The port survived the restart: a fixed address that moved on every
         // apply would be a new address for every client pointing at it.
         assert!(listener.port() > 0);
@@ -2858,14 +2875,14 @@ mod tests {
     /// Starts the repository's own wire-v3 test server on a free loopback
     /// port, with its accept loop running on the runtime's workers.
     ///
-    /// The certificate covers `localhost` **and** `magpie.aiweb.xin`, which
+    /// The certificate covers `localhost` **and** `tunnel.example.com`, which
     /// lets a test present the SNI the product's route uses; the client skips
     /// verification (`insecure`), because the test certificate is self-signed.
     fn start_test_server() -> LiveServer {
         use r9842_testserver::{ServerOptions, TestServer};
         let cert = rcgen::generate_simple_self_signed(vec![
             "localhost".to_owned(),
-            "magpie.aiweb.xin".to_owned(),
+            "tunnel.example.com".to_owned(),
         ])
         .expect("a self-signed certificate");
         let cert_pem = cert.cert.pem();
@@ -2900,7 +2917,7 @@ mod tests {
 
     /// A probe against a **disabled** route still dials it.
     ///
-    /// The Owner's report: 「连接测试不应该要求一定启用」 — a route switched off
+    /// The maintainer's report: 「连接测试不应该要求一定启用」 — a route switched off
     /// still has to be testable, because "is this edit right?" is a question
     /// about a draft, not about whether the route takes part in selection.
     /// Before this, `run_probe` handed `normalize` a one-route config with
@@ -2914,7 +2931,7 @@ mod tests {
         let server = start_test_server();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
         let mut tunnel = spec("停用的隧道", &format!("{}", server.addr), "direct");
-        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
+        tunnel.server_name = Some("tunnel.example.com".to_owned());
         tunnel.insecure = Some(true);
         tunnel.enabled = Some(false);
         let report = listener
@@ -2944,8 +2961,8 @@ mod tests {
     fn a_probe_reports_a_real_handshake_and_round_trip() {
         let server = start_test_server();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
-        let mut tunnel = spec("Rust 28444", &format!("{}", server.addr), "direct");
-        tunnel.server_name = Some("magpie.aiweb.xin".to_owned());
+        let mut tunnel = spec("IP 直连", &format!("{}", server.addr), "direct");
+        tunnel.server_name = Some("tunnel.example.com".to_owned());
         tunnel.insecure = Some(true);
         let report = listener
             .probe_blocking(tunnel)
@@ -2974,7 +2991,7 @@ mod tests {
     fn a_probe_s_promise_resolves_with_the_report() {
         let server = start_test_server();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), None);
-        let mut tunnel = spec("Rust 28444", &format!("{}", server.addr), "direct");
+        let mut tunnel = spec("IP 直连", &format!("{}", server.addr), "direct");
         tunnel.insecure = Some(true);
         let receiver = listener.probe_channel(tunnel).expect("a valid spec");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3017,7 +3034,7 @@ mod tests {
     /// The probe refuses an invalid spec before it dials anything, and every
     /// refusal says what to type rather than only what is wrong.
     ///
-    /// The Owner's bar: 「中级程序员要能自己基于直觉或错误信息实现配置」. A
+    /// The maintainer's bar: 「中级程序员要能自己基于直觉或错误信息实现配置」. A
     /// message that says 「不能为空」 leaves the reader where they were; the
     /// assertions below pin the **fix** in the sentence (an example value, a
     /// format), not just the field's name.
@@ -3032,14 +3049,14 @@ mod tests {
         // … and the shape to type, with a value: an error a mid-level reader
         // can act on without knowing the config file's grammar.
         assert!(error.contains("host:port"), "{error}");
-        assert!(error.contains("118.26.39.57:28444"), "{error}");
+        assert!(error.contains("198.51.100.10:28443"), "{error}");
 
         let error = listener
             .probe(spec("", "127.0.0.1:1", "direct"))
             .err()
             .expect("an empty id is not dialable");
         assert!(error.contains("名称"), "{error}");
-        assert!(error.contains("如「Rust 28444」"), "{error}");
+        assert!(error.contains("如「IP 直连」"), "{error}");
 
         // A server with no port, or one with a scheme on it: both say what to
         // write instead of passing the kernel's `server must be host:port`.
@@ -3049,7 +3066,7 @@ mod tests {
         assert!(no_port.is_none(), "a host-only authority is still parseable");
 
         let scheme = listener
-            .probe(spec("b", "http://118.26.39.57:28444", "direct"))
+            .probe(spec("b", "http://198.51.100.10:28443", "direct"))
             .err()
             .expect("a URL is not an authority");
         assert!(scheme.contains("去掉 http://"), "{scheme}");
@@ -3062,14 +3079,14 @@ mod tests {
 
         // A proxy route: the empty case names the URL's shape, and a value
         // without a scheme is refused with the schemes that work.
-        let mut proxy = spec("Clash", "118.26.39.57:28444", "proxy");
+        let mut proxy = spec("代理", "198.51.100.10:28443", "proxy");
         proxy.proxy = Some(String::new());
         let error = listener.probe(proxy).err().expect("a proxy without one");
         assert!(error.contains("代理地址"), "{error}");
-        assert!(error.contains("http://127.0.0.1:17890"), "{error}");
+        assert!(error.contains("http://127.0.0.1:3128"), "{error}");
 
-        let mut bare = spec("Clash", "118.26.39.57:28444", "proxy");
-        bare.proxy = Some("127.0.0.1:17890".to_owned());
+        let mut bare = spec("代理", "198.51.100.10:28443", "proxy");
+        bare.proxy = Some("127.0.0.1:3128".to_owned());
         let error = listener.probe(bare).err().expect("a proxy without a scheme");
         assert!(error.contains("少了协议头"), "{error}");
         assert!(error.contains("http://"), "{error}");
@@ -3079,14 +3096,14 @@ mod tests {
             "https://proxy.example:8443",
             "socks5://127.0.0.1:1080",
             "socks5h://user:pass@127.0.0.1:1080",
-            "http://user:p%40ss@127.0.0.1:17890",
+            "http://user:p%40ss@127.0.0.1:3128",
         ] {
             assert!(explain_proxy(accepted).is_none(), "{accepted} should be accepted");
         }
         for rejected in [
             "ftp://proxy.example:21",
-            "http://:pass@127.0.0.1:17890",
-            "http://a@b@127.0.0.1:17890",
+            "http://:pass@127.0.0.1:3128",
+            "http://a@b@127.0.0.1:3128",
             "socks5://127.0.0.1:1080/path",
         ] {
             assert!(explain_proxy(rejected).is_some(), "{rejected} should be rejected");

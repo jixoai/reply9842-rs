@@ -400,7 +400,7 @@ impl IdemStore {
     /// caller's `Bytes` handles are shared rather than copied into one
     /// contiguous `Vec`. For a `RESUME` retention of an 8 MiB response this
     /// removes a second 8 MiB allocation on the pump task at exactly the moment
-    /// the response ended — the peak the Owner's "immutable content belongs on
+    /// the response ended — the peak the maintainer's "immutable content belongs on
     /// disk, streamed" rule is about.
     ///
     /// Concatenating first would also be correct; streaming is chosen because

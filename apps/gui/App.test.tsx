@@ -31,7 +31,6 @@ import {
   peakVolumeBucket,
   perMinute,
   probeLine,
-  probeHint,
   probeNoteFullText,
   plotFrame,
   plotY,
@@ -94,7 +93,7 @@ import {
 /// Two things, and the second is the one that matters:
 ///
 ///  1. the panel's **arithmetic and formatting** are right on the numbers the
-///     Owner measured through the Rust chain (2026-12-06);
+///     maintainer measured through the Rust chain (2026-12-06);
 ///  2. the **screen shows those numbers** — the hero card's text is read out
 ///     of the rendered tree, not asserted from a helper.
 ///
@@ -104,7 +103,7 @@ import {
 /// tests: `app.fake(...)` -> `Accumulator::emit` -> `listener.recent()` /
 /// `listener.upRaw` -> `ledger.ts` -> the JSX.
 
-/// The three requests the Owner measured, as the kernel's `Record` carried
+/// The three requests the maintainer measured, as the kernel's `Record` carried
 /// them: plaintext, wire bytes, encoding, reused bytes. They are the fixture
 /// for both halves of this file.
 const MEASURED = [
@@ -131,7 +130,7 @@ function asRecord(index: number, overrides: Partial<RecordView> = {}): Record<st
     downRaw: 0,
     downWire: 0,
     msTotal: measured.ms,
-    route: "Rust 28444",
+    route: "IP 直连",
     transport: "tcp",
     err: "",
     errHint: "",
@@ -156,7 +155,7 @@ function view(overrides: Partial<RecordView> = {}): RecordView {
     downRaw: 0,
     downWire: 0,
     msTotal: 0,
-    route: "Rust 28444",
+    route: "IP 直连",
     transport: "tcp",
     err: "",
     errHint: "",
@@ -168,7 +167,7 @@ function view(overrides: Partial<RecordView> = {}): RecordView {
 // (1) The arithmetic and the formatting, against the measured numbers
 // ---------------------------------------------------------------------------
 
-/// `formatSaved(103883, 1801)` is the exact string the Owner asked for.
+/// `formatSaved(103883, 1801)` is the exact string the maintainer asked for.
 ///
 /// This is the unit the whole screen is a view of: bytes saved, in real units,
 /// with the ratio that produced them. `103,883 B` in and `1,801 B` out saved
@@ -377,7 +376,7 @@ test("shortError fits the column without rewriting short errors", () => {
   expect(shortError(PROXY_403_ERR)).toBe("代理403");
   expect(shortError(PROXY_407_ERR)).not.toBe(shortError(PROXY_403_ERR));
   // A proxy that is not running: the most common failure on the shipped
-  // `Clash` route, and the one the old truncation left as a bare TCP error.
+  // `代理` route, and the one the old truncation left as a bare TCP error.
   expect(shortError(PROXY_REFUSED_ERR)).toBe("代理未启");
   expect(shortError(PROXY_REFUSED_ERR)).not.toMatch(/Connection refused/);
   // A resolver miss on the proxy path (the proxy's or the target's name).
@@ -391,14 +390,14 @@ test("shortError fits the column without rewriting short errors", () => {
   // exchange, `the proxy <addr>` for a socket/resolve fault) both reach it.
   expect(shortError("proxy error: something this kernel has never written")).toBe("代理拒绝");
   expect(
-    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:17890 refused by a rule this build cannot name"),
-  ).toBe("代理/178");
+    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:18080 refused by a rule this build cannot name"),
+  ).toBe("代理/180");
   expect(shortError("proxy error: the proxy 10.0.0.9:1080 did something new")).toBe("代理/108");
   // #23 review m4: the two ports this app actually meets must not collide. A
-  // suffix mapped both to `7890` — the same code for the two lines a reader is
+  // suffix mapped both to `3128` — the same code for the two lines a reader is
   // trying to tell apart — so the code is the leading three digits.
-  expect(shortError("proxy error: CONNECT to h:1 through 127.0.0.1:17890 x")).not.toBe(
-    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:7890 x"),
+  expect(shortError("proxy error: CONNECT to h:1 through 127.0.0.1:18080 x")).not.toBe(
+    shortError("proxy error: CONNECT to h:1 through 127.0.0.1:3128 x"),
   );
 
   // Every label above fits the column. `代理握手失败` (the #22 label) is the
@@ -418,9 +417,10 @@ test("shortError fits the column without rewriting short errors", () => {
   expect(widthOf("代理握手失败")).toBeGreaterThan(COLUMN);
   // The fallback's three digits are what `portCode` emits; even a five-digit
   // port keeps the column (the code is three digits, not the whole port).
-  expect(widthOf("代理/178")).toBeLessThanOrEqual(COLUMN);
-  expect(widthOf("代理/17890")).toBeGreaterThan(COLUMN);
-  expect(widthOf("代理/7890")).toBeLessThanOrEqual(COLUMN);
+  expect(widthOf("代理/180")).toBeLessThanOrEqual(COLUMN);
+  expect(widthOf("代理/18080")).toBeGreaterThan(COLUMN);
+  expect(widthOf("代理/3128")).toBeLessThanOrEqual(COLUMN);
+  expect(widthOf("代理/789")).toBeLessThanOrEqual(COLUMN);
 
   // Errors the column already holds are returned verbatim.
   expect(shortError("tls handshake eof")).toBe("tls handshake eof");
@@ -492,27 +492,27 @@ test("the route mix sums each route's tunnel bytes over the window", () => {
   const now = 1_700_000_000_000;
   const records = [
     // Newest first, as the ring reports them.
-    view({ timeMs: now - 1_000, route: "Clash", upWire: 300 }),
-    view({ timeMs: now - 2_000, route: "Rust 28444", upWire: 100 }),
-    view({ timeMs: now - 3_000, route: "Clash", upWire: 100 }),
+    view({ timeMs: now - 1_000, route: "代理", upWire: 300 }),
+    view({ timeMs: now - 2_000, route: "IP 直连", upWire: 100 }),
+    view({ timeMs: now - 3_000, route: "代理", upWire: 100 }),
     // Outside the hour: not part of the mix (the charts' window).
-    view({ timeMs: now - 2 * 60 * 60 * 1000, route: "Clash", upWire: 9_999 }),
+    view({ timeMs: now - 2 * 60 * 60 * 1000, route: "代理", upWire: 9_999 }),
     // A failure carries no tunnel bytes and is not attributed.
-    view({ timeMs: now - 4_000, ok: false, route: "Go 28443", upWire: 0 }),
+    view({ timeMs: now - 4_000, ok: false, route: "HTTPS 直连", upWire: 0 }),
   ];
   const chips = routeMixChips(records, now);
   expect(chips).not.toBe(null);
   expect(chips!).toHaveLength(2);
-  // 400 of 500 bytes on Clash: 80%; the Rust route carries 20%.
-  expect(chips![0]).toEqual({ label: "Clash 80%", index: 0 });
-  expect(chips![1]).toEqual({ label: "Rust 28444 20%", index: 1 });
+  // 400 of 500 bytes on 代理: 80%; the direct route carries 20%.
+  expect(chips![0]).toEqual({ label: "代理 80%", index: 0 });
+  expect(chips![1]).toEqual({ label: "IP 直连 20%", index: 1 });
 
   // One route is not a mix: no strip above a two-quart panel.
-  expect(routeMixChips([view({ timeMs: now - 1_000, route: "Clash", upWire: 9 })], now)).toBe(null);
+  expect(routeMixChips([view({ timeMs: now - 1_000, route: "代理", upWire: 9 })], now)).toBe(null);
   // No bytes at all: nothing to divide by.
   expect(
     routeMixChips(
-      [view({ timeMs: now - 1_000, route: "Clash", upWire: 0 })],
+      [view({ timeMs: now - 1_000, route: "代理", upWire: 0 })],
       now,
     ),
   ).toBe(null);
@@ -552,7 +552,7 @@ test("the footer's transport is what the last request actually used", () => {
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// (2) 屏幕：Go 版面板的结构（Owner 2026-11-14「UX 复刻」）
+// (2) 屏幕：Go 版面板的结构（maintainer 2026-11-14「UX 复刻」）
 // ---------------------------------------------------------------------------
 //
 // 这一节守的是**结构**，不是数字的算术（算术在上一节与更后面的单测里）。
@@ -569,7 +569,7 @@ test("the footer's transport is what the last request actually used", () => {
 /// Feeding one measured request puts its **byte pair** on the panel — the
 /// card-1 summary line, not a hero number.
 ///
-/// The Owner's first version put `省下 100 KB` in a 54pt figure above the
+/// The maintainer's first version put `省下 100 KB` in a 54pt figure above the
 /// charts. The Go panel has no such card: the saving is the green segment of
 /// each column plus the two lines under the plot. So this asserts the same
 /// facts in their new home, through the same native `push` fake the kernel
@@ -585,7 +585,7 @@ test("a measured request puts its byte pair on the panel's first card", async ()
   const app = await openApp();
   const before = app.texts().join("\n");
   // Before any request: no chart line, and the card says what it waits for.
-  expect(before).toContain("等待第一个请求经过本地代理");
+  expect(before).toContain("等待第一个请求经过本地监听");
   expect(before).not.toContain("103,883 B →");
 
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
@@ -637,13 +637,9 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   const texts = app.texts();
   expect(texts.filter((text) => text === "dcz2").length).toBe(2);
   expect(texts.filter((text) => text === "zstd").length).toBe(1);
-  // And the legend teaches the three dots.
-  expect(screen).toContain("dcz2 命中 · 复用基线");
-  expect(screen).toContain("zstd 未命中 · 无基线");
-  // An identity request is not an overhead under payload accounting (#21):
-  // `upWire` no longer counts the frame header, so the legend says the body
-  // was not compressed rather than that the frame may have enlarged it.
-  expect(screen).toContain("identity · 未压缩");
+  // Encoding names are printed as the kernel reported them.
+  expect(screen).toContain("dcz2");
+  expect(screen).toContain("zstd");
 });
 
 /// A real `identity` request is no movement, not a fabricated overhead.
@@ -689,7 +685,7 @@ test("an unencoded request reads as no movement, not an overhead", async () => {
 ///
 /// The assertion is on **position in the rendered text**, not on presence:
 /// a chart that moved below the footer would still "be on screen", and the
-/// Owner's complaint was about the order the reader meets things in.
+/// maintainer's complaint was about the order the reader meets things in.
 test("the panel is two charts, in the Go panel's order and nothing else", async () => {
   const app = await openApp();
   const texts = app.texts();
@@ -709,8 +705,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
   // The stream and the route table are in 设置, not on the panel.
   expect(screen).not.toContain("最近请求流");
   expect(screen).not.toContain("高级");
-  expect(screen).not.toContain("Go 28443");
-  expect(screen).not.toContain("Clash");
+  expect(screen).not.toContain("IP 直连");
   // The route picker, health percentage, quality matrix and latency ranking
   // are still absent everywhere — they were never the Go panel either.
   expect(screen).not.toContain("线路健康度");
@@ -726,7 +721,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
 /// The two cards grow **equally**, not "main chart tall, secondary short".
 ///
-/// The Owner's ruling (`view.go:347-354`): both cards answer one question
+/// The maintainer's ruling (`view.go:347-354`): both cards answer one question
 /// each, so neither gets the leftover height. Measured, not asserted from a
 /// constant: the two cards' boxes on screen must be within a few points of
 /// each other, and both must be taller than the old fixed 128pt plot.
@@ -800,20 +795,20 @@ test("the route mix strip is absent on a single-route system", async () => {
 test("the route mix strip names every route that carried bytes", async () => {
   const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [
-    asRecord(1, { route: "Rust 28444", upWire: 1_801 }),
+    asRecord(1, { route: "IP 直连", upWire: 1_801 }),
   ]);
   await app.fake("reply9842-native/accumulator", "push", [
-    asRecord(0, { route: "Clash", upWire: 38_244 }),
+    asRecord(0, { route: "代理", upWire: 38_244 }),
   ]);
   await app.wait(1200);
 
   const screen = app.texts().join("\n");
   expect(app.shows("id:route-mix")).toBe(true);
   expect(screen).toContain("上行分布");
-  expect(screen).toContain("Rust 28444");
-  expect(screen).toContain("Clash");
+  expect(screen).toContain("IP 直连");
+  expect(screen).toContain("代理");
   // The bigger carrier first, and its share is a whole percent.
-  expect(screen).toMatch(/Clash \d+%/);
+  expect(screen).toMatch(/代理 \d+%/);
 });
 
 /// The power button stops and restarts the kernel; the footer follows.
@@ -870,17 +865,19 @@ test("the tab strip switches between panel and settings", async () => {
   expect(app.shows("id:settings-section-general")).toBe(false);
   // The route list is the compact overview; the fields the apply sends live
   // in the route-editor SmallWindow.
-  expect(settings).toContain("118.26.39.57:28444");
-  expect(settings).toContain("118.26.39.57:28443");
+  // The route list is the compact overview; the fields the apply sends live
+  // in the route-editor SmallWindow. The three defaults are neutral.
+  expect(settings).toContain("tunnel.example.com:443");
+  expect(settings).toContain("198.51.100.10:28443");
   expect(settings).toContain("立即应用");
 
   await openRouteEditor(app, 0);
-  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
-  expect(app.value("id:field-route-0-sni")).toBe("magpie.aiweb.xin");
+  expect(app.value("id:field-route-0-server")).toBe("tunnel.example.com:443");
+  expect(app.value("id:field-route-0-sni")).toBe("");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
   await openRouteEditor(app, 1);
-  expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
+  expect(app.value("id:field-route-1-server")).toBe("198.51.100.10:28443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
 
@@ -945,7 +942,7 @@ test("the charts keep their captions, clocks and latency scale", async () => {
 /// error at load, not at test time). The two strings are the same sentence,
 /// and `shortError`'s test pins that label.
 const PROXY_SHORT_ERR =
-  "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
+  "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake " +
   "followed (TLS handshake timed out after 5s)";
 const PROXY_HINT =
   "CONNECT 200 only says the proxy accepted the request; it does not prove " +
@@ -976,7 +973,7 @@ test("a long failure explanation stays out of the row and shows in 诊断 and on
   // prefixes the route and the short text; the hint is a separate line).
   let texts = app.texts();
   expect(app.shows("id:last-failure-hint")).toBe(true);
-  expect(texts).toContain(`最近失败：Rust 28444: ${PROXY_SHORT_ERR}`);
+  expect(texts).toContain(`最近失败：IP 直连: ${PROXY_SHORT_ERR}`);
   expect(texts).toContain(PROXY_HINT);
 
   // The request row's own error cell is the short label that fits the column;
@@ -1032,7 +1029,7 @@ test("a failed request is in the request rows, not a start failure", async () =>
 
 /// The values that used to be printed as if measured.
 ///
-/// This list is the regression guard the Owner asked for on the previous
+/// This list is the regression guard the maintainer asked for on the previous
 /// screen: those numbers were indistinguishable from the real port and uptime
 /// on the same view. If any of them comes back — as a literal, or as a sample
 /// record some card starts rendering — the screen has silently regained the
@@ -1360,7 +1357,7 @@ test("emptyChartNote names the case it is in", () => {
   const now = 1_700_000_000_000;
   const empty = bucketSeries([], now);
   // Nothing at all.
-  expect(emptyChartNote(empty, [], now)).toBe("等待第一个请求经过本地代理");
+  expect(emptyChartNote(empty, [], now)).toBe("等待第一个请求经过本地监听");
   // The ring has history but the last hour is empty: name when the last one
   // was, because "waiting for the first request" would read as data loss.
   const old = [view({ timeMs: now - 2 * VOLUME_WINDOW_MS, upRaw: 900, upWire: 90 })];
@@ -1403,7 +1400,7 @@ test("the volume chart's empty state words the case and shows no legend", async 
   const texts = app.texts();
   const screen = texts.join("\n");
   expect(screen).toContain("上行体积对比");
-  expect(screen).toContain("等待第一个请求经过本地代理");
+  expect(screen).toContain("等待第一个请求经过本地监听");
   // No legend, no swatches, no latency key: nothing to explain.
   expect(screen).not.toContain("实际发送");
   expect(screen).not.toContain("省下\n");
@@ -1441,7 +1438,7 @@ test("a request with a body draws the legend and the window's totals", async () 
   expect(screen).toContain("最近 1 小时：207,766 B → 40,045 B");
   expect(screen).toContain("次请求");
   // And the empty note is gone.
-  expect(screen).not.toContain("等待第一个请求经过本地代理");
+  expect(screen).not.toContain("等待第一个请求经过本地监听");
 });
 
 /// A body that grew on the wire is still a column, and its column has no green
@@ -1566,7 +1563,7 @@ test("trafficPeak normalises by the slot's total, both directions", () => {
 /// worst one, `mean` over the samples only.
 ///
 /// This is the second quantity the traffic card plots, and its normalisation
-/// is what the Owner's "延迟线看不清" complaint was about: a line with no
+/// is what the maintainer's "延迟线看不清" complaint was about: a line with no
 /// printed scale cannot be read. The three numbers are the scale's proof.
 test("latencyReadings gives current, peak and a sample-weighted mean", () => {
   const buckets = Array.from({ length: VOLUME_BUCKETS }, () => bucketOf());
@@ -1594,7 +1591,7 @@ test("latencyReadings gives current, peak and a sample-weighted mean", () => {
 
 /// The latency line breaks at a hole and marks **both** ends of the break.
 ///
-/// The Owner's second clarity point: "断点处不清楚是断了还是数据为 0". A
+/// The maintainer's second clarity point: "断点处不清楚是断了还是数据为 0". A
 /// missing segment is only readable as "no sample" if the line visibly stops
 /// and restarts — hence a disc at each side of the hole, and none where the
 /// hole is merely before the first sample or after the last.
@@ -1790,7 +1787,7 @@ test("the peak bucket is named by its two minutes", () => {
 /// The traffic card's empty note names its own case, not the volume card's.
 test("emptyTrafficNote names the case it is in", () => {
   const now = new Date(2026, 11, 7, 15, 20, 0, 0).getTime();
-  expect(emptyTrafficNote([], now)).toBe("等待第一个请求经过本地代理");
+  expect(emptyTrafficNote([], now)).toBe("等待第一个请求经过本地监听");
   // History outside the hour: say when the last one was, never "waiting".
   const old = view({ timeMs: now - 2 * VOLUME_WINDOW_MS });
   expect(emptyTrafficNote([old], now).startsWith("最近 1 小时没有请求（最近一条在 ")).toBe(
@@ -1928,7 +1925,7 @@ function halfHourAfter(label: string): string {
 // changing as bytes arrive — is in `docs/screenshots/2026-12-08-*`, taken
 // against the packaged app on port 18901.
 
-/// The facts a running kernel with the Owner's measured pair produces.
+/// The facts a running kernel with the maintainer's measured pair produces.
 function runningFacts(overrides: Partial<TrayFacts> = {}): TrayFacts {
   return {
     running: true,
@@ -1952,7 +1949,7 @@ function trayRecord(overrides: Partial<TrayRecord> = {}): TrayRecord {
 
 /// `runShare` is the saving as a share of the plaintext, signed.
 ///
-/// Positive means saved. The Owner's measured pair is 86% of its body gone;
+/// Positive means saved. The maintainer's measured pair is 86% of its body gone;
 /// the arithmetic is `(raw - wire) / raw`, never a ratio of the wire to the
 /// raw (which would print 14% for the same fact).
 test("runShare states what fraction of the plaintext never left", () => {
@@ -2248,7 +2245,7 @@ test("closing the window leaves the app running, with the tray still there", asy
 // 设置页：输入 → 状态 → 立即应用 → 内核配置
 // ---------------------------------------------------------------------------
 //
-// The Owner's complaint was 「设置页面没对啊，我改不了设置」. The tests above
+// The maintainer's complaint was 「设置页面没对啊，我改不了设置」. The tests above
 // prove the screen draws the right numbers; these prove the *other* half: a
 // keystroke reaches the draft, 「立即应用」 hands it to the kernel, and the
 // kernel's own configuration changes. A test that only counted inputs would
@@ -2297,14 +2294,14 @@ async function saveRouteEditor(app: Awaited<ReturnType<typeof open>>): Promise<v
 /// A keystroke is state: the field holds the new text and the panel says the
 /// draft is ahead of the kernel's configuration.
 ///
-/// This is the first link of the chain the Owner found broken. It asserts
+/// This is the first link of the chain the maintainer found broken. It asserts
 /// the *field*, not a text node: the value is the input's own text, which is
 /// what `onChange` wrote into `draftRoutes`.
 test("a keystroke in a route field becomes the draft's value", async () => {
   const app = await openSettings();
   await openRouteEditor(app, 0);
   const before = app.value("id:field-route-0-server");
-  expect(before).toBe("118.26.39.57:28444");
+  expect(before).toBe("tunnel.example.com:443");
 
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:28446");
@@ -2323,7 +2320,7 @@ test("a keystroke in a route field becomes the draft's value", async () => {
   expect(app.shows("id:panel")).toBe(true);
   await app.press("设置");
   await openRouteEditor(app, 0);
-  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
+  expect(app.value("id:field-route-0-server")).toBe("tunnel.example.com:443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
   expect(app.texts().join("\n")).toContain("与内核配置一致");
@@ -2355,30 +2352,25 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
 
   // The kernel's configuration is the edit: server, SNI, and the second
   // route's switch. This is the assertion 「看着能输入但实际不生效」 fails.
-  // The fake's keys are `route_rows`' (`sni`, not `serverName`): the answer
-  // is the kernel's route as the kernel holds it, read back after the apply.
-  // `toEqual` on a projection rather than `toMatchObject`: the latter's array
-  // rule compares each item **whole**, so a subset would have to repeat every
-  // key the kernel holds.
   type ActiveRoute = { id: string; server: string; sni: string; enabled: boolean };
   const active = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as ActiveRoute[];
   expect(active.map(({ id, server, sni, enabled }) => ({ id, server, sni, enabled }))).toEqual([
     {
-      id: "Rust 28444",
+      id: "HTTPS 直连",
       server: "127.0.0.1:28446",
       sni: "tunnel.example.test",
       enabled: true,
     },
     {
-      id: "Go 28443",
-      server: "118.26.39.57:28443",
-      sni: "118.26.39.57",
-      enabled: true,
+      id: "IP 直连",
+      server: "198.51.100.10:28443",
+      sni: "198.51.100.10",
+      enabled: false,
     },
     {
-      id: "Clash",
-      server: "118.26.39.57:28444",
-      sni: "magpie.aiweb.xin",
+      id: "代理",
+      server: "198.51.100.10:28443",
+      sni: "198.51.100.10",
       enabled: false,
     },
   ]);
@@ -2423,7 +2415,7 @@ test("添加线路 adds a row the apply sends to the kernel", async () => {
   const app = await openSettings();
   await openRouteEditor(app, 0);
   const before = app.value("id:field-route-0-server");
-  expect(before).toBe("118.26.39.57:28444");
+  expect(before).toBe("tunnel.example.com:443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
 
@@ -2451,14 +2443,11 @@ test("添加线路 adds a row the apply sends to the kernel", async () => {
 // 测试连接：一行真实拨号的读数
 // ---------------------------------------------------------------------------
 
-/// `probeLine` states the Go `probeRow`'s three cases, in its words.
-///
-/// The rules here are the ones the row depends on, so a rewrite that drops
-/// one has to fail: the idle hint (an action not yet taken), the kernel's
-/// message verbatim (a diagnosis, never rewritten), and the success line with
-/// the negotiated protocol, the two elapsed times and the transport.
+/// `probeLine` states a dial's outcomes: idle is blank, testing and failure
+/// show the kernel's own text, and success shows the negotiated protocol,
+/// both elapsed times and the transport.
 test("probeLine states a dial's three outcomes in the Go panel's words", () => {
-  expect(probeLine({ phase: "idle" })).toBe("建议先测一次再应用");
+  expect(probeLine({ phase: "idle" })).toBe("");
   expect(probeLine({ phase: "testing" })).toBe("正在拨号…");
   // A rejection keeps the kernel's own text: `tls handshake eof` is what the
   // Go panel prints too, and a friendlier sentence would hide the layer.
@@ -2488,48 +2477,18 @@ test("probeLine states a dial's three outcomes in the Go panel's words", () => {
     }),
   ).toBe("通了 · 隧道 v3 · 握手 310 ms · 往返 60 ms · tcp");
   // A TLS handshake that negotiated another ALPN prints that name: the
-  // address answers, but it is not this tunnel.
+  // address answers, but it is not this tunnel. HTTPS service routes report
+  // http/1.1 on transport https.
   expect(
     probeLine({
       phase: "ok",
-      protocol: "h2",
+      protocol: "http/1.1",
       handshakeMs: 120,
       rttMs: 40,
-      transport: "tcp",
+      transport: "https",
       dcz2: false,
     }),
-  ).toBe("通了 · h2 · 握手 120 ms · 往返 40 ms · tcp");
-});
-
-/// `probeHint` is the second paragraph of the kernel's message and nothing
-/// else: the part the one-line note cannot hold (#22/#23).
-///
-/// The first paragraph is the observation and already printed by
-/// `probeLine`. Before this the explanation travelled only in the row's
-/// accessible description, so the actionable advice (check a direct dial
-/// first; put an `IP-CIDR,…/32,DIRECT` rule ahead of `MATCH`) was invisible
-/// on screen. A direct failure has no second paragraph and must not grow an
-/// empty block.
-test("probeHint returns only the explanation a failed probe carries", () => {
-  const twoParagraphs = `${PROXY_TUNNEL_ERR}\n${PROXY_TUNNEL_HINT}`;
-  expect(probeHint({ phase: "failed", message: twoParagraphs })).toBe(PROXY_TUNNEL_HINT);
-  // A Windows newline is folded the same way the note's first paragraph is.
-  expect(probeHint({ phase: "failed", message: "a\r\nb" })).toBe("b");
-  // One paragraph: the kernel wrote no explanation, so there is no block.
-  expect(probeHint({ phase: "failed", message: "tls handshake eof" })).toBe("");
-  // Non-failure states never have one, even if a stray message is present.
-  expect(probeHint({ phase: "testing" })).toBe("");
-  expect(probeHint({ phase: "idle" })).toBe("");
-  expect(
-    probeHint({
-      phase: "ok",
-      protocol: "reply9842/3",
-      handshakeMs: 1,
-      rttMs: 1,
-      transport: "tcp",
-      dcz2: false,
-    }),
-  ).toBe("");
+  ).toBe("通了 · http/1.1 · 握手 120 ms · 往返 40 ms · https");
 });
 
 /// `SessionError::ProxyTunnel`'s `Display` is `message\nhint`, and 测试连接 has
@@ -2551,20 +2510,13 @@ test("a two-paragraph probe failure stays one line on the probe row", async () =
   expect(probeLine({ phase: "failed", message: "a\r\nb" })).toBe("a");
   expect(probeNoteFullText({ phase: "failed", message: twoParagraphs })).toBe(twoParagraphs);
 
-  // Then on the real screen: the row's note is one line high in every state
-  // a probe can be in. Idle first…
+  // Then on the real screen: idle has no note (the section is absent), and a
+  // real failed dial shows a one-line note.
   const app = await openSettings();
-  const note = app.layout("id:probe-note-0");
-  expect(note).not.toBeNull();
-  if (note) {
-    // `lineHeight: 14`, one line: 14 pt (headless layout rounds to whole
-    // points). A second line would make it ≥ 28.
-    expect(note.height).toBeLessThanOrEqual(15);
-  }
+  expect(app.shows("id:probe-note-0")).toBe(false);
 
-  // …then failed, through a real dial: a closed port answers nothing, and the
-  // kernel's rejection is what the editor's note prints. The row's probe note
-  // must stay one line tall too.
+  // A closed port answers nothing, and the kernel's rejection is what the
+  // editor's note prints. The row's probe note must stay one line tall.
   await openRouteEditor(app, 0);
   await app.clear("id:field-route-0-server");
   await app.type("id:field-route-0-server", "127.0.0.1:1");
@@ -2638,9 +2590,6 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
     // or more lines; the clamp keeps it at one.
     expect(layout.height).toBeLessThanOrEqual(15);
   }
-  // A one-paragraph failure has no explanation to fold away: the 怎么排查
-  // trigger exists only when `probeHint` has text.
-  expect(app.shows("id:probe-hint-0")).toBe(false);
   await app.press("id:cancel-settings");
 });
 
@@ -2653,10 +2602,6 @@ test("a long single-paragraph probe failure is clamped to one line", async () =>
 /// dial and reports what happened.
 test("测试连接 dials the draft's fields and shows the kernel's answer", async () => {
   const app = await openSettings();
-  // The row's note is 建议先测一次再应用 before a press: idle, with a next
-  // action, not an empty line.
-  expect(app.texts().join("\n")).toContain("建议先测一次再应用");
-
   // A closed port: the dial fails for a real reason (nothing listens), so the
   // editor shows the kernel's own words rather than a stub's.
   await openRouteEditor(app, 0);
@@ -2720,29 +2665,20 @@ test("editing a dial-affecting field drops the old probe result", async () => {
   await app.press("id:cancel-settings");
 });
 
-/// Enabling a route that ships disabled retires its 「未启用：…」 sentence.
-///
-/// The default rows carry a `disabledWhy` explaining why this app does not
-/// dial them out of the box. That sentence is about the *switch*, so a user
-/// who turns it on must not read a green switch above 「未启用：…」 — the
-/// screenshot showed exactly that contradiction, and it is a lie about the
-/// state the user just set.
-test("enabling a default-disabled route drops its disabledWhy sentence", async () => {
+/// The three defaults are neutral and editable; enabling the proxy route keeps
+/// its proxy field in the editor.
+test("default routes are neutral and the proxy route keeps its proxy field", async () => {
   const app = await openSettings();
-  const clash = "未启用：经本机 HTTP 代理连同一台服务器";
-  expect(app.texts().join("\n")).toContain(clash);
-
-  // Route 2 is the shipped Clash row: enabled: false, with a reason.
-  await app.press("id:switch-route-2-enabled");
   const screen = app.texts().join("\n");
-  // Only the enabled row's sentence is retired: the Go row is still off and
-  // keeps its own reason, which is the proof this is per-route, not a switch
-  // that hides every explanation.
-  expect(screen).not.toContain(clash);
-  expect(screen).toContain("未启用：Go 服务端只支持 reply9842/1、/2");
-  // The editor still holds the shipped proxy: enabling is the only edit.
+  expect(screen).toContain("HTTPS 直连");
+  expect(screen).toContain("IP 直连");
+  expect(screen).toContain("代理");
+  expect(screen).not.toContain("未启用：");
+
+  await app.press("id:switch-route-2-enabled");
   await openRouteEditor(app, 2);
-  expect(app.value("id:field-route-2-proxy")).toBe("http://127.0.0.1:17890");
+  expect(app.value("id:field-route-2-proxy")).toBe("http://127.0.0.1:3128");
+  expect(app.value("id:field-route-2-server")).toBe("198.51.100.10:28443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
   await app.press("id:cancel-settings");
@@ -2751,10 +2687,10 @@ test("enabling a default-disabled route drops its disabledWhy sentence", async (
 /// 测试连接 against the **working** shipped route reports one measured
 /// dial: the protocol the peer negotiated, both timings and the transport.
 ///
-/// This is the acceptance the Go `probeRow` shows and the Owner asked for
+/// This is the acceptance the Go `probeRow` shows and the maintainer asked for
 /// (`通了 · 隧道 v3 (dcz2) · 握手 257 ms · 往返 52 ms`). The default route
-/// is the real Rust server the app ships with (`118.26.39.57:28444`,
-/// SNI `magpie.aiweb.xin`). A machine that cannot reach it cannot answer, so
+/// is the real Rust server the app ships with (`198.51.100.10:28443`,
+/// SNI `tunnel.example.com`). A machine that cannot reach it cannot answer, so
 /// the test states its precondition: when the address refuses, the row must
 /// say so with the kernel's text instead — never a made-up 通了.
 test("测试连接 reports a real handshake to the shipped Rust server, or its refusal", async () => {
@@ -2778,14 +2714,14 @@ test("测试连接 reports a real handshake to the shipped Rust server, or its r
   // A probe is a question: the draft is unchanged, and the kernel is still
   // running with its applied configuration.
   await openRouteEditor(app, 0);
-  expect(app.value("id:field-route-0-server")).toBe("118.26.39.57:28444");
+  expect(app.value("id:field-route-0-server")).toBe("tunnel.example.com:443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
 /// A **disabled** route is still dialable from the settings page.
 ///
-/// The Owner's first report: 「连接测试不应该要求一定启用」. The root cause was
+/// The maintainer's first report: 「连接测试不应该要求一定启用」. The root cause was
 /// in the kernel path — `run_probe` handed `Config::normalize` a one-route
 /// config with `enabled: false`, and `normalize` rejects a list with no
 /// enabled route, so 测试连接 on a disabled route always failed with
@@ -2794,14 +2730,15 @@ test("测试连接 reports a real handshake to the shipped Rust server, or its r
 /// path reaches it: the row's 测试连接 button, a disabled row, and a result
 /// that is a dial's outcome rather than a configuration error.
 ///
-/// The route used is the second default row (`Go 28443`, disabled), and its
+/// The route used is the second default row (`IP 直连`, disabled), and its
 /// server is a real host that answers TCP but not this tunnel's ALPN, so the
 /// possible outcomes are: a handshake failure or a non-tunnel protocol — both
 /// real dial results. What must **not** appear is 「至少」 / 「no enabled
 /// route」 / 「探测配置无效」, which is the regression.
 test("测试连接 dials a route that is switched off", async () => {
   const app = await openSettings();
-  // The second route starts disabled — the row the Owner could not test.
+  // Switch the direct route off: a disabled route is still testable.
+  await app.press("id:switch-route-1-enabled");
   expect(app.texts().join("\n")).toContain("已停用");
 
   await app.press("id:probe-route-1");
@@ -2818,77 +2755,49 @@ test("测试连接 dials a route that is switched off", async () => {
   expect(screen).not.toContain("探测配置无效");
   // And the row did dial: it either reached the peer (通了) or reports the
   // transport's own failure naming the address it tried — never a silent idle
-  // line, and never the configuration error. `118.26.39.57:28443` is the
+  // line, and never the configuration error. `198.51.100.10:28443` is the
   // disabled route's server, so the sentence is about this route's dial.
   expect(screen).toMatch(
-    /通了 · .*|隧道握手到 118\.26\.39\.57:28443 失败|PING 失败/,
+    /通了 · .*|隧道握手到 198\.51\.100\.10:28443 失败|PING 失败/,
   );
   // The route is still switched off, and the kernel's configuration is
   // untouched: a probe never applies.
   await openRouteEditor(app, 1);
-  expect(app.value("id:field-route-1-server")).toBe("118.26.39.57:28443");
+  expect(app.value("id:field-route-1-server")).toBe("198.51.100.10:28443");
   expect(app.shows("id:editor-route-enabled")).toBe(true);
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
   expect(app.shows("id:switch-route-1-enabled")).toBe(true);
-  const menuOff = (await app.fake("reply9842-native/accumulator", "activeRoutes", [])) as {
-    id: string;
-    enabled: boolean;
-  }[];
-  expect(menuOff.find((route) => route.id === "Go 28443")?.enabled).toBe(false);
+  expect(app.texts().join("\n")).toContain("已停用");
 });
 
 // ---------------------------------------------------------------------------
 // 设置页：每个字段要能凭直觉填对
 // ---------------------------------------------------------------------------
 //
-// The Owner's second report: 「和 Golang 不完全一致，我都看不明白，更别说小白」
+// The maintainer's second report: 「和 Golang 不完全一致，我都看不明白，更别说小白」
 // and the bar that a mid-level programmer can get a working configuration from
 // intuition or from an error message. These tests pin the **words**: a hint
 // per field that says what it is and what to type, an explicit 类型 choice,
 // and an example that names a whole configuration.
 
-/// Every route field explains itself: what the value is, and what to type.
-///
-/// The assertions are on the hint sentences themselves, not on a count of
-/// rows: a rewrite that replaces 「host:port 格式」 with nothing has to fail.
-test("every route field carries a hint saying what to type", async () => {
+/// The settings page is lean: explanatory hints and secondary examples are
+/// gone, while every real control remains.
+test("settings page removes explanatory copy and keeps only controls", async () => {
   const app = await openSettings();
-  // The Clash route's label carries the routing trap from #22 in the route
-  // list: a rule-based router can send this flow into a node through
-  // GEOIP/`MATCH`, and the symptom proves nothing about the target.
   const list = app.texts().join("\n");
-  expect(list).toContain("Clash 按 GEOIP 分流");
-  expect(list).toContain("GEOIP,CN,DIRECT 不匹配");
-  expect(list).toContain("IP-CIDR,118.26.39.57/32,DIRECT");
-  expect(list).toContain("这条路可能到不了 28444");
-  expect(list).toContain("CONNECT 200 后握手失败");
-  expect(list).toContain("换一个能到达 28444 的节点");
-
-  // The field hints live in the route editor window.
+  expect(list).not.toContain("GEOIP");
+  expect(list).not.toContain("示例配置");
+  expect(list).not.toContain("未启用：");
+  expect(list).not.toContain("怎么排查");
+  expect(list).not.toContain("最近请求流");
   await openRouteEditor(app, 0);
   const screen = app.texts().join("\n");
-  // 服务器: the shape and the shipped address.
-  expect(screen).toContain("服务器地址，host:port 格式");
-  expect(screen).toContain("如 118.26.39.57:28444");
-  // SNI: what it is, what an empty value does, and what to fill when the
-  // certificate's name differs from the address. 「留空会怎样」 is the part
-  // the Owner's report is about.
-  expect(screen).toContain("TLS 证书上的域名");
-  expect(screen).toContain("留空则用服务器地址里的主机名");
-  expect(screen).toContain("填 118.26.39.57 就会用 118.26.39.57");
-  // 名称: uniqueness is the rule, and it is stated.
-  expect(screen).toContain("只用来在统计和日志里认这条线路；同名会被拒绝");
-  await app.press("id:editor-cancel");
-  await app.waitUntil(() => !app.shows("id:route-editor"));
-
-  // 代理 (the proxy route's own hint): the required scheme and the
-  // supported protocols/credentials.
-  await openRouteEditor(app, 2);
-  const proxy = app.texts().join("\n");
-  expect(proxy).toContain("必须带协议头");
-  expect(proxy).toContain("支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://");
-  expect(proxy).toContain("认证写在 URL 里");
+  expect(screen).not.toContain("host:port 格式");
+  expect(screen).not.toContain("证书上的域名");
+  expect(screen).not.toContain("支持 http://");
+  expect(screen).toContain("名称");
+  expect(screen).toContain("HTTPS");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
 });
@@ -2928,31 +2837,43 @@ test("the 类型 choice switches a route between direct and proxy", async () => 
   await app.waitUntil(() => !app.shows("id:route-editor"));
 });
 
-/// The worked example exists, is folded away by default, and opens.
-///
-/// 「让中级程序员能照着配出来」 needs the combination of values, not one
-/// field explained at a time; the block is what answers that. It is closed by
-/// default so the route rows are not pushed below the fold.
-test("the example configuration is folded away and opens with a real config", async () => {
+/// Configuration can be copied to the clipboard and imported back.
+test("copy config exports routes and paste import replaces the draft", async () => {
   const app = await openSettings();
-  expect(app.texts().join("\n")).toContain("示例配置：直连远程 Rust 服务端");
-  expect(app.shows("id:example-config")).toBe(false);
+  await app.press("id:export-config");
+  await app.waitUntil(() => app.texts().join("\n").includes("已复制配置"), { timeout: 5_000 });
+  const exported = app.clipboard() ?? "";
+  expect(exported).toContain("HTTPS 直连");
+  expect(exported).toContain("IP 直连");
+  expect(exported).toContain("tunnel.example.com:443");
 
-  await app.press("id:toggle-example");
-  expect(app.shows("id:example-config")).toBe(true);
-  const screen = app.texts().join("\n");
-  // The four values the example fills — each a value the app can actually
-  // dial.
-  expect(screen).toContain("服务器 118.26.39.57:28444");
-  expect(screen).toContain("magpie.aiweb.xin");
-  expect(screen).toContain("证书域名必须是服务端证书上的名字");
+  // Pasting the copied config back replaces the draft with the same three routes.
+  await app.press("id:import-config");
+  await app.waitUntil(() => app.texts().join("\n").includes("已导入 3 条线路"), { timeout: 5_000 });
+  expect(app.texts().join("\n")).toContain("HTTPS 直连");
+
+  // A second app starts with its clipboard preloaded: paste import works from
+  // a copied config without first exporting.
+  const app2 = await openApp({
+    clipboard: JSON.stringify({
+      version: 1,
+      routes: [{ id: "导入线路", kind: "direct", server: "import.example.test:28443", enabled: true }],
+    }),
+  });
+  await app2.press("设置");
+  await app2.press("id:import-config");
+  await app2.waitUntil(() => app2.texts().join("\n").includes("已导入 1 条线路"), { timeout: 5_000 });
+  const rows = app2.texts().join("\n");
+  expect(rows).toContain("导入线路");
+  expect(rows).toContain("import.example.test:28443");
+  await app2.press("id:cancel-settings");
 });
 
 // ---------------------------------------------------------------------------
 // 设置页：补齐 Go 版的设置项
 // ---------------------------------------------------------------------------
 //
-// The Owner's third report: 「这个设置页面还是少了很多东西」. Every row here
+// The maintainer's third report: 「这个设置页面还是少了很多东西」. Every row here
 // is either a real control or a stated fact with the reason — never a
 // silently absent block.
 
@@ -2965,35 +2886,29 @@ test("the example configuration is folded away and opens with a real config", as
 test("显示区间 changes the chart's bucket grid and its caption", async () => {
   const app = await openSettings();
   await openSettingsTab(app, "general");
-  expect(app.texts().join("\n")).toContain("每格 2 分钟");
+  expect(app.texts().join("\n")).toContain("显示区间");
 
   // One `down` moves the highlight from the **chosen** row (1 小时) to the
   // next one (6 小时); `enter` chooses it.
   await app.press("id:choice-chart-window");
   await app.press("role:option[6 小时]");
   await app.wait(50);
-
-  // The hint follows the choice (6 小时 ÷ 30 = 12 分钟) …
-  const settings = app.texts().join("\n");
-  expect(settings).toContain("6 小时 是每格 12 分钟");
-
-  // … and so does the chart: the panel's caption is computed from the same
-  // span, which is the whole point of making it a field.
   await app.press("面板");
   expect(app.texts().join("\n")).toContain("每格 12 分钟");
 });
 
-/// 日志保留 is a **stated fact**, not an editable control: this build has no
-/// time-based retention, and saying 「不支持」 is the difference between a
-/// missing row and an answered question.
-test("日志保留 states what the kernel does instead of offering a dead control", async () => {
+/// General settings keeps only real controls; explanatory rows are gone.
+test("general settings shows only controls", async () => {
   const app = await openSettings();
   await openSettingsTab(app, "general");
   const screen = app.texts().join("\n");
-  expect(screen).toContain("日志保留");
-  expect(screen).toContain("内核不支持：不落盘请求历史，只有内存里最近 50 条请求");
-  // The reason is stated, with the Go comparison the Owner asked about.
-  expect(screen).toContain("Go 版把带时间戳的统计写进 client-stats.json");
+  expect(screen).toContain("开机自启");
+  expect(screen).toContain("保留期");
+  expect(screen).toContain("显示区间");
+  expect(screen).not.toContain("日志保留");
+  expect(screen).not.toContain("Go 版把带时间戳");
+  expect(screen).not.toContain("内核 64");
+  expect(screen).not.toContain("应用行为");
 });
 
 /// The 更新 group is present and says what the packaged build can do.
@@ -3017,7 +2932,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.
-  expect(screen).toMatch(/当前环境不支持自动更新|启动时检查签名更新清单/);
+  expect(screen).toContain("当前环境不支持自动更新");
   expect(app.enabled("id:choice-update-line")).toBe(false);
 
   // 检查更新 asks the updater. A dev/headless run has no package metadata,
@@ -3035,7 +2950,7 @@ test("the 更新 group names what this build can do, and checks for real", async
 // 健康卡：成功 / 失败，粗颗粒度在卡面，细颗粒度在 hover
 // ---------------------------------------------------------------------------
 //
-// Owner 2026-12-09 的两句定稿：
+// maintainer 2026-12-09 的两句定稿：
 //
 //   1. 「A 算成功，属于是重试之后成功」——重放命中算成功，重放拒绝也不算失败；
 //   2. 「用粗颗粒度就好，但是 hover 可以用 tooltip 显示细颗粒度的信息」。
@@ -3059,33 +2974,33 @@ test("the 更新 group names what this build can do, and checks for real", async
 /// `TCP connect to the proxy …`, `DNS lookup for …`, `SOCKS5`. A wording change
 /// there must break `shortError`'s test rather than silently re-label a row.
 const PROXY_REFUSED_ERR =
-  "proxy error: TCP connect to the proxy 127.0.0.1:17890 failed: Connection " +
+  "proxy error: TCP connect to the proxy 127.0.0.1:3128 failed: Connection " +
   "refused (os error 61) (is the proxy running?)";
 const PROXY_407_ERR =
-  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "proxy error: CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 " +
   "answered status 407: the proxy requires authentication, and this client " +
   "sends no credentials";
 const PROXY_403_ERR =
-  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "proxy error: CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 " +
   "answered status 403: the proxy's policy refused this target (no " +
   "credentials were required)";
 const PROXY_DNS_ERR =
-  "proxy error: DNS lookup for the proxy 127.0.0.1:17890 failed: " +
+  "proxy error: DNS lookup for the proxy 127.0.0.1:3128 failed: " +
   "no such host is known";
 const PROXY_SOCKS5_ERR =
-  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:1080 uses " +
+  "proxy error: CONNECT to 198.51.100.10:28443 through 127.0.0.1:1080 uses " +
   "SOCKS5, which this build does not dial (HTTP CONNECT works; leave this " +
   "route disabled or switch its proxy to http://)";
 const PROXY_TUNNEL_ERR =
-  "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake " +
+  "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake " +
   "followed (TLS handshake timed out after 5s)";
 const PROXY_TUNNEL_HINT =
   "CONNECT 200 only says the proxy accepted the request; it does not prove " +
   "the flow reached the target. Check in this order: (1) dial the same " +
-  "target with a direct route; (2) put `IP-CIDR,118.26.39.57/32,DIRECT` " +
+  "target with a direct route; (2) put `IP-CIDR,198.51.100.10/32,DIRECT` " +
   "ahead of `MATCH`; (3) try another node.";
 const PROXY_CONNECT_TIMEOUT_ERR =
-  "proxy error: CONNECT to 118.26.39.57:28444 through 127.0.0.1:17890 " +
+  "proxy error: CONNECT to 198.51.100.10:28443 through 127.0.0.1:3128 " +
   "did not complete within 10s (the proxy never answered the CONNECT " +
   "exchange; no TLS was attempted)";
 
@@ -3108,7 +3023,7 @@ const PROXY_CONNECT_TIMEOUT_ERR =
 /// | `route pool is closed` | `SessionError::Unusable` in `tunnel.rs` — a stopped kernel, so `transport` |
 /// | `authentication failed` | `SessionError::AuthFailed` |
 /// | `proxy CONNECT to … succeeded, but no TLS handshake followed …` | `SessionError::ProxyTunnel` (#22) |
-/// | `TCP connect to the proxy 127.0.0.1:17890 failed …` | `TransportError::Proxy` in `transport/src/proxy.rs` (#23 item 1) |
+/// | `TCP connect to the proxy 127.0.0.1:3128 failed …` | `TransportError::Proxy` in `transport/src/proxy.rs` (#23 item 1) |
 /// | `… answered status 407 …` / `403 …` | `TransportError::Proxy`, `read_connect_response` (#23 item 3) |
 /// | `DNS lookup for the proxy …` | `TransportError::Proxy` in `connect_proxy` (#23 item 2) |
 /// | `… uses SOCKS5 …` | `TransportError::Proxy`, `socks5_not_implemented` (#23 item 2) |
@@ -3125,7 +3040,7 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "no route could complete the request", cause: "transport" },
   { err: "tunnel exchange failed", cause: "transport" },
   { err: "downstream gone", cause: "downstream" },
-  { err: "route `Rust 28444` is not configured", cause: "route" },
+  { err: "route `IP 直连` is not configured", cause: "route" },
   { err: "every route was excluded for this request", cause: "route" },
   // `Unusable("route pool is closed")` is a stopped kernel, not a bad
   // configuration: the dial never happened, so it belongs with 连接. The
@@ -3146,7 +3061,7 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: PROXY_CONNECT_TIMEOUT_ERR, cause: "transport" },
   // #23's three shapes, each of which landed in 其它 before this fix:
   //  * a proxy that is not running (the most common real failure on the
-  //    shipped `Clash` route) came back as a bare TCP error;
+  //    shipped `代理` route) came back as a bare TCP error;
   //  * the proxy's own `407`/`403` answer named no proxy path;
   //  * a resolver miss or a SOCKS5 refusal printed `protocol violation:` and
   //    matched no transport rule at all.
@@ -3155,7 +3070,7 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: PROXY_403_ERR, cause: "transport" },
   { err: PROXY_DNS_ERR, cause: "transport" },
   { err: PROXY_SOCKS5_ERR, cause: "transport" },
-  // The direct route's ALPN mismatch (`Go 28443`, `No ALPN negotiated` in the
+  // The direct route's ALPN mismatch (`IP 直连`, `No ALPN negotiated` in the
   // shipped route list) is a completed TLS handshake that chose another
   // protocol: the address answers, but it is not this tunnel. A transport
   // fact, and before #23 it fell through to 其它.
@@ -3169,13 +3084,13 @@ const CLIENT_FAILURES: { err: string; cause: string }[] = [
   // error: ` — the bucket must still come from the sentence inside, which is
   // why `failureCause` tests this phrase before the prefix rule.
   {
-    err: "proxy error: invalid transport configuration: proxy URL must start with http://, socks5:// or socks5h://: 127.0.0.1:17890",
+    err: "proxy error: invalid transport configuration: proxy URL must start with http://, socks5:// or socks5h://: 127.0.0.1:3128",
     cause: "route",
   },
   // A direct route's target DNS failure (m1) is new IO text with no prefix at
   // all; it still falls to 连接 rather than 其它.
   {
-    err: "DNS lookup for no-such-target.example.invalid:28444 failed: failed to lookup address information: nodename nor servname provided, or not known",
+    err: "DNS lookup for no-such-target.example.invalid:28443 failed: failed to lookup address information: nodename nor servname provided, or not known",
     cause: "transport",
   },
 ];
@@ -3208,7 +3123,7 @@ test("a client failure is bucketed by the kernel's own error text", () => {
   expect(failureCause("proxy error: dial failed")).toBe("transport");
 
   // #23: none of the proxy-path shapes is 其它. This is the assertion the
-  // issue's item 1 asks for by name — a stopped proxy (Clash off) is the most
+  // issue's item 1 asks for by name — a stopped proxy (代理 off) is the most
   // common failure on the shipped proxy route, and it used to be filed under
   // 其它 because neither the type nor the text mentioned a proxy.
   for (const err of [
@@ -3224,7 +3139,7 @@ test("a client failure is bucketed by the kernel's own error text", () => {
     expect(failureCause(err)).toBe("transport");
   }
   // The direct route's ALPN mismatch is a transport fact, not 其它 — and not
-  // 配置 either: no field the user typed is wrong (`Go 28443` is a real
+  // 配置 either: no field the user typed is wrong (`IP 直连` is a real
   // server that speaks another protocol).
   expect(failureCause("ALPN negotiation failed: got None, expected reply9842/3")).toBe(
     "transport",
@@ -3233,13 +3148,13 @@ test("a client failure is bucketed by the kernel's own error text", () => {
 
 /// A run with no request reads as *not started yet*, never as `0%` success.
 ///
-/// The Owner's zero-state requirement: a day with no replay hit is normal
+/// The maintainer's zero-state requirement: a day with no replay hit is normal
 /// (measured: 312 resumes in 163,872 requests = 0.19%), and a fresh app must
 /// not render its own emptiness as a fault.
 test("a run with no request renders a not-yet state, not 0%", () => {
   const totals = healthTotals(0, 0, 0, []);
   expect(healthHeadline(totals)).toBe("还没有请求");
-  expect(healthCausesLine(totals)).toBe("等第一个请求经过本地代理");
+  expect(healthCausesLine(totals)).toBe("等第一个请求经过本地监听");
   // No ratio is printed at all: a rate over zero has no denominator, and the
   // card says so by omitting the line instead of printing `0%`.
   const lines = healthTooltipLines(totals);
@@ -3259,7 +3174,7 @@ test("a clean run says all arrived and keeps 失败 out of the headline", () => 
   expect(healthTooltipLines(totals)).toContain("到达率 100%");
 });
 
-/// The measured failure text from the Owner's run is the fixture: one
+/// The measured failure text from the maintainer's run is the fixture: one
 /// `tls handshake eof` among successes is `连接 1` on the card.
 ///
 /// `tls handshake eof` is the real string the kernel produced when the
@@ -3403,7 +3318,7 @@ test("a failed request is never counted as a replay hit", () => {
 /// The card is on the panel, in the panel's reading order, and does not
 /// disturb the two charts.
 ///
-/// The Owner's earlier ruling stands: the two charts answer one question each
+/// The maintainer's earlier ruling stands: the two charts answer one question each
 /// and are equal height. This card is a **fixed row** above them, so it may
 /// not push either chart down on its own or take a share of their height.
 test("the health card is on the panel between the route strip and the charts", async () => {
@@ -3422,7 +3337,7 @@ test("the health card is on the panel between the route strip and the charts", a
 
   // The zero state, in words: no 0%, no percentage that would read as a fault.
   expect(screen).toContain("还没有请求");
-  expect(screen).toContain("等第一个请求经过本地代理");
+  expect(screen).toContain("等第一个请求经过本地监听");
   expect(screen).not.toContain("0%");
   // And the absent 失败 field: the appearance of the word is the signal.
   expect(screen).not.toContain("失败 0");

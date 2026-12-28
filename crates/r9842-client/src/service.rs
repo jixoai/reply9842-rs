@@ -4,7 +4,7 @@
 //! service instead of the reply9842 tunnel. It competes in the same
 //! capacity-weighted route pool as tunnel routes: when the direct tunnel line
 //! is slower or unreachable, requests are distributed to or switched to the
-//! global edge (for example EdgeOne) in front of the service.
+//! global edge (for example CDN edge) in front of the service.
 //!
 //! The request has already been normalized by the local listener (`Host`
 //! replaced with the configured authority, hop-by-hop headers stripped,
@@ -14,7 +14,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -132,7 +132,7 @@ async fn dial(
     port: u16,
 ) -> Result<(SendRequest<ServiceBody>, JoinHandle<()>), SessionError> {
     // `serverName` (or the host) is the certificate name; for the tunnel port
-    // the TLS certificate covers `magpie.aiweb.xin`, and for the EdgeOne
+    // the TLS certificate covers `tunnel.example.com`, and for the CDN edge
     // service line the same name is used for both SNI and `Host`.
     let tls_config = https_client_config(route.insecure)
         .map_err(|error| service_error("TLS configuration", error))?;
@@ -281,6 +281,74 @@ pub async fn send(
     Ok(ServiceExchange {
         response: Some(response),
         connection: Some(task),
+    })
+}
+
+/// One live HTTPS probe of a service-direct route.
+///
+/// The probe performs the same DNS, TCP and TLS (ALPN `http/1.1`) dial a
+/// request does, then sends one `HEAD /` and answers once the response head
+/// arrives. Any HTTP status proves the HTTPS endpoint answered; no body or
+/// authentication is required.
+#[derive(Debug, Clone)]
+pub struct ServiceProbe {
+    /// Negotiated application protocol.
+    pub protocol: String,
+    /// DNS + TCP + TLS + HTTP/1.1 handshake time, in milliseconds.
+    pub handshake_ms: u64,
+    /// Time from sending `HEAD /` to receiving the response head, in milliseconds.
+    pub rtt_ms: u64,
+    /// Transport label (`https`).
+    pub transport: String,
+    /// HTTP status code returned by the endpoint.
+    pub status: u16,
+}
+
+/// Dials `route` and sends one `HEAD /` over HTTPS, returning the handshake
+/// and response-head measurements.
+///
+/// # Errors
+///
+/// Returns the kernel's own [`SessionError`] when DNS, TCP, TLS, ALPN, HTTP
+/// handshake or the response-head deadline fails.
+pub async fn probe(
+    route: &RouteConfig,
+    cfg: &Config,
+    head_timeout: Duration,
+) -> Result<ServiceProbe, SessionError> {
+    let (host, port) = route
+        .host_port()
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
+    let sni = route
+        .sni()
+        .map_err(|error| SessionError::Protocol(error.to_string()))?;
+    let started = Instant::now();
+    let (mut sender, task) = dial(route, cfg, &sni, &host, port).await?;
+    let handshake_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let request = build_request(route, "HEAD", "/", &r9842_wire::Headers::new(), &[])?;
+    let ping = Instant::now();
+    let response = match timeout(head_timeout, sender.send_request(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            task.abort();
+            return Err(service_error("response head", error));
+        }
+        Err(_) => {
+            task.abort();
+            return Err(SessionError::Timeouts {
+                phase: "service response head",
+            });
+        }
+    };
+    let rtt_ms = u64::try_from(ping.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let status = response.status().as_u16();
+    task.abort();
+    Ok(ServiceProbe {
+        protocol: "http/1.1".to_owned(),
+        handshake_ms,
+        rtt_ms,
+        transport: "https".to_owned(),
+        status,
     })
 }
 

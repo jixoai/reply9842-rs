@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn a_two_paragraph_proxy_failure_keeps_one_jsonl_line() {
         let mut record = record();
-        record.err = "proxy CONNECT to 118.26.39.57:28444 succeeded, but no TLS handshake \
+        record.err = "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake \
                       followed (TLS handshake timed out after 5s)"
             .to_owned();
         record.err_hint = "CONNECT 200 only says the proxy accepted the request; it does not \

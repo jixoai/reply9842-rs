@@ -1,6 +1,6 @@
 //! Streaming zstd for the downlink — the dual of the uplink's dcz2.
 //!
-//! Two orthogonal intents only (Owner requirement, 2026-11-13: "下行完全没有压缩"
+//! Two orthogonal intents only (maintainer requirement, 2026-11-13: "下行完全没有压缩"
 //! and "必须保留流式语义"):
 //!
 //! 1. **Streaming**: each upstream chunk is compressed as it arrives, never the

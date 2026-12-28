@@ -132,7 +132,7 @@ fn invalid_local_addr_is_a_readable_runtime_error() {
         "the message must name the bad value: {stderr:?}"
     );
     assert!(
-        stderr.contains("192.168.1.106"),
+        stderr.contains("192.0.2.10"),
         "the message must show a valid spelling: {stderr:?}"
     );
     assert!(

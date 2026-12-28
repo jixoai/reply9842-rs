@@ -44,11 +44,9 @@ import {
   serializeUpdateSettings,
   toUpdateProgress,
   updateIsBusy,
-  updateLineLabel,
   updateLineTargets,
   updateProgressPercent,
   updateProgressText,
-  updateStateLabel,
   updateErrorMessage,
   updateVersionLine,
   type UpdateLine,
@@ -82,7 +80,6 @@ import {
   activeRouteLine,
   pairText,
   probeLine,
-  probeHint,
   probeNoteFullText,
   rateLabel,
   routeMixChips,
@@ -119,7 +116,7 @@ import {
 /// # What this screen is
 ///
 /// A **structural copy of the Go panel** (`cmd/gui/view.go`), not a redesign:
-/// the Owner's words were 「做好 mygo 版本的 UX 复刻」 — the layout is the
+/// the maintainer's words were 「做好 mygo 版本的 UX 复刻」 — the layout is the
 /// reference's, and only the material (glass, hairlines, dark vibrancy) is this
 /// version's own.
 ///
@@ -161,11 +158,9 @@ import {
 /// lives exactly as long as the app does.
 type Route = {
   id: string;
-  kind: "direct" | "proxy" | "relay";
+  kind: "direct" | "proxy" | "relay" | "service";
   server: string;
-  /// TLS SNI when it differs from `server`'s host. The shipped route needs
-  /// this: the server is `118.26.39.57:28444` but the certificate is issued to
-  /// `magpie.aiweb.xin`, and the kernel's default SNI would be the IP.
+  /// TLS SNI when it differs from `server`'s host.
   serverName?: string;
   /// A proxy route's HTTP `CONNECT` proxy; `server` is the authority the proxy
   /// dials.
@@ -173,9 +168,6 @@ type Route = {
   /// Skip certificate verification. Only a self-signed deployment needs it.
   insecure?: boolean;
   enabled: boolean;
-  /// When `enabled` is false, why — shown in 高级 so a disabled route is a
-  /// stated fact rather than a silence.
-  disabledWhy?: string;
 };
 
 /// The fields a 测试连接 actually dials.
@@ -205,93 +197,52 @@ const SHELL_ITEMS: readonly ShellItem[] = [
     id: "panel",
     title: "面板",
     icon: "activity",
-    group: "工作台",
-    detail: "流量、延迟与线路健康",
+    group: "",
   },
   {
     id: "settings",
     title: "设置",
     icon: "sliders-horizontal",
-    group: "工作台",
-    detail: "线路、请求流与诊断",
+    group: "",
   },
 ];
 
-/// The routes the kernel starts with, as **configuration the user can edit**.
+/// The three neutral default routes the user can edit.
 ///
-/// Only one is enabled: `Rust 28444` is the route that was **measured
-/// working**. The other two are real endpoints the Owner's Go client uses,
-/// kept **disabled and labelled** rather than deleted, so a reader comparing
-/// the two GUIs sees why this one does not dial them:
+/// 1. HTTPS direct (`service`, ALPN `http/1.1`) — the fallback direct path.
+/// 2. IP direct (`direct`, reply9842/3) — a direct tunnel to the configured
+///    authority.
+/// 3. Proxy (`proxy`) — the tunnel through a local HTTP/SOCKS proxy.
 ///
-///  * `Go 28443` — the Go server negotiates `reply9842/1`,`/2` and this client
-///    uses `/3`; measured: `No ALPN negotiated`.
-///  * `Clash` — reaches the same server through an HTTP `CONNECT` proxy the
-///    app cannot promise is running. Its label also warns about the routing
-///    trap in #22: a rule-based router can send this flow into a node through a
-///    broad rule (`GEOIP,CN,DIRECT` does not match a target outside mainland
-///    China, so it falls through to `MATCH`), and that path may not reach the
-///    port — the symptom is `CONNECT 200` followed by a dead TLS handshake.
-///    `CONNECT 200` alone proves nothing (a router may answer before it
-///    connects upstream), so the label's first step is the same one the
-///    kernel's error names: an exact rule sending the flow `DIRECT`.
-///
-/// `RoutePolicy::new` keeps only enabled routes, and `Config::normalize`
-/// rejects a list with none, so exactly one enabled route is both valid and
-/// sufficient. That is why the route picker is not on the main screen: a
-/// system with one usable route must not ask the user to choose one on every
-/// launch.
-///
-/// # Why this is a function of the *draft* rather than a constant
-///
-/// The Go GUI's 设置 lets the Owner edit 服务器 / 证书域名 / 代理 / 启停 per
-/// route, and apply them. This file's first version printed the list as
-/// read-only rows — 「设置页面没对啊，我改不了设置」 — and 「立即应用」 could
-/// only restart the same configuration. The rows are now drafts
-/// (`draftRoutes`), 「立即应用」 hands them to the kernel
-/// (`Listener.apply`), and the list below is what a **fresh** panel starts
-/// with: the measured, working defaults.
-///
-/// It is a function, not a literal, because 「取消」 puts the draft back to
-/// the defaults and a signal seeded from one shared array would keep the
-/// edits it was given: the returned value is a fresh array with fresh
-/// objects, so one reset cannot touch another.
+/// Defaults intentionally carry no real server host, IP, SNI, or local proxy
+/// port: users fill in their own endpoint or import a config.
 function defaultRoutes(): Route[] {
   return [
     {
-      id: "Rust 28444",
-      kind: "direct",
-      server: "118.26.39.57:28444",
-      serverName: "magpie.aiweb.xin",
+      id: "HTTPS 直连",
+      kind: "service",
+      server: "tunnel.example.com:443",
       enabled: true,
     },
     {
-      id: "Go 28443",
+      id: "IP 直连",
       kind: "direct",
-      server: "118.26.39.57:28443",
-      enabled: false,
-      disabledWhy: "Go 服务端只支持 reply9842/1、/2，本客户端用 /3，握手必失败",
+      server: "198.51.100.10:28443",
+      enabled: true,
     },
     {
-      id: "Clash",
+      id: "代理",
       kind: "proxy",
-      server: "118.26.39.57:28444",
-      serverName: "magpie.aiweb.xin",
-      proxy: "http://127.0.0.1:17890",
+      server: "198.51.100.10:28443",
+      proxy: "http://127.0.0.1:3128",
       enabled: false,
-      disabledWhy:
-        "经本机 HTTP 代理连同一台服务器；需要 Clash 在 17890 上运行时才启用。" +
-        "注意 Clash 按 GEOIP 分流：目标 118.26.39.57 在香港，GEOIP,CN,DIRECT 不匹配，" +
-        "会落到 MATCH 走代理节点，这条路可能到不了 28444（CONNECT 200 后握手失败）；" +
-        "可把 IP-CIDR,118.26.39.57/32,DIRECT 放在 MATCH 之前先走直连验证，" +
-        "或换一个能到达 28444 的节点。",
     },
   ];
 }
 
 /// The port this app listens on, fixed so a client can be pointed at it once.
 ///
-/// `18900` is the Owner's `r9842` CLI client and `18899` the Go GUI's; this is
+/// `18900` is the maintainer's `r9842` CLI client and `18899` the Go GUI's; this is
 /// the next free number. It is passed to the kernel rather than left to the
 /// OS, so the address in the title bar's chip stays the same across a power
 /// press.
@@ -898,7 +849,7 @@ function NoticeLine() {
 //
 // # 为什么是两张，而不是一张塞两种量纲
 //
-// Owner 的决定：「沿用 mygo 版本的设计。双图表。」Go 版的 `panelPane`
+// maintainer 的决定：「沿用 mygo 版本的设计。双图表。」Go 版的 `panelPane`
 // (`cmd/gui/view.go:344-345`) 把两张卡上下叠着，各自回答一个问题：
 //
 //   卡 1「上行体积对比」——省了多少：柱高是原始明文体积，蓝=实发、绿=省下。
@@ -932,7 +883,7 @@ function NoticeLine() {
 /// A card's deck: the title line, then one sentence stating what the columns
 /// and colours mean.
 ///
-/// The Owner's first clarity complaint was "有柱子但不知道每根代表哪段时间、
+/// The maintainer's first clarity complaint was "有柱子但不知道每根代表哪段时间、
 /// 柱高是总量还是省下量". The title alone cannot answer either. This caption is
 /// the answer, in user language (`柱高 = 该时段上行明文体积（字节）`), and it
 /// never names a field like `up_raw`: a reader should not need the kernel's
@@ -1119,7 +1070,7 @@ const LATENCY_BREAK_RADIUS = 2;
 ///
 /// That is the whole reason there is no 省下的字节 card above this one any
 /// more. A 54pt number saying `1.7 MB` is the same quantity as `省下 86%`
-/// printed at the bottom of this card, and the Go panel — which the Owner
+/// printed at the bottom of this card, and the Go panel — which the maintainer
 /// asked this screen to copy — never had one. Where the number used to live:
 ///
 ///  * **`省下了多少` in absolute bytes** → the second summary line
@@ -1151,7 +1102,7 @@ const LATENCY_BREAK_RADIUS = 2;
 ///
 /// # Height
 ///
-/// `flex: 1` — the Go `Grow(1)`, and the Owner's ruling behind it
+/// `flex: 1` — the Go `Grow(1)`, and the maintainer's ruling behind it
 /// (`view.go:347-354`): both cards answer one question each, so neither gets
 /// the leftover height. The plot fills what the card is given, and the two
 /// summary lines are always printed (an empty card prints its note in the
@@ -2084,14 +2035,6 @@ function RequestRow(props: { record: RecordView }) {
 function StreamTable() {
   return (
     <View testID="stream-table">
-      <View class="flex-row items-center" style={{ marginBottom: 6 }}>
-        <Text class="text-foreground" style={{ fontSize: 11.5, fontWeight: 600 }}>
-          最近请求流
-        </Text>
-        <View class="flex-1" />
-        <Caption>{records().length > 0 ? `最近 ${records().length} 条` : "尚无请求"}</Caption>
-      </View>
-
       {/* Column names, once, so the row shape is readable without guessing. */}
       <View class="flex-row items-center" style={{ gap: 8, paddingBottom: 5 }}>
         <View style={{ width: 6 }} />
@@ -2121,9 +2064,6 @@ function StreamTable() {
           <Text class="text-muted-foreground" style={{ fontSize: 12.5 }}>
             还没有请求经过隧道
           </Text>
-          <Text class="text-muted-foreground" style={{ fontSize: 11, lineHeight: 15 }}>
-            每一条都会显示原始字节、线上字节和它实际用的编码
-          </Text>
         </View>
       ) : (
         <Scroll style={{ maxHeight: 320, marginTop: 2 }} contentStyle={{ gap: 0 }}>
@@ -2142,24 +2082,6 @@ function StreamTable() {
         </Scroll>
       )}
 
-      {/* The legend, in the colours the rows use. Without it "dcz2" and a
-          green dot are vocabulary the reader must already own; with it the
-          screen teaches its own three cases. */}
-      <Divider style={{ marginTop: 10 }} />
-      <View class="flex-row items-center" style={{ marginTop: 8, gap: 12, flexWrap: "wrap" }}>
-        <View class="flex-row items-center" style={{ gap: 5 }}>
-          <Dot tone="hit" size={6} />
-          <Caption>dcz2 命中 · 复用基线</Caption>
-        </View>
-        <View class="flex-row items-center" style={{ gap: 5 }}>
-          <Dot tone="miss" size={6} />
-          <Caption>zstd 未命中 · 无基线</Caption>
-        </View>
-        <View class="flex-row items-center" style={{ gap: 5 }}>
-          <Dot tone="plain" size={6} />
-          <Caption>identity · 未压缩</Caption>
-        </View>
-      </View>
     </View>
   );
 }
@@ -2186,29 +2108,9 @@ function StreamTable() {
 // Go 版**没有**请求流。它是本版自己加的证据表（一行一条请求、两端的字节、
 // 比值、编码）。删掉它就是丢信息，所以它搬进设置页而不是消失：这是「诊断」
 // 类内容，Go 版把诊断都放在设置页（`routesSection`、保留期、更新行）。
-// 主屏因此只剩 Owner 要求的两张图，与 Go 版一致。
+// 主屏因此只剩 maintainer 要求的两张图，与 Go 版一致。
 //
 // 「展开高级」不再需要：线路表就在「连接」组里，一眼看得见；它只有三行。
-
-/// A settings group's title: 11px, semibold, one line, with the Go `groupTitle`
-/// spacing (a first group gets less room above).
-function GroupTitle(props: { text: string; first?: boolean }) {
-  return (
-    <Text
-      class="text-foreground"
-      style={{
-        fontSize: 11,
-        fontWeight: 600,
-        letterSpacing: 0.8,
-        lineHeight: 15,
-        paddingTop: props.first ? 4 : 14,
-        paddingBottom: 4,
-      }}
-    >
-      {props.text}
-    </Text>
-  );
-}
 
 /// A small pill of text: a route's kind, or 已停用.
 ///
@@ -2228,10 +2130,11 @@ function Tag(props: { text: string }) {
   );
 }
 
-/// `直连 / 代理 / 中转`, the three kinds the Go GUI configures.
+/// The four route kinds the GUI configures.
 function kindLabel(kind: Route["kind"]): string {
   if (kind === "proxy") return "代理";
   if (kind === "relay") return "中转";
+  if (kind === "service") return "HTTPS";
   return "直连";
 }
 
@@ -2242,6 +2145,7 @@ function kindLabel(kind: Route["kind"]): string {
 /// cannot name a kind differently — the row's tag and the dropdown's choice
 /// have to say the same word about the same route.
 const KIND_ITEMS: { value: string; title: string }[] = [
+  { value: "service", title: "HTTPS" },
   { value: "direct", title: "直连" },
   { value: "proxy", title: "代理" },
   { value: "relay", title: "中转" },
@@ -2334,35 +2238,6 @@ function Field(props: {
       size="sm"
       style={{ flex: 1, height: 30 }}
     />
-  );
-}
-
-/// The one-line explanation under a field: **what this is**, and **what to
-/// type**. The Go `configField` has no such line, and the Owner's report is
-/// exactly what its absence costs: 「和 Golang 不完全一致，我都看不明白，更别说
-/// 小白」 — a label like `SNI` names the field without saying what a correct
-/// value looks like, so the only way to learn it was to fail a handshake.
-///
-/// It is deliberately **not** inside the `SettingRow`: the row is a
-/// label-and-control grid, and a second line in it would either widen the
-/// label column for every row or break the x-alignment that makes the rows
-/// read as a table. So it hangs below, indented to the control's left edge
-/// (`LABEL_WIDTH + 12`), where it belongs to the field above it.
-const LABEL_WIDTH = 84;
-function Hint(props: { children?: unknown; testID?: string }) {
-  return (
-    <Text
-      testID={props.testID}
-      class="text-muted-foreground"
-      style={{
-        fontSize: 10.5,
-        lineHeight: 14,
-        paddingLeft: LABEL_WIDTH + 12,
-        paddingBottom: 2,
-      }}
-    >
-      {props.children as never}
-    </Text>
   );
 }
 
@@ -2469,10 +2344,6 @@ function RouteRow(props: {
   probe: () => ProbeState;
   onDelete: () => void;
 }) {
-  // The long explanation a proxy-path failure carries is folded away: the
-  // row's note stays one line (#23), and the advice is opened by whoever
-  // asked "why".
-  const showHint = signal(false);
   return (
     <View
       testID={`route-${props.route().id}`}
@@ -2515,11 +2386,6 @@ function RouteRow(props: {
         {props.route().serverName ? ` · SNI ${props.route().serverName}` : ""}
         {props.route().proxy ? ` · 代理 ${props.route().proxy}` : ""}
       </Text>
-      {props.route().disabledWhy ? (
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
-          未启用：{props.route().disabledWhy}
-        </Text>
-      ) : null}
       <View class="flex-row items-center" style={{ gap: 8, paddingTop: 2 }}>
         <Toggle
           testID={`switch-route-${props.index()}-enabled`}
@@ -2527,9 +2393,6 @@ function RouteRow(props: {
           checked={props.route().enabled}
           onChange={(checked) => props.onEdit(props.index(), { enabled: checked })}
         />
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          启用
-        </Text>
         <View class="flex-1" />
         <GlassButton
           testID={`edit-route-${props.index()}`}
@@ -2557,53 +2420,25 @@ function RouteRow(props: {
           onPress={() => props.onDelete()}
         />
       </View>
-      <Text
-        testID={`probe-note-${props.index()}`}
-        style={{
-          fontSize: 10,
-          lineHeight: 14,
-          numberOfLines: 1,
-          color:
-            props.probe().phase === "ok"
-              ? token("success")
-              : props.probe().phase === "failed"
-                ? token("danger")
-                : token("muted-foreground"),
-        }}
-        accessibilityDescription={probeNoteFullText(props.probe())}
-      >
-        {probeLine(props.probe())}
-      </Text>
-      {probeHint(props.probe()) ? (
-        <View style={{ paddingBottom: 2 }}>
-          <View
-            role="button"
-            testID={`probe-hint-${props.index()}`}
-            accessibilityLabel="测试连接失败的排查建议"
-            accessibilityState={{ expanded: showHint() }}
-            class="flex-row items-center"
-            style={{ paddingVertical: 3, gap: 4 }}
-            hoverStyle={{ backgroundColor: token("hover") }}
-            onPress={() => showHint.set(!showHint())}
-          >
-            <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-              {showHint() ? "▾" : "▸"}
-            </Text>
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-              怎么排查
-            </Text>
-          </View>
-          <If when={showHint()}>
-            <Text
-              testID={`probe-hint-body-${props.index()}`}
-              class="text-muted-foreground"
-              style={{ fontSize: 10.5, lineHeight: 15, paddingLeft: 10 }}
-            >
-              {probeHint(props.probe())}
-            </Text>
-          </If>
-        </View>
-      ) : null}
+      <If when={probeLine(props.probe()) !== ""}>
+        <Text
+          testID={`probe-note-${props.index()}`}
+          style={{
+            fontSize: 10,
+            lineHeight: 14,
+            numberOfLines: 1,
+            color:
+              props.probe().phase === "ok"
+                ? token("success")
+                : props.probe().phase === "failed"
+                  ? token("danger")
+                  : token("muted-foreground"),
+          }}
+          accessibilityDescription={probeNoteFullText(props.probe())}
+        >
+          {probeLine(props.probe())}
+        </Text>
+      </If>
     </View>
   );
 }
@@ -2622,13 +2457,11 @@ function RouteEditor(props: {
   onCancel: () => void;
   onSave: () => void;
 }) {
-  const showHint = signal(false);
   return (
     <SmallWindow
       variant="bottom"
       testID="route-editor"
       title="编辑线路"
-      kindLabel="节点"
       windowBackdrop={props.windowBackdrop}
       brand={{ name: "reply9842", glyph: "R" }}
       footer={
@@ -2660,11 +2493,10 @@ function RouteEditor(props: {
             testID={`field-route-${props.index()}-id`}
             label="线路名称"
             value={props.route().id}
-            placeholder="如 Rust 28444 / 香港"
+            placeholder="线路名称"
             onChange={(value) => props.onEdit({ id: value })}
           />
         </SettingRow>
-        <Hint>这一行的名字，只用来在统计和日志里认这条线路；同名会被拒绝。</Hint>
         <SettingRow label="类型">
           <Choice
             testID={`choice-route-${props.index()}-kind`}
@@ -2679,50 +2511,34 @@ function RouteEditor(props: {
             }
           />
         </SettingRow>
-        <Hint>
-          直连 = 本机直接连服务器；代理 = 先连本机 Clash 之类的 HTTP 代理再出去；
-          中转 = 服务端再转发一跳（本版与直连同一路径，只是标签不同）。
-        </Hint>
         <SettingRow label="服务器">
           <Field
             testID={`field-route-${props.index()}-server`}
             label="服务器地址"
             value={props.route().server}
-            placeholder="118.26.39.57:28444"
+            placeholder="host:port"
             onChange={(value) => props.onEdit({ server: value })}
           />
         </SettingRow>
-        <Hint>
-          服务器地址，host:port 格式，如 118.26.39.57:28444。直连填服务端真实地址。
-        </Hint>
         <SettingRow label="SNI">
           <Field
             testID={`field-route-${props.index()}-sni`}
             label="证书域名"
             value={props.route().serverName ?? ""}
-            placeholder="magpie.aiweb.xin"
+            placeholder="host.example.com"
             onChange={(value) => props.onEdit({ serverName: value === "" ? undefined : value })}
           />
         </SettingRow>
-        <Hint>
-          TLS 证书上的域名。留空则用服务器地址里的主机名（填 118.26.39.57 就会用
-          118.26.39.57，证书对不上）；证书签给别的名字时，填证书上的域名。
-        </Hint>
         <If when={props.route().kind === "proxy"}>
           <SettingRow label="代理">
             <Field
               testID={`field-route-${props.index()}-proxy`}
               label="代理地址"
               value={props.route().proxy ?? ""}
-              placeholder="http://127.0.0.1:17890"
+              placeholder="http://127.0.0.1:3128"
               onChange={(value) => props.onEdit({ proxy: value === "" ? undefined : value })}
             />
           </SettingRow>
-          <Hint>
-            本机代理的完整 URL，必须带协议头，如 http://127.0.0.1:17890（Clash 的混合端口）。
-            支持 http://（HTTP CONNECT）、https://（TLS 代理）、socks5:// / socks5h://（含用户名密码）。
-            认证写在 URL 里：http://user:pass@127.0.0.1:17890 或 socks5://user:pass@127.0.0.1:1080。
-          </Hint>
         </If>
         <SettingRow label="启用">
           <Toggle
@@ -2731,61 +2547,25 @@ function RouteEditor(props: {
             checked={props.route().enabled}
             onChange={(checked) => props.onEdit({ enabled: checked })}
           />
-          <Text class="text-muted-foreground" style={{ fontSize: 10.5, flex: 1 }}>
-            「启用」只决定这条线路参不参与选路，不影响「测试连接」。
-          </Text>
         </SettingRow>
-        <Text
-          testID="editor-probe-note"
-          style={{
-            fontSize: 10.5,
-            lineHeight: 14,
-            color:
-              props.probe().phase === "ok"
-                ? token("success")
-                : props.probe().phase === "failed"
-                  ? token("danger")
-                  : token("muted-foreground"),
-          }}
-          accessibilityDescription={probeNoteFullText(props.probe())}
-        >
-          {probeLine(props.probe())}
-        </Text>
-        {probeHint(props.probe()) ? (
-          <View style={{ paddingBottom: 2 }}>
-            <View
-              role="button"
-              testID="editor-probe-hint"
-              accessibilityLabel="测试连接失败的排查建议"
-              accessibilityState={{ expanded: showHint() }}
-              class="flex-row items-center"
-              style={{ paddingVertical: 3, gap: 4 }}
-              hoverStyle={{ backgroundColor: token("hover") }}
-              onPress={() => showHint.set(!showHint())}
-            >
-              <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-                {showHint() ? "▾" : "▸"}
-              </Text>
-              <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-                怎么排查
-              </Text>
-            </View>
-            <If when={showHint()}>
-              <Text
-                testID="editor-probe-hint-body"
-                class="text-muted-foreground"
-                style={{ fontSize: 10.5, lineHeight: 15, paddingLeft: 10 }}
-              >
-                {probeHint(props.probe())}
-              </Text>
-            </If>
-          </View>
-        ) : null}
-        {props.route().disabledWhy ? (
-          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
-            未启用：{props.route().disabledWhy}
+        <If when={probeLine(props.probe()) !== ""}>
+          <Text
+            testID="editor-probe-note"
+            style={{
+              fontSize: 10.5,
+              lineHeight: 14,
+              color:
+                props.probe().phase === "ok"
+                  ? token("success")
+                  : props.probe().phase === "failed"
+                    ? token("danger")
+                    : token("muted-foreground"),
+            }}
+            accessibilityDescription={probeNoteFullText(props.probe())}
+          >
+            {probeLine(props.probe())}
           </Text>
-        ) : null}
+        </If>
       </Scroll>
     </SmallWindow>
   );
@@ -2815,9 +2595,7 @@ function closeRouteEditor(): void {
 function editRouteEditor(patch: Partial<Route>): void {
   const before = routeEditorDraft();
   if (!before) return;
-  const withDefaults: Partial<Route> =
-    patch.enabled === true ? { ...patch, disabledWhy: undefined } : patch;
-  routeEditorDraft.set({ ...before, ...withDefaults });
+  routeEditorDraft.set({ ...before, ...patch });
   if (DIAL_FIELDS.some((field) => field in patch)) {
     routeEditorProbeSeq += 1;
     routeEditorProbe.set({ phase: "idle" });
@@ -2883,76 +2661,6 @@ function saveRouteEditor(): void {
   if (probe.phase === "ok" || probe.phase === "failed") next[edited.id] = probe;
   routeProbes.set(next);
   closeRouteEditor();
-}
-
-/// The worked example, folded away behind a trigger.
-///
-/// # Why it exists
-///
-/// The Owner's report was 「和 Golang 不完全一致，我都看不明白，更别说小白」
-/// and the requirement that a mid-level programmer can get a working
-/// configuration from intuition or from an error message. Hints explain each
-/// field; this example shows the **combination** — the deployment this app's
-/// defaults describe (a direct connection to the remote Rust server). A field
-/// explained alone still leaves "which values go together" unanswered, and
-/// that is the step a first-time user fails on.
-///
-/// Closed by default: the settings card is already long, and an open
-/// five-line block would push the route rows below the fold on a small
-/// window. `Collapsible` keeps the trigger's role and keyboard; the panel is
-/// the app's own text.
-function ExampleConfig() {
-  const open = signal(false);
-  return (
-    <View style={{ paddingBottom: 4 }}>
-      <View
-        role="button"
-        testID="toggle-example"
-        accessibilityLabel="示例配置"
-        accessibilityState={{ expanded: open() }}
-        class="flex-row items-center"
-        style={{ paddingVertical: 3, gap: 4 }}
-        hoverStyle={{ backgroundColor: token("hover") }}
-        onPress={() => open.set(!open())}
-      >
-        <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-          {open() ? "▾" : "▸"}
-        </Text>
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          示例配置：直连远程 Rust 服务端
-        </Text>
-      </View>
-      <If when={open()}>
-        <View
-          testID="example-config"
-          class="rounded-(--radius-control) border border-glass-edge"
-          style={{
-            padding: 8,
-            marginTop: 2,
-            gap: 2,
-            backgroundColor: token("field"),
-          }}
-        >
-          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14 }}>
-            默认线路就是这组值，照着填即可：
-          </Text>
-          <Text
-            class="text-muted-foreground"
-            style={{ fontSize: 10.5, lineHeight: 15, fontVariant: ["tabular-nums"] }}
-          >
-            类型　直连{"\n"}
-            服务器 118.26.39.57:28444{"\n"}
-            证书域名 magpie.aiweb.xin{"\n"}
-            启用　开
-          </Text>
-          <Text class="text-muted-foreground" style={{ fontSize: 10, lineHeight: 14, paddingTop: 3 }}>
-            证书域名必须是服务端证书上的名字：这里连的是 IP，但证书签给
-            magpie.aiweb.xin，留空会用 IP 而握手失败。
-          </Text>
-        </View>
-      </If>
-    </View>
-  );
 }
 
 /// The settings tab: five sections on the floating canvas card, with no nested
@@ -3144,7 +2852,7 @@ async function runUpdateCheck(): Promise<void> {
       updateStatus.update((now) => ({
         ...now,
         state: "error",
-        error: "当前环境不支持自动更新（开发运行或网页版）；打包后的应用才启用签名更新，请手动下载安装包",
+        error: "当前环境不支持自动更新",
       }));
       return;
     }
@@ -3152,7 +2860,7 @@ async function runUpdateCheck(): Promise<void> {
       updateStatus.update((now) => ({
         ...now,
         state: "error",
-        error: "当前环境不支持自动更新（开发运行或网页版），请手动下载安装包",
+        error: "当前环境不支持自动更新",
       }));
       return;
     }
@@ -3214,7 +2922,7 @@ async function applyUpdate(): Promise<void> {
   const status = updateStatus();
   if (updateActionBusy || !status.updateAvailable) return;
   if (!status.canInstall) {
-    updateStatus.update((now) => ({ ...now, state: "error", error: "当前平台不支持自动安装，请手动下载安装包" }));
+    updateStatus.update((now) => ({ ...now, state: "error", error: "当前平台不支持自动安装" }));
     return;
   }
   updateActionBusy = true;
@@ -3266,6 +2974,61 @@ function changeCheckOnLaunch(checked: boolean): void {
   }
 }
 
+type ConfigPayload = {
+  version: 1;
+  routes: Route[];
+};
+
+function serializeRouteConfig(routes: Route[]): string {
+  return JSON.stringify({ version: 1, routes } satisfies ConfigPayload, null, 2);
+}
+
+function parseRouteConfig(text: string): Route[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("配置不是有效 JSON");
+  }
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { routes?: unknown }).routes)
+      ? (raw as { routes: unknown[] }).routes
+      : null;
+  if (!list || list.length === 0) throw new Error("配置缺少 routes");
+  const routes: Route[] = [];
+  const ids = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== "object") throw new Error("线路格式无效");
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    const kind = obj.kind;
+    if (!id) throw new Error("线路名称不能为空");
+    if (ids.has(id)) throw new Error(`线路名称重复：${id}`);
+    if (kind !== "service" && kind !== "direct" && kind !== "proxy" && kind !== "relay") {
+      throw new Error(`线路类型无效：${String(kind)}`);
+    }
+    const server = typeof obj.server === "string" ? obj.server.trim() : "";
+    const serverName = typeof obj.serverName === "string" && obj.serverName.trim() !== ""
+      ? obj.serverName.trim() : undefined;
+    const proxy = typeof obj.proxy === "string" && obj.proxy.trim() !== ""
+      ? obj.proxy.trim() : undefined;
+    if (kind === "proxy" && !proxy) throw new Error(`「${id}」缺少代理地址`);
+    ids.add(id);
+    routes.push({
+      id,
+      kind,
+      server,
+      ...(serverName ? { serverName } : {}),
+      ...(proxy ? { proxy } : {}),
+      ...(obj.insecure === true ? { insecure: true } : {}),
+      enabled: obj.enabled !== false,
+    });
+  }
+  if (!routes.some((route) => route.enabled)) throw new Error("至少启用一条线路");
+  return routes;
+}
+
 function SettingsPane(props: {
   selected: () => string;
   onSelect: (id: string) => void;
@@ -3278,27 +3041,16 @@ function SettingsPane(props: {
   /// The draft's routes, replaced immutably so a signal's equality check sees
   /// a change. Every edit goes through here: one write path, one shape.
   ///
-  /// Two pieces of state are derived from a route's fields, and an edit must
-  /// not leave either describing the values that are no longer there:
-  ///
-  ///  * `disabledWhy` is the **default** row's reason for shipping switched
-  ///    off. Once the user enables the row the sentence is false — the
-  ///    screenshot case was a green switch above 「未启用：…」 — so enabling
-  ///    drops it. Re-disabling later has no replacement sentence; the label
-  ///    would be a guess, and 已停用 already says the state.
-  ///  * a probe result describes the fields it dialled. Editing the kind,
-  ///    server, SNI, proxy or verification leaves the old result on screen
-  ///    as if it were about the new values, which is the same misattribution
-  ///    #22/#23 fixed in the kernel, one layer up. Only `enabled` is exempt:
-  ///    it does not change what a probe dials.
+  /// A probe result describes the fields it dialled. Editing the kind, server,
+  /// SNI, proxy or verification leaves the old result on screen as if it were
+  /// about the new values, so those fields clear the stored probe. Only
+  /// `enabled` is exempt: it does not change what a probe dials.
   function edit(index: number, patch: Partial<Route>): void {
     const routes = draftRoutes();
     const before = routes[index];
     if (!before) return;
-    const withDefaults =
-      patch.enabled === true ? { ...patch, disabledWhy: undefined } : patch;
     draftRoutes.set(
-      routes.map((route, at) => (at === index ? { ...route, ...withDefaults } : route)),
+      routes.map((route, at) => (at === index ? { ...route, ...patch } : route)),
     );
     if (DIAL_FIELDS.some((field) => field in patch)) {
       const next = { ...routeProbes() };
@@ -3333,6 +3085,36 @@ function SettingsPane(props: {
         routeProbes.set({ ...routeProbes(), [id]: { phase: "failed", message } });
       },
     );
+  }
+
+  async function exportRoutesConfig(): Promise<void> {
+    const payload = serializeRouteConfig(draftRoutes());
+    try {
+      const outcome = await Clipboard.writeText(payload);
+      if (outcome === "failed") throw new Error("系统剪贴板不可用");
+      applyNote.set("已复制配置");
+      applyNoteErr.set(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      applyNote.set(`复制失败：${message}`);
+      applyNoteErr.set(true);
+    }
+  }
+
+  async function importRoutesConfig(): Promise<void> {
+    try {
+      const text = await Clipboard.readText();
+      if (!text.trim()) throw new Error("剪贴板为空");
+      const imported = parseRouteConfig(text);
+      draftRoutes.set(imported);
+      routeProbes.set({});
+      applyNote.set(`已导入 ${imported.length} 条线路，点「立即应用」生效`);
+      applyNoteErr.set(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      applyNote.set(`导入失败：${message}`);
+      applyNoteErr.set(true);
+    }
   }
 
   /// The real 立即应用: validate, replace the kernel's configuration, restart
@@ -3408,7 +3190,6 @@ function SettingsPane(props: {
     <If when={section() === id}>
       <View testID={`settings-section-${id}`} style={{ gap: 2 }}>
         <If when={id === "routes"}>
-          <GroupTitle text="监听" first />
           {/* 监听地址: editable, but the kernel holds its socket — the row
               says 「需重启生效」 and the apply restarts when it runs. */}
           <SettingRow testID="setting-listen" label="监听地址">
@@ -3421,16 +3202,10 @@ function SettingsPane(props: {
               onSubmit={() => apply()}
             />
           </SettingRow>
-          <Hint>
-            本机 HTTP 入口：客户端（r9842 CLI、别的程序）把请求发到这个地址。host 只能是
-            127.0.0.1 / 0.0.0.0 / localhost，端口 1–65535。
-          </Hint>
-          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 2 }}>
-            监听地址改动要重新绑定，点「立即应用」时隧道会短暂重启。
-          </Text>
+
           {portFallback() ? (
             <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 4 }}>
-              {LISTEN_PORT} 已被占用，本实例在临时端口；指向上面这个地址才对。
+              {LISTEN_PORT} 已占用，当前端口 {port()}。
             </Text>
           ) : null}
           <SettingRow
@@ -3457,7 +3232,6 @@ function SettingsPane(props: {
           </SettingRow>
           <Divider style={{ marginVertical: 8 }} />
 
-          <GroupTitle text="线路" />
           {/* The route list: compact rows; field editing opens the dedicated
               `route-editor` SmallWindow. Each row reads its accessors inline,
               so draft changes re-render the row that owns them. */}
@@ -3483,14 +3257,13 @@ function SettingsPane(props: {
               />
             )}
           </Each>
-          <View class="flex-row" style={{ paddingVertical: 6, gap: 6 }}>
-            <View
-              role="button"
-              accessibilityLabel="添加线路"
+          <View class="flex-row" style={{ paddingVertical: 6, gap: 6, flexWrap: "wrap" }}>
+            <GlassButton
               testID="add-route"
-              class="rounded-(--radius-control) border border-glass-control-rim bg-glass-control px-3"
-              style={{ paddingVertical: 4 }}
-              hoverStyle={{ backgroundColor: token("hover") }}
+              label="添加线路"
+              icon="plus"
+              size="sm"
+              variant="secondary"
               onPress={() =>
                 draftRoutes.set([
                   ...draftRoutes(),
@@ -3502,21 +3275,25 @@ function SettingsPane(props: {
                   },
                 ])
               }
-            >
-              <Text class="text-foreground" style={{ fontSize: 11 }}>
-                ＋ 添加线路
-              </Text>
-            </View>
-            <View class="flex-1" />
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-              点「编辑」在独立窗口修改节点参数
-            </Text>
+            />
+            <GlassButton
+              testID="export-config"
+              label="复制配置"
+              size="sm"
+              variant="secondary"
+              onPress={() => void exportRoutesConfig()}
+            />
+            <GlassButton
+              testID="import-config"
+              label="粘贴导入"
+              size="sm"
+              variant="secondary"
+              onPress={() => void importRoutesConfig()}
+            />
           </View>
-          <ExampleConfig />
         </If>
 
         <If when={id === "general"}>
-          <GroupTitle text="应用行为" first />
           <SettingRow label="开机自启">
             {loginItemAvailable() === false ? (
               <Text class="text-muted-foreground" style={{ fontSize: 11, flex: 1 }}>
@@ -3540,14 +3317,10 @@ function SettingsPane(props: {
                     void Application.setLaunchAtLogin(checked).then(reread, reread);
                   }}
                 />
-                <Text class="text-muted-foreground" style={{ fontSize: 10.5, flex: 1 }}>
-                  登录后自动驻留托盘，下次登录生效
-                </Text>
               </>
             )}
           </SettingRow>
           <Divider style={{ marginVertical: 8 }} />
-          <GroupTitle text="内核与显示" />
           <SettingRow label="保留期">
             <Field
               testID="field-history-mb"
@@ -3559,27 +3332,7 @@ function SettingsPane(props: {
                 if (Number.isFinite(parsed) && parsed > 0) draftHistoryMb.set(parsed);
               }}
             />
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5, fontVariant: ["tabular-nums"] }}>
-              内核 {formatMiB(listener.historyBytes)}
-            </Text>
           </SettingRow>
-          <Hint>
-            磁盘上留多少 delta 基线（不是日志，是压缩用的历史报文），单位 MiB；改完点「立即应用」生效。
-          </Hint>
-          <Divider style={{ marginVertical: 8 }} />
-          <SettingRow testID="setting-retain-window" label="日志保留">
-            <Text
-              class="text-muted-foreground"
-              style={{ flex: 1, fontSize: 11, fontVariant: ["tabular-nums"] }}
-            >
-              内核不支持：不落盘请求历史，只有内存里最近 50 条请求
-            </Text>
-          </SettingRow>
-          <Hint>
-            Go 版把带时间戳的统计写进 client-stats.json 并按小时/天淘汰；Rust 链路不写这份文件，
-            请求流只有内存里一个 50 条的环（重启即清空）。磁盘上唯一的保留是 delta 基线，
-            按字节预算淘汰（见上面的保留期）。没有「留多久」可调，所以这一行是事实，不是下拉。
-          </Hint>
           <Divider style={{ marginVertical: 8 }} />
           <SettingRow label="显示区间">
             <Choice
@@ -3596,14 +3349,9 @@ function SettingsPane(props: {
               }}
             />
           </SettingRow>
-          <Hint>
-            两张图的横轴跨度（每格 = 跨度 ÷ 30）：{windowLabel(windowMs())} 是每格{" "}
-            {slotLabel(windowMs())}。只影响绘图与摘要，不改内核配置。
-          </Hint>
         </If>
 
         <If when={id === "update"}>
-          <GroupTitle text="当前版本" first />
           <SettingRow testID="setting-update-version" label="版本信息">
             <Text
               testID="update-version"
@@ -3613,11 +3361,7 @@ function SettingsPane(props: {
               {updateVersionLine(updateStatus(), currentAppVersion())}
             </Text>
           </SettingRow>
-          <Hint>
-            此版本与应用内自动更新一致（`apps/gui/nsh.json` 的 version，与 npm 包同步）。
-          </Hint>
           <Divider style={{ marginVertical: 8 }} />
-          <GroupTitle text="自动更新" />
           <SettingRow label="自动更新">
             <Toggle
               testID="switch-auto-update"
@@ -3631,24 +3375,16 @@ function SettingsPane(props: {
               class="text-muted-foreground"
               style={{ flex: 1, fontSize: 10.5, lineHeight: 14 }}
             >
-              {updaterPresent() === true
-                ? "启动时检查签名更新清单；有新版本时可下载并重启"
-                : updaterPresent() === false
-                  ? "当前环境不支持自动更新（开发运行或网页版）"
-                  : "正在读取更新配置…"}
+              {updaterPresent() === false ? "当前环境不支持自动更新" : ""}
             </Text>
           </SettingRow>
-          <Hint>
-            更新源：{updateLineLabel(updateSettings().line)}；清单由发版流程用 Ed25519 签名，
-            客户端以 `nsh.json` 的 updater.publicKey 校验后才接受。
-          </Hint>
           <SettingRow label="更新镜像">
             <Choice
               testID="choice-update-line"
               label="更新镜像"
               value={() => updateSettings().line}
               items={[
-                { value: "auto", title: "双线路" },
+                { value: "auto", title: "自动" },
                 { value: "proxy", title: "gh-proxy 优先" },
                 { value: "github", title: "GitHub 直连" },
               ]}
@@ -3656,9 +3392,6 @@ function SettingsPane(props: {
               onChange={(value) => changeUpdateLine(value)}
             />
           </SettingRow>
-          <Hint>
-            双线路先试 gh-proxy 再回退 GitHub 直连；单线路失败不会悄悄切换。
-          </Hint>
           <SettingRow label="软件更新">
             <View class="flex-row items-center" style={{ gap: 8 }}>
               <View
@@ -3711,17 +3444,9 @@ function SettingsPane(props: {
                   updateVersionLine(updateStatus(), currentAppVersion())}
             </Text>
           </SettingRow>
-          <Hint>
-            {updateStatus().state === "available"
-              ? `发现 ${updateStatus().latest}（${updateStatus().notes ? updateStatus().notes : "点击下载并安装后重启生效"}）`
-              : updateStatus().state === "up-to-date"
-                ? "已是最新版本"
-                : "按一次真的问签名更新源（nsh/updater）；状态会显示最近一次结果。"}
-          </Hint>
         </If>
 
         <If when={id === "diagnostics"}>
-          <GroupTitle text="内核与失败" first />
           {lastError() ? (
             <Text style={{ fontSize: 10.5, lineHeight: 14, color: token("danger"), paddingBottom: 3 }}>
               启动失败 {failures()} 次 · {lastError()}
@@ -3742,7 +3467,6 @@ function SettingsPane(props: {
             </Text>
           ) : null}
           <Divider style={{ marginVertical: 8 }} />
-          <GroupTitle text="流量" />
           <Text
             class="text-muted-foreground"
             style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], lineHeight: 14 }}
@@ -3750,17 +3474,9 @@ function SettingsPane(props: {
             明文 {formatBytes(runUpRaw())} → 隧道 {formatBytes(runUpWire())} · 下行隧道{" "}
             {formatBytes(runDownWire())}
           </Text>
-          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14 }}>
-            请求体增量编码（dcz2）常开；下行 zstd 关闭，本界面只讲上行
-          </Text>
         </If>
 
         <If when={id === "stream"}>
-          <GroupTitle text="最近请求流" first />
-          <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 6 }}>
-            这一区是证据表：一行一条请求，两端字节、比值与它实际用的编码。Go 版面板没有这张表，
-            它在主屏会让两张图变成它的脚注，所以搬到这里。
-          </Text>
           <StreamTable />
         </If>
       </View>
@@ -3827,11 +3543,6 @@ function dirty(): boolean {
   return appliedKey(draftRoutes()) !== appliedRoutes();
 }
 
-/// A byte count as whole MiB, for the 保留期 row's readback.
-function formatMiB(bytes: number): string {
-  return `${Math.round(bytes / (1024 * 1024))} MiB`;
-}
-
 // ---------------------------------------------------------------------------
 // 健康卡：成功 / 失败，粗颗粒度在卡面，细颗粒度在 hover
 // ---------------------------------------------------------------------------
@@ -3852,7 +3563,7 @@ function healthNow(): HealthTotals {
 ///
 /// # Why it is not one of the two charts
 ///
-/// The Owner's two charts answer 「省了多少」 (volume) and 「现在顺不顺」
+/// The maintainer's two charts answer 「省了多少」 (volume) and 「现在顺不顺」
 /// (traffic + latency) — one question each, equal heights, and the ruling of
 /// 2026-11-14 is that neither may take the leftover height. This card answers
 /// a **third** question, 「有没有失败」, which neither chart can: a 502 that
@@ -3878,7 +3589,7 @@ function healthNow(): HealthTotals {
 ///
 /// # Why a replay hit needs no special case
 ///
-/// The Owner's ruling: 「A 算成功，属于是重试之后成功」. A replay hit is a
+/// The maintainer's ruling: 「A 算成功，属于是重试之后成功」. A replay hit is a
 /// complete response that arrived, so it is already `Completed` and already
 /// inside 成功 — there is nothing to add to the headline. What the client now
 /// *can* do is count them: `ResponseEncoding::Replay` gives every replayed
@@ -3891,7 +3602,7 @@ function healthNow(): HealthTotals {
 /// # The zero state
 ///
 /// A run with no request yet prints 还没有请求 and the sentence 「等第一个
-/// 请求经过本地代理」: a card that has not started counting, not a card
+/// 请求经过本地监听」: a card that has not started counting, not a card
 /// reporting `0%` success. A run where nothing failed prints 全部到达 and
 /// **omits** 失败 from the headline, so the field's appearance is the signal.
 function HealthCard() {
@@ -3907,7 +3618,7 @@ function HealthCard() {
           one for a run that has proven nothing.
 
           The tooltip hangs on this left group rather than on one number: the
-          Owner asked for fine detail on hover, and a reader who wants it
+          maintainer asked for fine detail on hover, and a reader who wants it
           should not have to hit a 7pt dot to get it. */}
       <View
         class="flex-row items-center"
@@ -4070,7 +3781,7 @@ function ErrorHint(props: { record: RecordView }) {
 ///
 /// # Height: two equal cards, and a fixed row that leaves them alone
 ///
-/// Both chart cards are `flex: 1`, the Go `Grow(1)` pair, and the Owner's
+/// Both chart cards are `flex: 1`, the Go `Grow(1)` pair, and the maintainer's
 /// ruling of 2026-11-14 is the whole reason (`view.go:347-354`):
 ///
 /// > 上一版是「主图 grow + 副图定高 156」，实测 228 vs 154，双序列图信息更多
@@ -4082,7 +3793,7 @@ function ErrorHint(props: { record: RecordView }) {
 /// uses a plain `View` (the Go `ui.Column(c).Grow(1)`) rather than the `Scroll`
 /// the settings tab uses — a scrolling panel would let one card's bottom sit
 /// below the fold while the other's fills the viewport, which is exactly the
-/// asymmetry the Owner's note rejects.
+/// asymmetry the maintainer's note rejects.
 ///
 /// `HealthCard` is a **fixed-height** row above that pair, not a third
 /// `flex: 1`: the two charts' ruling is about *them*, and a third card asking
@@ -4370,7 +4081,7 @@ function App() {
           items={SHELL_ITEMS}
           activeId={tab()}
           onNavigate={(id) => tab.set(id === "settings" ? "settings" : "panel")}
-          brand={{ name: "reply9842", subtitle: "隧道客户端", glyph: "R" }}
+          brand={{ name: "reply9842", glyph: "R" }}
           // The panel is a dark, measurement-first screen (the Go panel's
           // material); a light/dark toggle in the chrome would offer an
           // appearance this app has never shipped or tested.

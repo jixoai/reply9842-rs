@@ -206,7 +206,7 @@ async fn only_a_replay_declares_the_replay_encoding() {
     fixture.server.shutdown().await.expect("shutdown");
 }
 
-/// The Owner's original incident: an upstream failure must never be frozen.
+/// The maintainer's original incident: an upstream failure must never be frozen.
 ///
 /// A stored 500 that passes the criteria would be replayed forever, and the
 /// caller would retry against a permanently poisoned cache.

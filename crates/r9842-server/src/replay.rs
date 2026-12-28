@@ -56,7 +56,7 @@
 //!
 //! # The "AI specification" question
 //!
-//! The Owner asked for replay to be gated on "whether the response is correct,
+//! The maintainer asked for replay to be gated on "whether the response is correct,
 //! as judged by an AI-aware specification", not merely on transport success.
 //! **The Go repository contains no such check.** `message_stop`,
 //! `finish_reason`, `stop_reason`, `end_turn`, `[DONE]`, `content_block_stop`
@@ -80,7 +80,7 @@
 //! P1 therefore ships **structural** criteria only. Adding semantic checks
 //! means choosing a set of terminal markers per API dialect, and a false
 //! rejection silently disables the optimization for valid traffic — that is a
-//! design decision for the Owner, tracked as a separate discussion rather than
+//! design decision for the maintainer, tracked as a separate discussion rather than
 //! guessed at here. [`ReplayReject`] names the reasons so a future semantic
 //! judge can be added without changing the call sites.
 

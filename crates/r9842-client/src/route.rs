@@ -1435,7 +1435,7 @@ mod tests {
     fn service_route_shares_the_capacity_pool() {
         let policy = RoutePolicy::new(&[
             route("ip-direct", 1.0),
-            crate::config::RouteConfig::service("service-direct", "magpie.aiweb.xin:443"),
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443"),
         ])
         .unwrap();
         // Both routes are probed once, then share the weighted pool: service
@@ -1531,7 +1531,7 @@ mod tests {
     fn service_only_configuration_is_selectable() {
         let policy = RoutePolicy::new(&[crate::config::RouteConfig::service(
             "service-direct",
-            "magpie.aiweb.xin:443",
+            "tunnel.example.com:443",
         )])
         .unwrap();
         let choice = policy.pick(1000, &[]).unwrap();

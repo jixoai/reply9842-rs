@@ -557,7 +557,7 @@ impl Connection {
         // A retained response is immutable once written, so with a disk region
         // its body is spooled as the pump produces it and read back with
         // `pread`. That keeps the resident cost at the index instead of the
-        // body — the Owner's rule, "持久化后，后续就是流式读取而已". Without a
+        // body — the maintainer's rule, "持久化后，后续就是流式读取而已". Without a
         // region there is nothing to spool to, so retention falls back to
         // keeping chunks in RAM, bounded by the clamped budget.
         //
@@ -1031,13 +1031,13 @@ impl Connection {
         //    that string (`pipeline::encoding_name`) — a replay that suddenly
         //    reads as `zstd` is an observability regression in the one place
         //    replay is visible at all.
-        // 2. Replay is 0.19% of traffic (Owner's figure, issue #16). Compressing
+        // 2. Replay is 0.19% of traffic (maintainer's figure, issue #16). Compressing
         //    it buys a rounding error of bandwidth and costs a protocol
-        //    decision, which the Owner explicitly reserved for themselves.
+        //    decision, which the maintainer explicitly reserved for themselves.
         // 3. The alternative is not "compress then lie": it is a head flag
         //    (`RESPONSE_HEAD.flags` carries the provenance bit, `encoding`
         //    answers only "how do I decode"), which is a wire change. That is
-        //    the Owner's call, not this change's.
+        //    the maintainer's call, not this change's.
         //
         // So `encoder: None` here is deliberate, not an oversight: this is the
         // one response path whose encoding is pinned to plaintext. A future

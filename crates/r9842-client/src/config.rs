@@ -123,7 +123,7 @@ pub struct FeaturePolicy {
     /// previous behaviour — the client simply does not set the request flag,
     /// and the server has nothing to serve.
     ///
-    /// Default `On`: "on by default, switchable" is the Owner's requirement.
+    /// Default `On`: "on by default, switchable" is the maintainer's requirement.
     #[serde(default = "toggle_on", deserialize_with = "deserialize_auto_as_on")]
     pub replay: Toggle,
 }
@@ -300,7 +300,7 @@ pub enum RouteTarget {
         proxy: String,
     },
     /// 服务直连: speak plain HTTPS (ALPN `http/1.1`) to the upstream service
-    /// (for example an EdgeOne-fronted API) without the reply9842 tunnel.
+    /// (for example an CDN edge-fronted API) without the reply9842 tunnel.
     ///
     /// This line competes in the same capacity-weighted route pool as tunnel
     /// routes; the request is forwarded as normalized HTTP over TLS to
@@ -472,8 +472,8 @@ pub const DEFAULT_TUNNEL_PORT: u16 = 28443;
 
 /// Parses a configured source address.
 ///
-/// Accepts a bare IP (`192.168.1.106`) or `IP:PORT` with any port
-/// (`192.168.1.106:0`, `[::1]:0`), which is the Go reference's spelling
+/// Accepts a bare IP (`192.0.2.10`) or `IP:PORT` with any port
+/// (`192.0.2.10:0`, `[::1]:0`), which is the Go reference's spelling
 /// (`Dialer.localAddr` in `internal/transport/tunnel.go` joins a bare IP with
 /// `:0` before resolving). Ports are meaningless for binding an outbound
 /// source address — the kernel picks an ephemeral one — but accepting `:0`
@@ -501,7 +501,7 @@ fn parse_local_addr(value: Option<&str>) -> Result<Option<std::net::IpAddr>, cra
     let invalid = || crate::ClientError::Config {
         message: format!(
             "local_addr {raw:?} is not an IP address: expected a bare IP such as \
-             `192.168.1.106` or `IP:PORT` such as `192.168.1.106:0`"
+             `192.0.2.10` or `IP:PORT` such as `192.0.2.10:0`"
         ),
     };
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
@@ -626,8 +626,8 @@ pub struct Config {
     pub history_bytes: u64,
     /// Client-level default source address for **direct** routes.
     ///
-    /// Accepted spellings are a bare IP (`192.168.1.106`) or `IP:PORT`
-    /// (`192.168.1.106:0`, `[::1]:0`). `normalize` parses it once, then copies
+    /// Accepted spellings are a bare IP (`192.0.2.10`) or `IP:PORT`
+    /// (`192.0.2.10:0`, `[::1]:0`). `normalize` parses it once, then copies
     /// the IP into every direct route that has no source address of its own,
     /// and rewrites the field to the canonical `IpAddr::to_string()` form — so
     /// the value read back after `normalize` is the address that will be
@@ -649,7 +649,7 @@ pub struct Config {
     /// Ordered routes; empty means one direct route to `server`.
     pub routes: Vec<RouteConfig>,
     /// Extra request headers injected after normalization (for example the
-    /// Token API's Magpie API key). A name listed here replaces any client
+    /// upstream API key). A name listed here replaces any client
     /// value of the same name (case-insensitively); `Host` and hop-by-hop
     /// headers are refused at normalization. Values may be secrets and are
     /// never logged.
@@ -904,27 +904,27 @@ mod tests {
     #[test]
     fn a_direct_route_inherits_the_client_default() {
         let mut config = base_config();
-        config.local_addr = Some(" 192.168.1.106 ".to_owned());
+        config.local_addr = Some(" 192.0.2.10 ".to_owned());
         config.routes = vec![RouteConfig::direct("plain", "tunnel.example.com:28443")];
         let normalized = config.normalize().expect("normalizes");
         assert_eq!(
             direct_route_local_addr(&normalized, 0),
-            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 106)))
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
         );
         // The field itself is canonicalized, so a reader sees the address
         // that will actually be bound.
-        assert_eq!(normalized.local_addr.as_deref(), Some("192.168.1.106"));
+        assert_eq!(normalized.local_addr.as_deref(), Some("192.0.2.10"));
     }
 
     /// The synthesized default route also inherits the client default.
     #[test]
     fn the_synthesized_default_route_inherits_the_client_default() {
         let mut config = base_config();
-        config.local_addr = Some("192.168.1.106:0".to_owned());
+        config.local_addr = Some("192.0.2.10:0".to_owned());
         let normalized = config.normalize().expect("normalizes");
         assert_eq!(
             direct_route_local_addr(&normalized, 0),
-            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 106)))
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
         );
     }
 
@@ -936,11 +936,11 @@ mod tests {
     #[test]
     fn a_proxy_route_never_inherits_the_client_default() {
         let mut config = base_config();
-        config.local_addr = Some("192.168.1.106".to_owned());
+        config.local_addr = Some("192.0.2.10".to_owned());
         config.routes = vec![RouteConfig::proxy(
             "via-proxy",
             "tunnel.example.com:28443",
-            "http://127.0.0.1:7890",
+            "http://127.0.0.1:3128",
         )];
         let normalized = config.normalize().expect("normalizes");
         assert!(matches!(
@@ -955,7 +955,7 @@ mod tests {
         // refactor adding such a field.
         assert_eq!(
             normalized.local_addr_ip(),
-            Some("192.168.1.106".parse().unwrap())
+            Some("192.0.2.10".parse().unwrap())
         );
     }
 
@@ -975,7 +975,7 @@ mod tests {
             "the message must quote the bad value: {message}"
         );
         assert!(
-            message.contains("192.168.1.106"),
+            message.contains("192.0.2.10"),
             "the message must show a valid spelling: {message}"
         );
     }
@@ -985,15 +985,15 @@ mod tests {
     /// error that never quotes the key.
     #[test]
     fn service_route_authority_uses_server_name_and_omits_default_ports() {
-        let mut route = RouteConfig::service("edge", "magpie.aiweb.xin:443");
+        let mut route = RouteConfig::service("edge", "tunnel.example.com:443");
         assert_eq!(route.target.kind_str(), "service");
-        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
-        route.server_name = Some("magpie.aiweb.xin".to_owned());
-        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
-        route.server = "154.81.12.236:443".to_owned();
-        assert_eq!(route.service_authority(), "magpie.aiweb.xin");
+        assert_eq!(route.service_authority(), "tunnel.example.com");
+        route.server_name = Some("tunnel.example.com".to_owned());
+        assert_eq!(route.service_authority(), "tunnel.example.com");
+        route.server = "198.51.100.20:443".to_owned();
+        assert_eq!(route.service_authority(), "tunnel.example.com");
         route.server_name = None;
-        assert_eq!(route.service_authority(), "154.81.12.236");
+        assert_eq!(route.service_authority(), "198.51.100.20");
         route.server = "127.0.0.1:18443".to_owned();
         assert_eq!(route.service_authority(), "127.0.0.1:18443");
     }
@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn ip_port_and_bracketed_ipv6_spellings_are_accepted() {
         for (text, expected) in [
-            ("192.168.1.106:0", "192.168.1.106"),
+            ("192.0.2.10:0", "192.0.2.10"),
             ("[::1]:0", "::1"),
             ("[::1]", "::1"),
             ("::1", "::1"),

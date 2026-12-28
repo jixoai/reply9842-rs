@@ -877,13 +877,13 @@ mod tests {
     #[test]
     fn the_advice_rule_matches_the_authority_family() {
         assert_eq!(
-            exact_rule("118.26.39.57:28444"),
-            "IP-CIDR,118.26.39.57/32,DIRECT"
+            exact_rule("198.51.100.10:28443"),
+            "IP-CIDR,198.51.100.10/32,DIRECT"
         );
-        assert_eq!(exact_rule("[::1]:28444"), "IP-CIDR6,::1/128,DIRECT");
+        assert_eq!(exact_rule("[::1]:28443"), "IP-CIDR6,::1/128,DIRECT");
         assert_eq!(
-            exact_rule("magpie.aiweb.xin:28444"),
-            "DOMAIN,magpie.aiweb.xin,DIRECT"
+            exact_rule("tunnel.example.com:28443"),
+            "DOMAIN,tunnel.example.com,DIRECT"
         );
     }
 }

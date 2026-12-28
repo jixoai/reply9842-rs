@@ -417,7 +417,7 @@ async fn socks5_remote_dns_domain_name_is_sent_verbatim() {
     let proxy = ProxySpec::parse(&format!("socks5h://{proxy_addr}")).unwrap();
     let mut tunnel = dial_via_proxy_authority_with_timeout(
         &proxy,
-        "tunnel.example.test:28444",
+        "tunnel.example.test:28443",
         Duration::from_secs(2),
     )
     .await
@@ -434,11 +434,11 @@ async fn socks5_remote_dns_domain_name_is_sent_verbatim() {
 /// the proxy — the most common real-world case (#23 item 1).
 ///
 /// The reported symptom was `Connection refused (os error 61)` from
-/// `http://127.0.0.1:17890` with Clash stopped. The GUI's failure buckets
+/// `http://127.0.0.1:3128` with the local proxy stopped. The GUI's failure buckets
 /// filed it under 「其它」 because neither the type nor the text mentioned a
 /// proxy. A refused proxy socket is now `TransportError::Proxy` carrying the
 /// proxy's own `host:port`, so the text starts `proxy error: TCP connect to
-/// the proxy 127.0.0.1:17890 failed`.
+/// the proxy 127.0.0.1:3128 failed`.
 #[tokio::test]
 async fn a_refused_proxy_socket_is_a_proxy_error_naming_the_proxy() {
     // Bind a port, learn it, close it: nothing listens there afterwards.
@@ -792,7 +792,7 @@ async fn an_http_block_page_over_the_tunnel_is_a_proxy_tunnel_error() {
     common::join(server).await;
 }
 
-/// A proxy that answers `CONNECT 200` and then forwards nothing, like Clash
+/// A proxy that answers `CONNECT 200` and then forwards nothing, like a routing proxy
 /// sending the flow into a node that cannot reach the target port.
 ///
 /// The TLS handshake generates no bytes, so the client's handshake deadline
@@ -895,7 +895,7 @@ async fn proxy_tunnel_advice_matches_the_authority_form() {
         .unwrap()
         .with_handshake_timeout(Duration::from_millis(100));
     let error = connector
-        .connect_via_proxy_authority(&proxy, "tunnel.example.test:28444", "tunnel.example.test")
+        .connect_via_proxy_authority(&proxy, "tunnel.example.test:28443", "tunnel.example.test")
         .await
         .unwrap_err();
     assert!(

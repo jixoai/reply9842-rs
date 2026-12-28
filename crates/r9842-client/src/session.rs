@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn replay_off_is_byte_identical_to_the_pre_plugin_behaviour() {
-        // The Owner's requirement: turning the plugin off must be fully
+        // The maintainer's requirement: turning the plugin off must be fully
         // equivalent to how the client behaved before it existed. The only
         // enforceable form of that claim is "the same advertised feature bits
         // and the same request flags", because those are what go on the wire.

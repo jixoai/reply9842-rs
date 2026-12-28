@@ -3,7 +3,7 @@
 //! # Why this exists
 //!
 //! A response retained for `RESUME` is **immutable once written**: no byte
-//! already handed downstream will ever change. The Owner's rule for the 64 MB
+//! already handed downstream will ever change. The maintainer's rule for the 64 MB
 //! process target is that immutable content belongs on disk and is *streamed*,
 //! not accumulated — "持久化后，后续就是流式读取而已". Keeping the body in RAM
 //! so a client *might* resume it is the one place that rule was still broken:

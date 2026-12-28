@@ -75,7 +75,7 @@ pub enum TransportError {
     /// tunnel it opened.
     ///
     /// `CONNECT 200` does **not** prove the proxy reached the target: a
-    /// rule-based router (Clash, mihomo, sing-box, ...) may answer `CONNECT`
+    /// rule-based proxy router may answer `CONNECT`
     /// before it has connected upstream, and the same symptom also comes from
     /// a closed/resetting target port, a handshake that outlives the deadline
     /// because the proxy adds a hop, or a reset injected on the path. So this

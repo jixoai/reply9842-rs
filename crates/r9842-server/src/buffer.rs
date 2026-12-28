@@ -21,7 +21,7 @@
 //! window, and a stored slice keeps the window's whole allocation alive (and
 //! makes the reader reallocate it on every read). See [`BufferState::push`].
 //!
-//! The Owner's rule is what makes the third case the default for `RESUME`:
+//! The maintainer's rule is what makes the third case the default for `RESUME`:
 //! retained content is immutable once written, and "持久化后，后续就是流式
 //! 读取而已". A 32 MiB body retained in RAM so a client might resume it was
 //! the last measured case over the 64 MB process target.
@@ -169,7 +169,7 @@ pub(crate) struct BufferState {
     /// Set for a response that is **not** retained: nothing will ever replay an
     /// earlier offset, so keeping the whole body resident buys nothing. This is
     /// what makes a non-retained 32 MiB upstream body cost one chunk instead of
-    /// 32 MiB, and it is what the Owner's rule asks for.
+    /// 32 MiB, and it is what the maintainer's rule asks for.
     streaming: AtomicBool,
     /// Body file when the response is retained with a disk region.
     ///
