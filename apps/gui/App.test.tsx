@@ -3032,6 +3032,9 @@ const PROXY_CONNECT_TIMEOUT_ERR =
 /// | `proxy error: invalid transport configuration: proxy URL …` | `ProxySpec::parse` → `SessionError::Proxy` (#23 review m2) |
 const CLIENT_FAILURES: { err: string; cause: string }[] = [
   { err: "tls handshake eof", cause: "transport" },
+  // A direct dial whose server closes the socket before TLS (max-conns cap
+  // refusal) must be bucketed as a connection failure, not 其它.
+  { err: "Connection reset by peer (os error 54)", cause: "transport" },
   { err: "timeout while waiting for dial", cause: "transport" },
   { err: "timed out after 5s", cause: "transport" },
   { err: "remote error 1009: no response head", cause: "transport" },

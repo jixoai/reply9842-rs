@@ -841,12 +841,14 @@ async fn connect_bound(
 
 /// Direct dials keep their original wording; proxy failures do not.
 ///
-/// `TransportError::Timeout` maps to `SessionError::Protocol`, whose Display
-/// adds `protocol violation:` — on a direct dial that text is a phase
-/// deadline, which is the only evidence there is. For a proxy dial the same
-/// symptom is pre-TLS (`Proxy`, the CONNECT exchange failed) or post-CONNECT
-/// with several possible causes (`ProxyTunnel`); neither is a session
-/// protocol event, and neither message claims a cause it cannot prove.
+/// A dial timeout or TLS handshake failure is a transport fact, not a session
+/// frame violation: on a direct dial the transport's own sentence is kept
+/// verbatim (`TLS handshake timed out after 5s`) and must not gain the
+/// `protocol violation:` prefix a reader would interpret as a server or
+/// certificate fault. For a proxy dial the same symptom is pre-TLS (`Proxy`,
+/// the CONNECT exchange failed) or post-CONNECT with several possible causes
+/// (`ProxyTunnel`); neither is a session protocol event, and neither message
+/// claims a cause it cannot prove.
 ///
 /// `Dns`, `Unsupported` and `Alpn` are not protocol violations either, and
 /// this is decided by what they mean rather than by the route kind:
@@ -912,8 +914,23 @@ fn transport_error_on(
 ) -> SessionError {
     use r9842_transport::TransportError;
     match source {
+        // Timeout and TLS negotiation are dial/transport facts, never frame
+        // violations: keep the transport's own sentence without inventing a
+        // `protocol violation:` prefix. Attribute them to the path that
+        // produced them.
         TransportError::Timeout { phase, timeout } => {
-            SessionError::Protocol(format!("{phase} timed out after {timeout:?}"))
+            let message = format!("{phase} timed out after {timeout:?}");
+            match attribution {
+                RouteAttribution::Proxy => SessionError::Proxy(message),
+                RouteAttribution::Direct => SessionError::Io(std::io::Error::other(message)),
+            }
+        }
+        TransportError::Tls { source } => {
+            // A TLS alert or certificate verdict means the peer answered with
+            // TLS; keep the transport sentence and never blame a proxy for it.
+            SessionError::Io(std::io::Error::other(format!(
+                "TLS handshake failed: {source}"
+            )))
         }
         // A proxy failure is not a session protocol event in either shape: the
         // `CONNECT` exchange (or the proxy itself) failed before TLS, or the
@@ -1027,14 +1044,14 @@ mod tests {
             phase: "TLS handshake",
             timeout: Duration::from_secs(5),
         });
+        // A timeout is a transport fact, not a frame violation: the original
+        // sentence stays, without the `protocol violation:` prefix.
         assert!(
-            matches!(&direct, SessionError::Protocol(message) if message == "TLS handshake timed out after 5s"),
+            matches!(&direct, SessionError::Io(error) if error.to_string() == "TLS handshake timed out after 5s"),
             "{direct:?}"
         );
-        assert_eq!(
-            direct.to_string(),
-            "protocol violation: TLS handshake timed out after 5s"
-        );
+        assert_eq!(direct.to_string(), "TLS handshake timed out after 5s");
+        assert!(!direct.to_string().contains("protocol violation"));
         assert_eq!(direct.hint(), None);
 
         let message = "proxy CONNECT to 198.51.100.10:28443 succeeded, but no TLS handshake \
@@ -1064,6 +1081,17 @@ mod tests {
         assert_eq!(proxied.hint().as_deref(), Some(hint));
         assert_eq!(proxied.to_string(), format!("{message}\n{hint}"));
         assert!(!proxied.to_string().contains("protocol violation"));
+
+        // A direct TLS alert / handshake failure is likewise not a frame
+        // violation: keep it as a transport error with its own wording.
+        let tls = transport_error(TransportError::Tls {
+            source: std::io::Error::other("received fatal alert: NoApplicationProtocol"),
+        });
+        assert!(
+            matches!(&tls, SessionError::Io(error) if error.to_string() == "TLS handshake failed: received fatal alert: NoApplicationProtocol"),
+            "{tls:?}"
+        );
+        assert!(!tls.to_string().contains("protocol violation"), "{tls:?}");
 
         // A `CONNECT`-phase failure is a proxy error, not a session protocol
         // event: nothing the target does has been observed yet.

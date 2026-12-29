@@ -470,8 +470,17 @@ async fn accept_loop(
                     // untouched, so this is a no-op unless the header is
                     // actually present.
                     if state.options.proxy_protocol {
-                        if let Err(_error) = proxyproto::strip(&tcp).await {
-                            return;
+                        // Bound the header sniff too: a peer that connects and
+                        // sends nothing must not hold its max_conns permit
+                        // forever before TLS even starts.
+                        match tokio::time::timeout(
+                            state.options.idle_timeout,
+                            proxyproto::strip(&tcp),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            _ => return,
                         }
                     }
                     let stream = match acceptor.accept_stream(tcp).await {

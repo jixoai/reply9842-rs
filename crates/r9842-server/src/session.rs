@@ -206,6 +206,26 @@ impl Connection {
         connection.run().await
     }
 
+    /// Reads one frame under the server's idle deadline.
+    ///
+    /// Every server-side wait for a client frame is bounded by `idle_timeout`
+    /// (`docs/wire-v3.md` §9), including the handshake and the quiet waits
+    /// while an upstream response streams. Without this a peer that vanished
+    /// without closing its socket held its `max_conns` permit forever and the
+    /// server refused every new connection before TLS.
+    async fn read_frame_idle(&mut self) -> Result<Frame, ReadFrameError> {
+        loop {
+            let writes_before = self.writer.write_seq();
+            match self.reader.read_frame_idle(self.options.idle_timeout).await {
+                Ok(frame) => return Ok(frame),
+                // Outbound response frames count as activity: a long stream
+                // may run for minutes without the client sending anything.
+                Err(ReadFrameError::Idle) if self.writer.write_seq() != writes_before => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     async fn run(&mut self) -> ServeOutcome {
         let mut outcome = ServeOutcome::default();
 
@@ -222,7 +242,7 @@ impl Connection {
         }
 
         loop {
-            let frame = match self.reader.read_frame().await {
+            let frame = match self.read_frame_idle().await {
                 Ok(frame) => frame,
                 Err(error) => {
                     outcome.peer_closed = error.is_peer_gone();
@@ -310,7 +330,7 @@ impl Connection {
 
     /// Reads `HELLO`, validates it and answers `HELLO_ACK`.
     async fn handshake(&mut self) -> HandshakeResult {
-        let frame = match self.reader.read_frame().await {
+        let frame = match self.read_frame_idle().await {
             Ok(frame) => frame,
             Err(error) => {
                 if error.is_peer_gone() {
@@ -677,7 +697,7 @@ impl Connection {
                             }
                         };
                     }
-                    frame = self.reader.read_frame() => {
+                    frame = self.read_frame_idle() => {
                         let frame = match frame {
                             Ok(frame) => frame,
                             Err(error) => {

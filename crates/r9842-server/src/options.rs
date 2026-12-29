@@ -125,6 +125,11 @@ pub struct ServerOptions {
     pub max_frame: u32,
     /// Largest decoded request body accepted.
     pub max_request_bytes: u64,
+    /// Longest silence tolerated on a connected session before it is closed
+    /// and its connection permit released (`docs/wire-v3.md` §9: 120 s
+    /// without any frame). Without this an idle or half-open session holds a
+    /// `max_conns` slot forever and new clients are refused before TLS.
+    pub idle_timeout: Duration,
     /// How long a retained response stays available for `RESUME`.
     pub resume_ttl: Duration,
     /// Disk bytes of retained responses kept before FIFO eviction starts.
@@ -194,6 +199,7 @@ impl Default for ServerOptions {
             max_conns: DEFAULT_MAX_CONNS,
             max_frame: DEFAULT_MAX_FRAME,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            idle_timeout: Duration::from_secs(120),
             resume_ttl: Duration::from_secs(u64::from(DEFAULT_RESUME_TTL_SECS)),
             resume_budget_bytes: DEFAULT_RESUME_BUDGET_BYTES,
             head_timeout: Duration::from_secs(120),
@@ -349,6 +355,12 @@ impl ServerOptions {
             return Err(Error::Config {
                 field: "max_request_bytes",
                 reason: "must be at least 1",
+            });
+        }
+        if self.idle_timeout.is_zero() {
+            return Err(Error::Config {
+                field: "idle_timeout",
+                reason: "must be greater than zero",
             });
         }
         if self.resume_ttl.is_zero() {

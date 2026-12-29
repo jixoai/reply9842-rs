@@ -2300,6 +2300,12 @@ export function failureCause(err: string): FailureCause {
     // a transport failure is what a reader would expect from 连接.
     text.includes("route pool is closed") ||
     text.includes("tls") ||
+    // A server that refuses a connection before TLS (for example the
+    // service's max-conns cap closing the socket at accept time) surfaces as
+    // a bare TCP reset. That is a transport failure of the route, not an
+    // unknown "other" state.
+    text.includes("connection reset") ||
+    text.includes("reset by peer") ||
     // An ALPN mismatch is a completed TLS handshake that negotiated another
     // protocol (a legacy route's `No ALPN negotiated`): the
     // address answers, but not this tunnel. A transport fact, not a

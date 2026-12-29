@@ -9,6 +9,7 @@
 //! driven by separate tasks that share no borrows.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -36,6 +37,8 @@ pub(crate) type BoxedStream = Box<dyn SessionStream>;
 pub(crate) enum ReadFrameError {
     /// The peer closed the stream cleanly.
     PeerClosed,
+    /// No frame arrived within the server's idle deadline.
+    Idle,
     /// A socket read failed.
     Io(io::Error),
     /// The bytes sent by the peer are not a valid frame.
@@ -48,6 +51,7 @@ impl std::fmt::Display for ReadFrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PeerClosed => f.write_str("the peer closed the connection"),
+            Self::Idle => f.write_str("the connection was idle past its deadline"),
             Self::Io(error) => write!(f, "socket read failed: {error}"),
             Self::Decode(error) => write!(f, "invalid frame: {error}"),
             Self::TooLarge => f.write_str("buffered bytes exceed one frame's size limit"),
@@ -58,7 +62,7 @@ impl std::fmt::Display for ReadFrameError {
 impl ReadFrameError {
     /// Whether the connection is simply gone (no protocol violation).
     pub(crate) fn is_peer_gone(&self) -> bool {
-        matches!(self, Self::PeerClosed | Self::Io(_))
+        matches!(self, Self::PeerClosed | Self::Idle | Self::Io(_))
     }
 }
 
@@ -152,7 +156,28 @@ impl FrameReader {
     /// is the normal case for a bulk `REQUEST` (the peer stops writing and
     /// waits for the response). A frame with pipelined bytes behind it takes
     /// the copying path, because those bytes must stay in the read buffer.
+    #[cfg(test)]
     pub(crate) async fn read_frame(&mut self) -> Result<Frame, ReadFrameError> {
+        self.read_frame_inner(None).await
+    }
+
+    /// Reads one frame with an inactivity deadline while waiting for bytes.
+    ///
+    /// The deadline restarts after each successful read, so a large frame that
+    /// is still arriving is not killed merely because the whole frame takes
+    /// longer than the idle timeout; only a peer that sends nothing for the
+    /// full deadline is disconnected.
+    pub(crate) async fn read_frame_idle(
+        &mut self,
+        idle_timeout: Duration,
+    ) -> Result<Frame, ReadFrameError> {
+        self.read_frame_inner(Some(idle_timeout)).await
+    }
+
+    async fn read_frame_inner(
+        &mut self,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Frame, ReadFrameError> {
         loop {
             if self.buffer.len() >= Frame::HEADER_LEN {
                 // Validate the header before touching the payload: this is the
@@ -198,11 +223,17 @@ impl FrameReader {
             }
 
             let mut chunk = [0u8; READ_CHUNK];
-            let read = self
-                .stream
-                .read(&mut chunk)
-                .await
-                .map_err(ReadFrameError::Io)?;
+            let read = match idle_timeout {
+                Some(limit) => match timeout(limit, self.stream.read(&mut chunk)).await {
+                    Ok(result) => result.map_err(ReadFrameError::Io)?,
+                    Err(_) => return Err(ReadFrameError::Idle),
+                },
+                None => self
+                    .stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(ReadFrameError::Io)?,
+            };
             if read == 0 {
                 return Err(ReadFrameError::PeerClosed);
             }
@@ -293,6 +324,9 @@ impl FrameWriter {
 /// a response streams.
 pub(crate) struct SharedWriter {
     inner: tokio::sync::Mutex<FrameWriter>,
+    /// Successful frame writes, used by the idle deadline to tell whether
+    /// the server itself is still producing traffic on this connection.
+    writes: AtomicU64,
 }
 
 impl SharedWriter {
@@ -300,13 +334,23 @@ impl SharedWriter {
     pub(crate) fn new(writer: FrameWriter) -> Self {
         Self {
             inner: tokio::sync::Mutex::new(writer),
+            writes: AtomicU64::new(0),
         }
+    }
+
+    /// Number of frames successfully written on this connection.
+    pub(crate) fn write_seq(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     /// Encodes and writes one frame, flushing afterwards.
     pub(crate) async fn write_frame(&self, frame: &Frame) -> Result<(), WriteFrameError> {
         let mut writer = self.inner.lock().await;
-        writer.write_frame(frame).await
+        let result = writer.write_frame(frame).await;
+        if result.is_ok() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 
