@@ -642,6 +642,32 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   expect(screen).toContain("zstd");
 });
 
+/// Each request row states which route carried it.
+///
+/// The kernel tags the final attempt's route id on every `Record`; `RecordView`
+/// already forwards `route` to TSX. Without this column a reader seeing two
+/// enabled routes cannot tell which one produced a row — the exact question
+/// the three-route defaults create.
+test("the request rows state the route that carried each request", async () => {
+  const app = await openApp();
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(0, { route: "IP 直连" })]);
+  await app.fake("reply9842-native/accumulator", "push", [asRecord(1, { route: "代理" })]);
+  await app.fake("reply9842-native/accumulator", "push", [
+    asRecord(2, { route: "" }),
+  ]);
+  await app.wait(1200);
+
+  await app.press("设置");
+  await openSettingsTab(app, "stream");
+  const texts = app.texts();
+  const screen = texts.join("\n");
+  expect(screen).toContain("线路");
+  // Records are listed newest-first: route 3 (empty) → 2 (代理) → 1 (IP 直连).
+  expect(texts).toContain("IP 直连");
+  expect(texts).toContain("代理");
+  expect(texts).toContain("—");
+});
+
 /// A real `identity` request is no movement, not a fabricated overhead.
 ///
 /// Under payload accounting (#21) `upWire` is the `REQUEST` body payload, so

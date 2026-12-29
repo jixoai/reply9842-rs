@@ -1889,7 +1889,7 @@ function Footer(props: { bare?: boolean }) {
 // ③ 最近请求流 — the evidence
 // ---------------------------------------------------------------------------
 
-/// One request: `时间 · 路径 · 原始 → 线上 · 变化 · 耗时 · 编码`.
+/// One request: `时间 · 线路 · 路径 · 原始 → 线上 · 变化 · 耗时 · 编码`.
 ///
 /// # The three kinds of row, and why the difference is visible
 ///
@@ -1944,6 +1944,18 @@ function RequestRow(props: { record: RecordView }) {
         style={{ width: 62, fontSize: 10.5, fontVariant: ["tabular-nums"] }}
       >
         {clockOf(record.timeMs)}
+      </Text>
+      <Text
+        testID={`record-route-${record.requestId}`}
+        class="text-foreground"
+        style={{
+          width: 92,
+          fontSize: 10.5,
+          numberOfLines: 1,
+        }}
+        accessibilityDescription={record.route}
+      >
+        {record.route || "—"}
       </Text>
       <Text
         class="text-foreground"
@@ -2040,6 +2052,9 @@ function StreamTable() {
         <View style={{ width: 6 }} />
         <Text class="text-muted-foreground" style={{ width: 62, fontSize: 10 }}>
           时间
+        </Text>
+        <Text class="text-muted-foreground" style={{ width: 92, fontSize: 10 }}>
+          线路
         </Text>
         <Text class="text-muted-foreground" style={{ width: 118, fontSize: 10 }}>
           路径
