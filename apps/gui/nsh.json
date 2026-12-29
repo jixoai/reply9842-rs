@@ -1,8 +1,8 @@
 {
   "name": "reply9842",
   "id": "com.jixoai.reply9842",
-  "version": "1.0.3",
-  "build": 4,
+  "version": "1.0.4",
+  "build": 5,
   "theme": "theme.json",
   "appearance": "dark",
   "window": {

@@ -2730,7 +2730,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.3";
+const GUI_VERSION_FALLBACK = "1.0.4";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
