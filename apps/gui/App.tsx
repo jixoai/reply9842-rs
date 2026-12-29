@@ -146,7 +146,7 @@ import {
 ///    the footer's state line (`titleBar`'s `hostChip` + `footer` in `view.go`)
 ///  * **the route table** (`高级`) → the settings tab's 连接 group
 ///    (`settingsPane` + `routesSection` in `view.go`/`routes_pane.go`)
-///  * **the request stream** → the settings tab's 请求流 group: it is real
+///  * **the request stream** → the 请求 page: it is real
 ///    evidence, but it is not one of the panel's two questions, and the Go
 ///    panel keeps its diagnostics in 设置 rather than above the charts.
 ///
@@ -185,18 +185,25 @@ const DIAL_FIELDS: readonly (keyof Route)[] = [
   "insecure",
 ];
 
-/// The sidebar's two destinations, for `AppShell`.
+/// The sidebar's three destinations, for `AppShell`.
 ///
-/// The ids are the existing tab signal's values, so `activeId` / `onNavigate`
-/// and every test that presses 「面板」/「设置」 keep meaning the same view.
-/// The group label is the shell's section heading; one group is enough for
-/// two rows, and a second appears only when there is a real second family
-/// (请求流 / 诊断 are still settings sections, not pages).
+/// The ids are the page signal's values, so `activeId` / `onNavigate` and
+/// every test that presses 「面板」/「请求」/「设置」 keep meaning the same
+/// view. The request stream is its own page rather than a settings tab: it is
+/// evidence a user reads continuously, not a configuration they edit.
+type ShellPage = "panel" | "requests" | "settings";
+
 const SHELL_ITEMS: readonly ShellItem[] = [
   {
     id: "panel",
     title: "面板",
     icon: "activity",
+    group: "",
+  },
+  {
+    id: "requests",
+    title: "请求",
+    icon: "list",
     group: "",
   },
   {
@@ -317,13 +324,19 @@ function windowMs(): number {
   return chartWindowMs(chartWindow());
 }
 
-/// The route ids the kernel was last **applied** with.
+/// The configuration the kernel was last **applied** with: routes, listen
+/// address and history budget.
 ///
-/// The settings page's dirty test compares the draft against this: 「有改动
-/// 尚未生效」 must be a comparison of two real configurations, not a flag
-/// a button sets. Seeded from the constructor's routes (the same defaults
-/// `draftRoutes` starts with), then replaced by every successful apply.
+/// The settings page's apply button compares the draft against this: enabled
+/// (warning-tinted) means the draft differs from a real applied configuration,
+/// not a flag a button sets. Seeded from the constructor's configuration, then
+/// replaced by every successful apply.
 const appliedRoutes = signal<string>(appliedKey(defaultRoutes()));
+
+/// The applied listen address and history budget. These are part of the same
+/// dirty comparison: editing 保留期 or 监听地址 must enable 立即应用 too.
+const appliedListen = signal("127.0.0.1:18901");
+const appliedHistoryMb = signal<number>(HISTORY_BYTES_DEFAULT / (1024 * 1024));
 
 /// One probe slot per route id, shared by the settings route list and the
 /// route editor window. A probe result describes the fields it dialled, so an
@@ -389,7 +402,7 @@ const lastError = signal("");
 /// explanation of a proxy path is `lastFailureHint`.
 const lastFailure = signal("");
 /// The long explanation behind `lastFailure`, empty when the error has none.
-/// Printed by 诊断 (a paragraph) and by the failed row's tooltip; never by
+/// Printed by the 请求 page (a paragraph) and by the failed row's tooltip; never by
 /// the 56-point error column.
 const lastFailureHint = signal("");
 /// Whether the running listener is on an ephemeral port because `18901` was
@@ -2029,7 +2042,7 @@ function RequestRow(props: { record: RecordView }) {
   );
 }
 
-/// The request stream, as the 请求流 group of the settings card.
+/// The request stream, as the 请求 page's table.
 ///
 /// **Not on the panel.** The Go panel has no request list (`panelPane` is
 /// `view.go:338`: two charts and nothing else), and this table was the last
@@ -2044,9 +2057,12 @@ function RequestRow(props: { record: RecordView }) {
 ///
 /// Scrolls inside itself (`Scroll` with a max height) so a 50-row ring does
 /// not push the diagnostics below it out of the pane.
-function StreamTable() {
+function StreamTable(props: { fill?: boolean } = {}) {
   return (
-    <View testID="stream-table">
+    <View
+      testID="stream-table"
+      style={props.fill ? { flex: 1, minHeight: 0, gap: 2 } : undefined}
+    >
       {/* Column names, once, so the row shape is readable without guessing. */}
       <View class="flex-row items-center" style={{ gap: 8, paddingBottom: 5 }}>
         <View style={{ width: 6 }} />
@@ -2081,7 +2097,10 @@ function StreamTable() {
           </Text>
         </View>
       ) : (
-        <Scroll style={{ maxHeight: 320, marginTop: 2 }} contentStyle={{ gap: 0 }}>
+        <Scroll
+          style={props.fill ? { flex: 1, minHeight: 0, marginTop: 2 } : { maxHeight: 320, marginTop: 2 }}
+          contentStyle={{ gap: 0 }}
+        >
           {records().map((record, index) => (
             <View
               style={{
@@ -2102,30 +2121,21 @@ function StreamTable() {
 }
 
 // ---------------------------------------------------------------------------
-// 设置：Go 版的分组表单（连接 / 请求流）
+// 设置：Go 版的分组表单（连接 / 通用 / 更新）
 // ---------------------------------------------------------------------------
 //
 // Go 的 `settingsPane`（`view.go:1414`）是**一张卡、几组分**，不是每项一张卡：
 //
-//   连接    监听地址 / 线路
-//   其他    开机自启 / 日志保留 / 显示区间 / 自动更新 / 更新镜像 / 软件更新
+//   连接    监听地址 / 线路 / 立即应用
+//   通用    开机自启 / 保留期 / 显示区间
+//   更新    版本 / 自动更新 / 更新镜像 / 软件更新
 //
 // 「分组靠组标题 + 组间加高留白，不靠第二张卡」——Go 的注释解释了理由：两张卡
 // 各自的圆角、内边距与卡间距会吃掉约 40px，正好把最后一行顶出可视区；而组标题
-// 只是一行 11px 文字。这里照做，分组是：
+// 只是一行 11px 文字。线路表就在「连接」组里，一眼看得见；它只有几行。
 //
-//   连接      监听地址（只读事实）/ 线路（点一行选中它）/ 立即应用
-//   请求流    最近请求流（原来在主屏的那张卡，见下）
-//   诊断      内核与失败原因（原来是「高级」卡的内容）
-//
-// # 为什么请求流搬到这里
-//
-// Go 版**没有**请求流。它是本版自己加的证据表（一行一条请求、两端的字节、
-// 比值、编码）。删掉它就是丢信息，所以它搬进设置页而不是消失：这是「诊断」
-// 类内容，Go 版把诊断都放在设置页（`routesSection`、保留期、更新行）。
-// 主屏因此只剩 maintainer 要求的两张图，与 Go 版一致。
-//
-// 「展开高级」不再需要：线路表就在「连接」组里，一眼看得见；它只有三行。
+// 请求流是独立的左侧「请求」页面：它是持续阅读的证据表（一行一条请求、两端
+// 字节、比值、编码），不属于需要编辑再应用的设置表单。
 
 /// A small pill of text: a route's kind, or 已停用.
 ///
@@ -2166,16 +2176,14 @@ const KIND_ITEMS: { value: string; title: string }[] = [
   { value: "relay", title: "中转" },
 ];
 
-/// The settings page's four sections. Grouping used to be one long card; the
+/// The settings page's three sections. Grouping used to be one long card; the
 /// floating canvas already gives the page its card, so the sections live as
 /// tabs and only the active one is mounted.
-type SettingsSection = "routes" | "general" | "update" | "diagnostics" | "stream";
+type SettingsSection = "routes" | "general" | "update";
 const SETTINGS_TABS: readonly NavItem[] = [
   { id: "routes", label: "连接", icon: "activity", testID: "settings-tab-routes" },
   { id: "general", label: "通用", icon: "sliders-horizontal", testID: "settings-tab-general" },
   { id: "update", label: "更新", icon: "refresh-cw", testID: "settings-tab-update" },
-  { id: "diagnostics", label: "诊断", icon: "file-text", testID: "settings-tab-diagnostics" },
-  { id: "stream", label: "请求流", icon: "list", testID: "settings-tab-stream" },
 ];
 
 /// A settings row: a fixed-width label, then a value (or control) that fills.
@@ -2717,7 +2725,7 @@ function saveRouteEditor(): void {
 ///  * **软件更新** — a real 检查更新 press that asks `nsh/updater`, and the
 ///    status line beside it.
 ///
-/// 诊断 / 请求流: failures, traffic totals and the per-request evidence table.
+/// 请求: the per-request evidence table and the latest request failure.
 ///
 /// Whether the OS opens the app at login, as the system last said.
 ///
@@ -3044,6 +3052,57 @@ function parseRouteConfig(text: string): Route[] {
   return routes;
 }
 
+/// The 请求 page: the request stream as its own destination, with the latest
+/// request failure above it. Failures belong with the rows they refer to; a
+/// separate 诊断 tab mixed start failures, request failures and byte totals
+/// that were already visible elsewhere.
+function RequestsPage() {
+  return (
+    <View
+      testID="requests-page"
+      style={{
+        flex: 1,
+        minHeight: Math.max(520, windowSize().height - 170),
+        paddingHorizontal: 16,
+        paddingTop: 16,
+        paddingBottom: 16,
+        gap: 10,
+      }}
+    >
+      <View class="flex-row items-baseline" style={{ gap: 8 }}>
+        <Text class="text-foreground" style={{ fontSize: 14, fontWeight: 600 }}>
+          请求
+        </Text>
+        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
+          最近 50 条
+        </Text>
+      </View>
+      <If when={lastFailure() !== "" || lastFailureHint() !== ""}>
+        <View testID="requests-failures" style={{ gap: 3 }}>
+          <If when={lastFailure() !== ""}>
+            <Text
+              class="text-muted-foreground"
+              style={{ fontSize: 10.5, lineHeight: 14 }}
+            >
+              最近失败：{lastFailure()}
+            </Text>
+          </If>
+          <If when={lastFailureHint() !== ""}>
+            <Text
+              testID="last-failure-hint"
+              class="text-muted-foreground"
+              style={{ fontSize: 10.5, lineHeight: 14 }}
+            >
+              {lastFailureHint()}
+            </Text>
+          </If>
+        </View>
+      </If>
+      <StreamTable fill />
+    </View>
+  );
+}
+
 function SettingsPane(props: {
   selected: () => string;
   onSelect: (id: string) => void;
@@ -3176,6 +3235,8 @@ function SettingsPane(props: {
       return;
     }
     appliedRoutes.set(appliedKey(routes));
+    appliedListen.set(draftListen());
+    appliedHistoryMb.set(draftHistoryMb());
     applyNote.set(outcome.restarted ? "已应用新配置（隧道已重启）" : "已应用，下次启动生效");
     applyNoteErr.set(false);
     // The readback is read **now**, not on the next one-second poll: the row
@@ -3188,6 +3249,8 @@ function SettingsPane(props: {
     draftListen.set("127.0.0.1:18901");
     draftHistoryMb.set(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
     appliedRoutes.set(appliedKey(defaultRoutes()));
+    appliedListen.set("127.0.0.1:18901");
+    appliedHistoryMb.set(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
     routeProbes.set({});
     applyNote.set("");
     applyNoteErr.set(false);
@@ -3337,16 +3400,21 @@ function SettingsPane(props: {
           </SettingRow>
           <Divider style={{ marginVertical: 8 }} />
           <SettingRow label="保留期">
-            <Field
-              testID="field-history-mb"
-              label="保留期（MiB）"
-              value={String(draftHistoryMb())}
-              placeholder="64"
-              onChange={(value) => {
-                const parsed = Number.parseInt(value, 10);
-                if (Number.isFinite(parsed) && parsed > 0) draftHistoryMb.set(parsed);
-              }}
-            />
+            <View class="flex-row items-center" style={{ flex: 1, gap: 6 }}>
+              <Field
+                testID="field-history-mb"
+                label="保留期（MiB）"
+                value={String(draftHistoryMb())}
+                placeholder="64"
+                onChange={(value) => {
+                  const parsed = Number.parseInt(value, 10);
+                  if (Number.isFinite(parsed) && parsed > 0) draftHistoryMb.set(parsed);
+                }}
+              />
+              <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                MiB
+              </Text>
+            </View>
           </SettingRow>
           <Divider style={{ marginVertical: 8 }} />
           <SettingRow label="显示区间">
@@ -3461,39 +3529,6 @@ function SettingsPane(props: {
           </SettingRow>
         </If>
 
-        <If when={id === "diagnostics"}>
-          {lastError() ? (
-            <Text style={{ fontSize: 10.5, lineHeight: 14, color: token("danger"), paddingBottom: 3 }}>
-              启动失败 {failures()} 次 · {lastError()}
-            </Text>
-          ) : null}
-          {lastFailure() ? (
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 3 }}>
-              最近失败：{lastFailure()}
-            </Text>
-          ) : null}
-          {lastFailureHint() ? (
-            <Text
-              testID="last-failure-hint"
-              class="text-muted-foreground"
-              style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 3 }}
-            >
-              {lastFailureHint()}
-            </Text>
-          ) : null}
-          <Divider style={{ marginVertical: 8 }} />
-          <Text
-            class="text-muted-foreground"
-            style={{ fontSize: 10.5, fontVariant: ["tabular-nums"], lineHeight: 14 }}
-          >
-            明文 {formatBytes(runUpRaw())} → 隧道 {formatBytes(runUpWire())} · 下行隧道{" "}
-            {formatBytes(runDownWire())}
-          </Text>
-        </If>
-
-        <If when={id === "stream"}>
-          <StreamTable />
-        </If>
       </View>
     </If>
   );
@@ -3521,22 +3556,27 @@ function SettingsPane(props: {
             {applyNote()}
           </Text>
         ) : null}
-        <Text class="text-muted-foreground" style={{ fontSize: 10.5 }}>
-          {dirty() ? "有改动尚未生效" : "与内核配置一致"}
-        </Text>
       </View>
       {tabBody("routes")}
       {tabBody("general")}
       {tabBody("update")}
-      {tabBody("diagnostics")}
-      {tabBody("stream")}
       <Divider style={{ marginVertical: 4 }} />
-      <View class="flex-row" style={{ gap: 8, paddingBottom: 4 }}>
+      <View class="flex-row items-center" style={{ gap: 8, paddingBottom: 4 }}>
         <GlassButton
           testID="apply-settings"
-          label="立即应用"
-          variant="primary"
+          label={dirty() ? "有改动 · 立即应用" : "立即应用"}
+          accessibilityLabel={dirty() ? "有改动尚未生效，立即应用" : "立即应用"}
+          variant={dirty() ? "primary" : "secondary"}
           size="sm"
+          disabled={!dirty()}
+          style={
+            dirty()
+              ? {
+                  backgroundColor: `color-mix(in oklab, ${token("warning")} 18%, transparent)`,
+                  boxShadow: `inset 0 1px 0 color-mix(in oklab, ${token("warning")} 34%, transparent), inset 0 0 0 1px color-mix(in oklab, ${token("warning")} 30%, transparent)`,
+                }
+              : undefined
+          }
           onPress={() => apply()}
         />
         <GlassButton
@@ -3555,7 +3595,11 @@ function SettingsPane(props: {
 /// with, as the Go `routesDirty` decides it: a comparison of two real
 /// configurations, not a flag a button sets.
 function dirty(): boolean {
-  return appliedKey(draftRoutes()) !== appliedRoutes();
+  return (
+    appliedKey(draftRoutes()) !== appliedRoutes() ||
+    draftListen() !== appliedListen() ||
+    draftHistoryMb() !== appliedHistoryMb()
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -3869,11 +3913,11 @@ function Panel() {
 /// ```text
 /// titleBar   品牌标 + 应用名 + [面板｜设置] + 地址徽标 + 启停开关
 /// 面板       两张图（等高、吃满剩余高度）
-/// 设置       分组表单（连接 / 诊断 / 请求流）
+/// 设置       分组表单（连接 / 通用 / 更新）
 /// footer     运行态 · 传输 · 实时带宽 …… 请求数 · 版本号
 /// ```
 function App() {
-  const tab = signal<"panel" | "settings">("panel");
+  const tab = signal<ShellPage>("panel");
   // The settings tab edits one route, so selection lives here: the route rows
   // in 设置 and the settings pane must name the same route. The default is the
   // draft's first id rather than a constant, because a route can be renamed —
@@ -4095,7 +4139,9 @@ function App() {
           windowBackdrop={platform.os === "windows" ? "window" : undefined}
           items={SHELL_ITEMS}
           activeId={tab()}
-          onNavigate={(id) => tab.set(id === "settings" ? "settings" : "panel")}
+          onNavigate={(id) =>
+            tab.set(id === "settings" || id === "requests" ? id : "panel")
+          }
           brand={{ name: "reply9842", glyph: "R" }}
           // The panel is a dark, measurement-first screen (the Go panel's
           // material); a light/dark toggle in the chrome would offer an
@@ -4117,6 +4163,9 @@ function App() {
         >
           <If when={tab() === "panel"}>
             <Panel />
+          </If>
+          <If when={tab() === "requests"}>
+            <RequestsPage />
           </If>
           <If when={tab() === "settings"}>
             <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />

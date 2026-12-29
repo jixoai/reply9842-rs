@@ -622,8 +622,7 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   const panel = app.texts().join("\n");
   expect(panel).toContain("320,559 B → 45,493 B");
 
-  await app.press("设置");
-  await openSettingsTab(app, "stream");
+  await app.press("请求");
   const screen = app.texts().join("\n");
   // Each row's pair, exact.
   expect(screen).toContain("103,883 B → 38,244 B");
@@ -657,8 +656,7 @@ test("the request rows state the route that carried each request", async () => {
   ]);
   await app.wait(1200);
 
-  await app.press("设置");
-  await openSettingsTab(app, "stream");
+  await app.press("请求");
   const texts = app.texts();
   const screen = texts.join("\n");
   expect(screen).toContain("线路");
@@ -699,8 +697,7 @@ test("an unencoded request reads as no movement, not an overhead", async () => {
 
   // The row says it in the row's own units: the pair is equal, the verdict is
   // `未压缩` (no ratio and no overhead to print).
-  await app.press("设置");
-  await openSettingsTab(app, "stream");
+  await app.press("请求");
   const screen = app.texts().join("\n");
   expect(screen).toContain("72 B → 72 B");
   expect(screen).toContain("未压缩");
@@ -885,8 +882,8 @@ test("the tab strip switches between panel and settings", async () => {
   expect(settings).toContain("连接");
   expect(settings).toContain("通用");
   expect(settings).toContain("更新");
-  expect(settings).toContain("诊断");
-  expect(settings).toContain("请求流");
+  expect(settings).not.toContain("诊断");
+  expect(settings).not.toContain("请求流");
   expect(app.shows("id:settings-section-routes")).toBe(true);
   expect(app.shows("id:settings-section-general")).toBe(false);
   // The route list is the compact overview; the fields the apply sends live
@@ -906,6 +903,11 @@ test("the tab strip switches between panel and settings", async () => {
   expect(app.value("id:field-route-1-server")).toBe("198.51.100.10:28443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
+
+  await app.press("请求");
+  expect(app.shows("id:requests-page")).toBe(true);
+  expect(app.shows("id:stream-table")).toBe(true);
+  expect(app.texts().join("\n")).not.toContain("立即应用");
 
   await app.press("面板");
   // Settings' rows are gone from the panel.
@@ -980,31 +982,30 @@ const PROXY_HINT =
 ///
 /// The error column is 56 points and one line: printing the paragraph there
 /// showed `proxy CO…`. The row prints the short observation only; its tooltip
-/// carries both parts, and 诊断 prints the long one where there is room.
+/// carries both parts, and the 请求 page prints the long one where there is room.
 ///
-/// The assertion is per text node, not over the whole screen: 诊断 legitimately
-/// prints the paragraph, so "the screen does not contain it" would be a false
-/// test. What matters is that the row's own node is the short line, that the
-/// long line is a separate node in 诊断, and that no node glues them together.
-test("a long failure explanation stays out of the row and shows in 诊断 and on hover", async () => {
+/// The assertion is per text node, not over the whole screen: the 请求 page
+/// legitimately prints the paragraph, so "the screen does not contain it" would
+/// be a false test. What matters is that the row's own node is the short line,
+/// that the long line is a separate node in the page header, and that no node
+/// glues them together.
+test("a long failure explanation stays out of the row and shows in the requests page and on hover", async () => {
   const app = await openApp({ platform: "macos" });
-  await app.press("设置");
-  await openSettingsTab(app, "diagnostics");
+  await app.press("请求");
   await app.fake("reply9842-native/accumulator", "push", [
     asRecord(2, { ok: false, upWire: 0, err: PROXY_SHORT_ERR, errHint: PROXY_HINT }),
   ]);
   await app.wait(1200);
 
-  // 诊断 has the observation and the paragraph, as its own lines (`最近失败：`
-  // prefixes the route and the short text; the hint is a separate line).
+  // The 请求 page has the observation and the paragraph, as its own lines
+  // (`最近失败：` prefixes the route and the short text; the hint is a separate
+  // line).
   let texts = app.texts();
   expect(app.shows("id:last-failure-hint")).toBe(true);
   expect(texts).toContain(`最近失败：IP 直连: ${PROXY_SHORT_ERR}`);
   expect(texts).toContain(PROXY_HINT);
 
-  // The request row's own error cell is the short label that fits the column;
-  // it lives on the 请求流 tab, not in 诊断.
-  await openSettingsTab(app, "stream");
+  // The request row's own error cell is the short label that fits the column.
   texts = app.texts();
   expect(texts).toContain("代理握手");
   // The row's accessible description carries the whole diagnosis (the short
@@ -1026,11 +1027,11 @@ test("a long failure explanation stays out of the row and shows in 诊断 and on
   expect(app.texts()).toContain(PROXY_HINT);
 });
 
-/// A failed request is a row in 设置 and an attempt in the panel's totals —
-/// and it is not the client's start failure.
-test("a failed request is in the request rows, not a start failure", async () => {
+/// A failed request is a row on the 请求 page and an attempt in the panel's
+/// totals — and it is not the client's start failure.
+test("a failed request is on the requests page, not a start failure", async () => {
   const app = await openApp();
-  await app.press("设置");
+  await app.press("请求");
   expect(app.texts().join("\n")).not.toContain("最近失败");
 
   await app.fake("reply9842-native/accumulator", "push", [
@@ -1038,12 +1039,9 @@ test("a failed request is in the request rows, not a start failure", async () =>
   ]);
   await app.wait(1200);
 
-  await openSettingsTab(app, "diagnostics");
-  const diagnostics = app.texts().join("\n");
-  expect(diagnostics).toContain("最近失败");
-  expect(diagnostics).toContain("tls handshake eof");
-  await openSettingsTab(app, "stream");
-  expect(app.texts().join("\n")).toContain("tls handshake eof");
+  const requestsText = app.texts().join("\n");
+  expect(requestsText).toContain("最近失败");
+  expect(requestsText).toContain("tls handshake eof");
   // Still listening: no 启动失败 line appears on the panel either.
   await app.press("面板");
   expect(app.texts().join("\n")).not.toContain("启动失败");
@@ -2335,9 +2333,10 @@ test("a keystroke in a route field becomes the draft's value", async () => {
   // The editor edits a local copy: saving commits it into the draft.
   await saveRouteEditor(app);
 
-  // The draft is now ahead of the applied configuration: a real comparison,
-  // not a flag the button sets.
-  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+  // The draft is now ahead of the applied configuration: the apply button is
+  // enabled and says so, instead of a separate status line.
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("有改动尚未生效，立即应用");
 
   // 取消 discards it, and the field is back to the applied value. This is
   // the discard path a user has; it must not leave edits in the module
@@ -2349,7 +2348,8 @@ test("a keystroke in a route field becomes the draft's value", async () => {
   expect(app.value("id:field-route-0-server")).toBe("tunnel.example.com:443");
   await app.press("id:editor-cancel");
   await app.waitUntil(() => !app.shows("id:route-editor"));
-  expect(app.texts().join("\n")).toContain("与内核配置一致");
+  expect(app.enabled("id:apply-settings")).toBe(false);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("立即应用");
 });
 
 /// The whole chain, end to end: type a new server **and** apply, and the
@@ -2371,7 +2371,8 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
   await saveRouteEditor(app);
   // The switch: a press reports the next value, and the row's state follows.
   await app.press("id:switch-route-1-enabled");
-  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("有改动尚未生效，立即应用");
 
   await app.press("id:apply-settings");
   await app.waitFor("id:apply-note");
@@ -2400,8 +2401,9 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
       enabled: false,
     },
   ]);
-  // The applied configuration is now the draft's: the dirty line is gone.
-  expect(app.texts().join("\n")).toContain("与内核配置一致");
+  // The applied configuration is now the draft's: the apply button is idle.
+  expect(app.enabled("id:apply-settings")).toBe(false);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("立即应用");
 });
 
 /// An invalid edit is refused **before** the kernel is touched: the message
@@ -2453,7 +2455,8 @@ test("添加线路 adds a row the apply sends to the kernel", async () => {
   await app.type("id:field-route-3-server", "127.0.0.1:28447");
   await app.type("id:field-route-3-id", "");
   await saveRouteEditor(app);
-  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("有改动尚未生效，立即应用");
 
   await app.press("id:apply-settings");
   await app.waitFor("id:apply-note");
@@ -2649,7 +2652,8 @@ test("测试连接 dials the draft's fields and shows the kernel's answer", asyn
   // never applies an edit or commits the copy to the draft.
   expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:1");
   await saveRouteEditor(app);
-  expect(app.texts().join("\n")).toContain("有改动尚未生效");
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("有改动尚未生效，立即应用");
   await app.press("id:cancel-settings");
 });
 
@@ -2930,11 +2934,29 @@ test("general settings shows only controls", async () => {
   const screen = app.texts().join("\n");
   expect(screen).toContain("开机自启");
   expect(screen).toContain("保留期");
+  expect(screen).toContain("MiB");
   expect(screen).toContain("显示区间");
   expect(screen).not.toContain("日志保留");
   expect(screen).not.toContain("Go 版把带时间戳");
   expect(screen).not.toContain("内核 64");
   expect(screen).not.toContain("应用行为");
+});
+
+/// Editing 保留期 or 监听地址 makes the apply button say it is needed.
+test("editing history budget or listen address enables 立即应用", async () => {
+  const app = await openSettings();
+  expect(app.enabled("id:apply-settings")).toBe(false);
+
+  await openSettingsTab(app, "general");
+  await app.clear("id:field-history-mb");
+  await app.type("id:field-history-mb", "32");
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  expect(app.accessibility("id:apply-settings")?.name).toBe("有改动尚未生效，立即应用");
+
+  await openSettingsTab(app, "routes");
+  await app.press("id:apply-settings");
+  await app.waitFor("id:apply-note");
+  expect(app.enabled("id:apply-settings")).toBe(false);
 });
 
 /// The 更新 group is present and says what the packaged build can do.
