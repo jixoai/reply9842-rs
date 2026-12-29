@@ -231,8 +231,14 @@ echo "   ✓ 校验通过"
 	sudo install -d -m 0755 $CERT_DIR
 	sudo install -d -m 0755 $STATE_DIR $STATE_DIR/dicts $STATE_DIR/idem
 	# Install the configured certificate/key into the new service's own directory.
-	sudo install -m 0600 $CERT_SOURCE $CERT_DIR/cert.pem
-	sudo install -m 0600 $KEY_SOURCE $CERT_DIR/key.pem
+	# When the source already is the destination (a redeploy reusing the service's
+	# own files) skip the copy: GNU install rejects same-file copies.
+	if [ "$CERT_SOURCE" != "$CERT_DIR/cert.pem" ]; then
+		sudo install -m 0600 $CERT_SOURCE $CERT_DIR/cert.pem
+	fi
+	if [ "$KEY_SOURCE" != "$CERT_DIR/key.pem" ]; then
+		sudo install -m 0600 $KEY_SOURCE $CERT_DIR/key.pem
+	fi
 
 	# Keep the previous binary as the rollback target. One slot is enough: a
 	# rollback restores what was serving immediately before this deploy, which
