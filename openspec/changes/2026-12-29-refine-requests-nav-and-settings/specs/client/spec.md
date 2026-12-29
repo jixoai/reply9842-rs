@@ -1,4 +1,4 @@
-# client delta
+## ADDED Requirements
 
 ### Requirement: 请求流独立页面与设置在导航中分离
 
@@ -21,3 +21,8 @@
 ### Requirement: 保留期单位明确
 
 「保留期」输入框旁 SHALL 显示单位 `MiB`。
+
+#### Scenario: 保留期旁显示单位
+- GIVEN 打开设置 → 通用
+- WHEN 查看保留期一行
+- THEN 输入框旁显示 `MiB` 单位
