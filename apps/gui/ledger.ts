@@ -6,9 +6,9 @@
 /// records** the maintainer measured through the Rust chain:
 ///
 /// ```text
-/// 103,883 B → 38,244 B   zstd    0 reused       2.7×
-/// 103,883 B →  1,801 B   dcz2    81,920 reused  57.7×
-/// 112,793 B →  5,448 B   dcz2    86,016 reused  20.7×
+/// 103,883 B → 38,244 B   zstd    0 reused       63.2% 下降
+/// 103,883 B →  1,801 B   dcz2    81,920 reused  98.3% 下降
+/// 112,793 B →  5,448 B   dcz2    86,016 reused  95.2% 下降
 /// ```
 ///
 /// The unit of everything here is the **request body**: `up_raw` is the
@@ -21,7 +21,7 @@
 ///    `up_wire == up_raw` under payload accounting, so the honest text is
 ///    分文未省, not an invented overhead;
 ///  * a request that compressed a little (`zstd`, no base to reuse) is shown
-///    with its own ratio (2.7×) and its own label, never beside a hit as if
+///    with its own saving percentage (63.2%) and its own label, never beside a hit as if
 ///    the two were the same.
 ///
 /// # Why this is a separate module
@@ -132,14 +132,13 @@ export function pairCompactText(raw: number, wire: number): string {
   return `${formatBytes(raw)} → ${formatBytes(wire)}`;
 }
 
-/// How many times the body shrank: `57.7×`, one decimal.
-///
-/// `null` when there is no honest ratio to print: no wire bytes, or wire ≥
-/// raw (a body that did not shrink has no compression factor, and `0.8×`
-/// would read as a measurement when the truth is "it grew").
+/// The share of plaintext traffic that never went over the wire:
+/// `(raw - wire) / raw`, as `57.7%`→`98.3%` one decimal. `null` when there is
+/// no plaintext to compare against, or when nothing was actually saved.
 export function ratioText(raw: number, wire: number): string | null {
   if (!(raw > 0) || !(wire > 0) || wire >= raw) return null;
-  return `${(raw / wire).toFixed(1)}×`;
+  const saved = raw - wire;
+  return `${((saved / raw) * 100).toFixed(1)}%`;
 }
 
 /// The overhead a request paid where its wire figure exceeded its plaintext,
@@ -180,7 +179,7 @@ export function savingsHeadline(total: Totals): string | null {
 }
 
 /// The saving of one request, as a test spells it:
-/// `formatSaved(103883, 1801)` → `省下 100 KB (57.7×)`.
+/// `formatSaved(103883, 1801)` → `省下 100 KB (98.3%)`.
 ///
 /// With no ratio to print it is just the verb and the bytes; with no movement
 /// at all it is `null` (an empty row, not a fake zero).
@@ -208,10 +207,11 @@ export function encodingTone(encoding: string): EncodingTone {
   return "other";
 }
 
-/// The row's comparison token, in colour-coded units: `57.7×` for a hit,
-/// `2.7×` for a plain zstd run, `+266 B` for the (now rare) wire > raw pair, and
-/// `未压缩` when the two figures are equal — which under payload accounting is
-/// what an `identity` request reads, because the frame is not counted (#21).
+/// The request row's comparison token, in one consistent story — how much
+/// upload traffic went down: the saved percentage (e.g. `98.3%`) for a win,
+/// `+266 B` for the (rare) wire > raw pair, and `未压缩` when the two figures
+/// are equal — which under payload accounting is what an `identity` request
+/// reads, because the frame is not counted (#21).
 ///
 /// A test pins each case, because the distinction between them is the point of
 /// the screen: a reader must be able to see at a glance which requests

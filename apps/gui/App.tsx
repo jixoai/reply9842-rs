@@ -305,7 +305,8 @@ const draftRoutes = signal<Route[]>(defaultRoutes());
 /// read back through `listener.host`/`listener.port` once it runs; this is
 /// the **draft** the 监听地址 row edits, which only a restart can make
 /// true (the Go panel's 「监听地址需停止后才能修改」).
-const draftListen = signal("127.0.0.1:18901");
+const DEFAULT_LISTEN = "127.0.0.1:18901";
+const draftListen = signal(DEFAULT_LISTEN);
 
 /// The default history budget, in bytes: the native module's `HISTORY_BYTES`.
 /// Written here as the same number the panel's 保留期 row shows, so the two
@@ -315,7 +316,8 @@ const draftListen = signal("127.0.0.1:18901");
 const HISTORY_BYTES_DEFAULT = 64 * 1024 * 1024;
 /// The history budget the apply sends, in MiB. The kernel's own budget is
 /// read back via `listener.historyBytes`.
-const draftHistoryMb = signal<number>(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
+const DEFAULT_HISTORY_MB = Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024));
+const draftHistoryMb = signal<number>(DEFAULT_HISTORY_MB);
 
 /// The chart's span (显示区间): the value of `CHART_WINDOWS` the two plots and
 /// their summaries are cut on. This is **really** a chart parameter — the
@@ -350,11 +352,21 @@ function windowMs(): number {
 /// not a flag a button sets. Seeded from the constructor's configuration, then
 /// replaced by every successful apply.
 const appliedRoutes = signal<string>(appliedKey(defaultRoutes()));
+/// The applied route list itself, kept for 取消/放弃改动: reverting a draft
+/// must restore the configuration the kernel was last applied with, never the
+/// hard-coded defaults.
+const appliedRouteList = signal<Route[]>(defaultRoutes());
 
 /// The applied listen address and history budget. These are part of the same
 /// dirty comparison: editing 保留期 or 监听地址 must enable 立即应用 too.
-const appliedListen = signal("127.0.0.1:18901");
-const appliedHistoryMb = signal<number>(HISTORY_BYTES_DEFAULT / (1024 * 1024));
+const appliedListen = signal(DEFAULT_LISTEN);
+const appliedHistoryMb = signal<number>(DEFAULT_HISTORY_MB);
+
+/// The last applied configuration is persisted here (`Storage`) so a restart
+/// keeps the user's routes, listen address and retention budget. The key is
+/// app-prefixed like the other preferences so another app's store cannot
+/// collide.
+const CONFIG_KEY = "reply9842.config";
 
 /// One probe slot per route id, shared by the settings route list and the
 /// route editor window. A probe result describes the fields it dialled, so an
@@ -392,6 +404,105 @@ function appliedKey(routes: Route[]): string {
       ].join("\u0000"),
     )
     .join("\u0001");
+}
+
+function cloneRoutes(routes: Route[]): Route[] {
+  return routes.map((route) => ({ ...route }));
+}
+
+type StoredConfig = {
+  version: 1;
+  routes: Route[];
+  listen: string;
+  historyMb: number;
+};
+
+function serializeStoredConfig(routes: Route[], listen: string, historyMb: number): string {
+  return JSON.stringify({ version: 1, routes, listen, historyMb } satisfies StoredConfig);
+}
+
+function parseStoredConfig(text: string): StoredConfig | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  let routes: Route[];
+  try {
+    routes = parseRoutesFromPayload(raw);
+  } catch {
+    return null;
+  }
+  const listen = typeof obj.listen === "string" && obj.listen.trim() !== ""
+    ? obj.listen.trim()
+    : DEFAULT_LISTEN;
+  const rawHistory = typeof obj.historyMb === "number"
+    ? obj.historyMb
+    : Number.parseInt(String(obj.historyMb ?? ""), 10);
+  const historyMb = Number.isFinite(rawHistory) && rawHistory > 0
+    ? Math.trunc(rawHistory)
+    : DEFAULT_HISTORY_MB;
+  return { version: 1, routes, listen, historyMb };
+}
+
+function persistStoredConfig(routes: Route[], listen: string, historyMb: number): void {
+  void Storage.setItem(
+    CONFIG_KEY,
+    serializeStoredConfig(cloneRoutes(routes), listen, historyMb),
+  ).catch(() => {});
+}
+
+/// Whether a user apply already happened before the async restore returned:
+/// a late restore must never clobber the configuration just applied.
+let configAppliedOnce = false;
+
+/// Loads the last applied configuration and installs it into the kernel.
+///
+/// Storage is asynchronous, so the module's first frame starts with defaults;
+/// this read replaces them with the saved routes/listen/history and applies
+/// them through the same `Listener.apply` path the 立即应用 button uses. An
+/// unreadable or invalid stored file is ignored rather than breaking startup:
+/// the defaults remain usable and can be re-applied.
+async function restoreStoredConfig(): Promise<void> {
+  let text: string | null = null;
+  try {
+    text = await Storage.getItem(CONFIG_KEY);
+  } catch {
+    return;
+  }
+  if (text === null || configAppliedOnce) return;
+  const stored = parseStoredConfig(text);
+  if (stored === null) return;
+  // A user edit can land before the asynchronous storage read resolves. Do
+  // not apply a stale stored configuration over a draft the user has already
+  // started editing: the first edit marks the draft as touched, and the
+  // stored config is still available in `applied*` for 取消 to restore.
+  const draftTouched =
+    appliedKey(draftRoutes()) !== appliedKey(defaultRoutes()) ||
+    draftListen() !== DEFAULT_LISTEN ||
+    draftHistoryMb() !== DEFAULT_HISTORY_MB;
+  if (draftTouched) return;
+  try {
+    const outcome = listener.apply(
+      stored.routes.map(toSpec),
+      stored.listen,
+      stored.historyMb * 1024 * 1024,
+    );
+    if (!outcome.applied) return;
+  } catch {
+    return;
+  }
+  appliedRoutes.set(appliedKey(stored.routes));
+  appliedListen.set(stored.listen);
+  appliedHistoryMb.set(stored.historyMb);
+  appliedRouteList.set(cloneRoutes(stored.routes));
+  draftRoutes.set(cloneRoutes(stored.routes));
+  draftListen.set(stored.listen);
+  draftHistoryMb.set(stored.historyMb);
+  refresh();
 }
 
 export const listener = new Listener(defaultRoutes().map(toSpec), LISTEN_PORT);
@@ -611,6 +722,11 @@ void Storage.getItem(TRAY_REFRESH_KEY).then(
   },
   () => {},
 );
+
+// Restore the last applied routes, listen address and history budget. The
+// first frame shows defaults until this resolves, then the saved configuration
+// replaces them and is applied to the kernel.
+void restoreStoredConfig();
 
 // ---------------------------------------------------------------------------
 // Shared primitives (kept from the previous design: same glass language)
@@ -3092,6 +3208,10 @@ function parseRouteConfig(text: string): Route[] {
   } catch {
     throw new Error("配置不是有效 JSON");
   }
+  return parseRoutesFromPayload(raw);
+}
+
+function parseRoutesFromPayload(raw: unknown): Route[] {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as { routes?: unknown }).routes)
@@ -3316,6 +3436,9 @@ function SettingsPane(props: {
     appliedRoutes.set(appliedKey(routes));
     appliedListen.set(draftListen());
     appliedHistoryMb.set(draftHistoryMb());
+    appliedRouteList.set(cloneRoutes(routes));
+    configAppliedOnce = true;
+    persistStoredConfig(routes, draftListen(), draftHistoryMb());
     applyNote.set(outcome.restarted ? "已应用新配置（隧道已重启）" : "已应用，下次启动生效");
     applyNoteErr.set(false);
     // The readback is read **now**, not on the next one-second poll: the row
@@ -3324,12 +3447,13 @@ function SettingsPane(props: {
   }
 
   function discardAndClose(): void {
-    draftRoutes.set(defaultRoutes());
-    draftListen.set("127.0.0.1:18901");
-    draftHistoryMb.set(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
-    appliedRoutes.set(appliedKey(defaultRoutes()));
-    appliedListen.set("127.0.0.1:18901");
-    appliedHistoryMb.set(Math.floor(HISTORY_BYTES_DEFAULT / (1024 * 1024)));
+    // Discard only the draft: restore the configuration the kernel was last
+    // applied with. Resetting to hard-coded defaults would silently make the
+    // visible draft disagree with the running kernel after the user had
+    // applied a custom configuration.
+    draftRoutes.set(cloneRoutes(appliedRouteList()));
+    draftListen.set(appliedListen());
+    draftHistoryMb.set(appliedHistoryMb());
     routeProbes.set({});
     applyNote.set("");
     applyNoteErr.set(false);

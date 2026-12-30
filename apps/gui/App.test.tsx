@@ -183,12 +183,12 @@ function view(overrides: Partial<RecordView> = {}): RecordView {
 /// with the ratio that produced them. `103,883 B` in and `1,801 B` out saved
 /// `102,082 B`, which is `99.7 KB` — printed as `100 KB` at the precision a
 /// headline needs.
-test("formatSaved states the saving in KB and the ratio, from the measured pair", () => {
-  expect(formatSaved(103_883, 1_801)).toBe("省下 100 KB (57.7×)");
+test("formatSaved states the saving in KB and the saved share, from the measured pair", () => {
+  expect(formatSaved(103_883, 1_801)).toBe("省下 100 KB (98.3%)");
   // The zstd request: a real but modest win, and its own ratio.
-  expect(formatSaved(103_883, 38_244)).toBe("省下 64 KB (2.7×)");
+  expect(formatSaved(103_883, 38_244)).toBe("省下 64 KB (63.2%)");
   // The third dcz2 request.
-  expect(formatSaved(112_793, 5_448)).toBe("省下 105 KB (20.7×)");
+  expect(formatSaved(112_793, 5_448)).toBe("省下 105 KB (95.2%)");
 });
 
 /// A body that grew says so, in the direction it grew.
@@ -249,19 +249,19 @@ test("the compact pair prints KB/MB units for the request row", () => {
   expect(pairCompactText(1_780_000, 1_200_000)).toBe("1.7 MB → 1.1 MB");
 });
 
-test("a ratio exists only where something actually shrank", () => {
-  expect(ratioText(103_883, 1_801)).toBe("57.7×");
-  expect(ratioText(103_883, 38_244)).toBe("2.7×");
+test("a saved share exists only where something actually shrank", () => {
+  expect(ratioText(103_883, 1_801)).toBe("98.3%");
+  expect(ratioText(103_883, 38_244)).toBe("63.2%");
   expect(ratioText(72, 338)).toBe(null);
   expect(ratioText(0, 0)).toBe(null);
   expect(ratioText(500, 500)).toBe(null);
 });
 
 test("a row's verdict names its own case", () => {
-  // The hit: a ratio.
-  expect(rowVerdict(103_883, 1_801, "dcz2")).toBe("57.7×");
-  // The miss: also a ratio, but the row's dot and colour say zstd.
-  expect(rowVerdict(103_883, 38_244, "zstd")).toBe("2.7×");
+  // The hit: the saved share.
+  expect(rowVerdict(103_883, 1_801, "dcz2")).toBe("98.3%");
+  // The miss: also a saved share, but the row's dot and colour say zstd.
+  expect(rowVerdict(103_883, 38_244, "zstd")).toBe("63.2%");
   // A real identity request under payload accounting: the two figures are
   // equal, so there is neither a ratio nor an overhead (#21).
   expect(rowVerdict(72, 72, "identity")).toBe("未压缩");
@@ -596,9 +596,9 @@ test("the footer's transport is what the last request actually used", () => {
 ///  * `103,883 B → 1,801 B` — the exact pair (`pairText`, the stream's own
 ///    formatter) on the volume card's window line;
 ///  * `省下 99.7%` — the share, stated beside those bytes;
-///  * `57.7×` — no longer on the panel at all; the card's summary carries a
-///    percentage, and the ratio lives in the settings tab's request rows
-///    where a reader can see which request produced it.
+///  * `98.3%` — the saved share is the one story across the panel and the
+///    request rows; the request row prints it so a reader can see which
+///    request produced the saving.
 test("a measured request puts its byte pair on the panel's first card", async () => {
   const app = await openApp();
   const before = app.texts().join("\n");
@@ -649,9 +649,9 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   expect(screen).toContain("110 KB → 5.3 KB");
   expect(screen).not.toContain("103,883 B →");
   // The hit's ratio and the miss's ratio are both on screen and different.
-  expect(screen).toContain("57.7×");
-  expect(screen).toContain("20.7×");
-  expect(screen).toContain("2.7×");
+  expect(screen).toContain("98.3%");
+  expect(screen).toContain("95.2%");
+  expect(screen).toContain("63.2%");
   // Every encoding name is printed as the kernel reported it.
   const texts = app.texts();
   expect(texts.filter((text) => text === "dcz2").length).toBe(2);
@@ -2480,6 +2480,83 @@ test("立即应用 sends the edited routes into the kernel's configuration", asy
   // The applied configuration is now the draft's: the apply button is idle.
   expect(app.enabled("id:apply-settings")).toBe(false);
   expect(app.accessibility("id:apply-settings")?.name).toBe("立即应用");
+});
+
+/// 立即应用 persists the applied routes, listen address and retention budget
+/// to Storage; a fresh app with that stored configuration restores it into
+/// the kernel and the settings draft instead of falling back to defaults.
+test("立即应用 persists configuration so a restart restores it", async () => {
+  const app = await openSettings();
+  await openRouteEditor(app, 0);
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:28446");
+  await saveRouteEditor(app);
+  await app.press("id:switch-route-1-enabled");
+  await openSettingsTab(app, "general");
+  await app.clear("id:field-history-mb");
+  await app.type("id:field-history-mb", "32");
+  await openSettingsTab(app, "routes");
+  await app.clear("id:field-listen");
+  await app.type("id:field-listen", "127.0.0.1:0");
+  await app.press("id:apply-settings");
+  await app.waitFor("id:apply-note");
+  await app.waitUntil(() => app.storage()["reply9842.config"] !== undefined);
+
+  const saved = app.storage()["reply9842.config"]!;
+  const payload = JSON.parse(saved) as {
+    version: number;
+    listen: string;
+    historyMb: number;
+    routes: { id: string; server: string; enabled: boolean }[];
+  };
+  expect(payload.version).toBe(1);
+  expect(payload.listen).toBe("127.0.0.1:0");
+  expect(payload.historyMb).toBe(32);
+  expect(payload.routes[0].server).toBe("127.0.0.1:28446");
+  expect(payload.routes[1].enabled).toBe(false);
+
+  const restarted = await openApp({ storage: { "reply9842.config": saved } });
+  await restarted.wait(300);
+  type ActiveRoute = { id: string; server: string; enabled: boolean };
+  const active = (await restarted.fake("reply9842-native/accumulator", "activeRoutes", [])) as ActiveRoute[];
+  expect(active[0].server).toBe("127.0.0.1:28446");
+  expect(active[1].enabled).toBe(false);
+  await restarted.press("设置");
+  expect(restarted.value("id:field-listen")).toBe("127.0.0.1:0");
+  await openSettingsTab(restarted, "general");
+  expect(restarted.value("id:field-history-mb")).toBe("32");
+  await openSettingsTab(restarted, "routes");
+  await openRouteEditor(restarted, 0);
+  expect(restarted.value("id:field-route-0-server")).toBe("127.0.0.1:28446");
+  await restarted.press("id:editor-cancel");
+  await restarted.waitUntil(() => !restarted.shows("id:route-editor"));
+});
+
+/// 取消 discards only the draft: it restores the last applied configuration
+/// rather than resetting the visible settings to hard-coded defaults.
+test("取消 restores the last applied configuration, not defaults", async () => {
+  const app = await openSettings();
+  await openRouteEditor(app, 0);
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:28446");
+  await saveRouteEditor(app);
+  await app.press("id:apply-settings");
+  await app.waitFor("id:apply-note");
+  expect(app.enabled("id:apply-settings")).toBe(false);
+
+  await openRouteEditor(app, 0);
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:29999");
+  await saveRouteEditor(app);
+  expect(app.enabled("id:apply-settings")).toBe(true);
+  await app.press("id:cancel-settings");
+  await app.waitUntil(() => !app.shows("id:settings-page"));
+  await app.press("设置");
+  await openRouteEditor(app, 0);
+  expect(app.value("id:field-route-0-server")).toBe("127.0.0.1:28446");
+  await app.press("id:editor-cancel");
+  await app.waitUntil(() => !app.shows("id:route-editor"));
+  expect(app.enabled("id:apply-settings")).toBe(false);
 });
 
 /// An invalid edit is refused **before** the kernel is touched: the message

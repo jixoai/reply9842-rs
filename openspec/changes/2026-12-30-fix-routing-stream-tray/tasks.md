@@ -10,3 +10,6 @@
 - [x] 3.2 托盘事实增加 `downRaw`/`downWire`/`downPerSecond`；新增原生 `TrayNative.apply_bitmap` 恢复固定宽度与图像缩放策略
 - [x] 3.3 设置「通用」新增托盘刷新频率选择（1/2/5/10 秒），持久化到 Storage；切换内核时立即刷新托盘
 - [x] 3.4 更新并新增 GUI 测试（109 项通过），`nsh check` 通过；Rust `cargo fmt --check`、`r9842-client` service 集成与 route 单元测试通过
+- [x] 4.1 设置页「立即应用」将 routes/listen/historyMb 持久化到 Storage，启动时恢复并应用到内核与草稿；「取消」回到最后一次已应用配置
+- [x] 4.2 请求流「变化」列改用流量下降百分比（如 `98.3%`）替代压缩倍数
+- [x] 4.3 新增配置持久化、取消语义与百分比回归测试，GUI 111 项通过
