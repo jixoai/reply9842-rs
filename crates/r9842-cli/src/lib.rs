@@ -150,7 +150,8 @@ fn probe_tunnel(config: &Config) -> Result<(), String> {
     for route in &enabled {
         if matches!(route.target, r9842_client::RouteTarget::Service { .. }) {
             // Service-direct lines speak plain HTTPS; they have no reply9842
-            // HELLO to probe. Start-up only needs them present as another line.
+            // HELLO to probe. Start-up only needs them present as the fallback
+            // line.
             probed_service = true;
             continue;
         }

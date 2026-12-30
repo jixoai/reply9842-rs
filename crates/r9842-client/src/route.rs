@@ -1,9 +1,11 @@
 //! Capacity-aware route selection, dynamic load balancing and failure
 //! down-weighting.
 //!
-//! Every healthy route carries traffic at the same time. The policy keeps the
-//! original quality model — completion time, never raw latency — and uses it
-//! as a **capacity weight** for smooth weighted round-robin scheduling:
+//! Every healthy tunnel route carries traffic at the same time. Service
+//! (`RouteTarget::Service`) routes are fallback-only: they are selected when
+//! no healthy tunnel route is available. The policy keeps the original
+//! quality model — completion time, never raw latency — and uses it as a
+//! **capacity weight** for smooth weighted round-robin scheduling:
 //!
 //! ```text
 //! est(bytes) = overhead_ms + bytes / bandwidth
@@ -611,17 +613,21 @@ impl RoutePolicy {
     /// encoded size.
     ///
     /// Selection rules, in order:
-    /// 1. an unproven route that has not been probed for
+    /// 1. tunnel routes (`direct`/`proxy`) compete in the same weighted pool:
+    ///    an unproven tunnel route that has not been probed for
     ///    [`EXPLORE_INTERVAL`] gets one probe (ties broken by lowest estimate,
     ///    then lowest index);
-    /// 2. every other eligible route (all line kinds share the same pool)
-    ///    carries a capacity weight `1 / max(est(bytes) * penalty, MIN_ESTIMATE_MS)`
-    ///    and smooth weighted round-robin chooses one, so faster and healthier
-    ///    lines serve proportionally more traffic while requests interleave;
-    /// 3. a route in its failure cooldown is skipped while any healthy route
-    ///    exists; if every candidate is cooling down, a second pass ignores
+    /// 2. every other eligible tunnel route carries a capacity weight
+    ///    `1 / max(est(bytes) * penalty, MIN_ESTIMATE_MS)` and smooth weighted
+    ///    round-robin chooses one, so faster and healthier lines serve
+    ///    proportionally more traffic while requests interleave;
+    /// 3. `service` routes are a fallback only: they speak plain HTTPS without
+    ///    delta/zstd, so they are considered only when no healthy tunnel route
+    ///    is available (excluded, cooling down, or no tunnel route enabled);
+    /// 4. a route in its failure cooldown is skipped while any healthy route
+    ///    exists; if every candidate is cooling down, a final pass ignores
     ///    the cooldown rather than refusing to serve;
-    /// 4. `excluded` routes are skipped so one request never re-tries the same
+    /// 5. `excluded` routes are skipped so one request never re-tries the same
     ///    route twice; if every route is excluded the call returns an error.
     ///
     /// # Errors
@@ -667,18 +673,26 @@ impl RoutePolicy {
         excluded: &[usize],
         now: Instant,
     ) -> Result<Choice, crate::ClientError> {
-        // All route kinds (direct/proxy tunnel routes and service-direct HTTPS
-        // routes) compete in the same capacity-weighted pool. The cooldown pass
-        // first skips recently-failed routes while a healthy route exists; the
-        // second pass ignores the cooldown so a fully-failed configuration
-        // still picks its least-bad route instead of refusing to serve.
-        for honor_cooldown in [true, false] {
+        // Tunnel routes compete in the capacity-weighted pool first. Service
+        // routes speak plain HTTPS without delta/zstd, so they are a fallback:
+        // only considered when no healthy tunnel route is available. The final
+        // pass ignores cooldown across all remaining routes so a fully-failed
+        // configuration still serves instead of refusing the request.
+        for &(service_tier, honor_cooldown) in
+            &[(Some(false), true), (Some(true), true), (None, false)]
+        {
             let mut probe: Option<(usize, f64)> = None;
             // (index, weight, penalized estimate)
             let mut eligible: Vec<(usize, f64, f64)> = Vec::new();
 
             for (index, candidate) in self.candidates.iter().enumerate() {
                 if excluded.contains(&index) {
+                    continue;
+                }
+                let is_service = matches!(candidate.config.target, RouteTarget::Service { .. });
+                if let Some(want_service) = service_tier
+                    && is_service != want_service
+                {
                     continue;
                 }
                 let health = match candidate.health.lock() {
@@ -729,7 +743,11 @@ impl RoutePolicy {
                     index,
                     route_id: candidate.config.id.clone(),
                     estimate: self.estimate_of(index, tunnel_bytes, plaintext_bytes),
-                    reason: "explore-unproven".to_owned(),
+                    reason: if service_tier == Some(true) {
+                        "service-fallback".to_owned()
+                    } else {
+                        "explore-unproven".to_owned()
+                    },
                 });
             }
 
@@ -797,7 +815,9 @@ impl RoutePolicy {
                     })
                     .max()
                     .unwrap_or(0);
-                let reason = if !honor_cooldown {
+                let reason = if service_tier == Some(true) {
+                    format!("service-fallback (peer-failures={worst_failures})")
+                } else if !honor_cooldown {
                     format!("failed-cooldown-fallback (peer-failures={worst_failures})")
                 } else if worst_failures > 0 {
                     format!("weighted-capacity-after-downweight (peer-failures={worst_failures})")
@@ -1473,35 +1493,31 @@ mod tests {
     }
 
     #[test]
-    fn service_route_shares_the_capacity_pool() {
+    fn service_route_is_a_fallback_not_a_peer() {
         let policy = RoutePolicy::new(&[
             route("ip-direct", 1.0),
             crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443"),
         ])
         .unwrap();
-        // Both routes are probed once, then share the weighted pool: service
-        // is no longer a fallback-only line.
         let first = policy.pick(1000, &[]).unwrap();
         assert_eq!(first.route_id, "ip-direct");
         assert_eq!(first.reason, "explore-unproven");
         policy.observe_success(0, 1000, Duration::from_millis(10));
-        // The unproven service line gets its exploration probe even while the
-        // direct line is healthy.
-        let probe = policy.pick(1000, &[]).unwrap();
-        assert_eq!(probe.route_id, "service-direct");
-        assert_eq!(probe.reason, "explore-unproven");
-        policy.observe_success(1, 1000, Duration::from_millis(10));
-        // With equal estimates and equal weights, picks alternate.
-        let picks: Vec<_> = (0..4)
-            .map(|_| policy.pick(1000, &[]).unwrap().route_id)
-            .collect();
-        assert_eq!(
-            picks,
-            vec!["ip-direct", "service-direct", "ip-direct", "service-direct"]
-        );
-        // Excluding the direct line still sends traffic to service immediately.
+        // A healthy tunnel route owns every request: the service line is not
+        // explored or scheduled while the direct line is available.
+        for _ in 0..4 {
+            let choice = policy.pick(1000, &[]).unwrap();
+            assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
+            assert_eq!(choice.reason, "weighted-capacity");
+        }
+        // Only when the tunnel line is excluded/failed does the service line
+        // step in, and its choice names the fallback.
         let fallback = policy.pick(1000, &[0]).unwrap();
         assert_eq!(fallback.route_id, "service-direct");
+        assert!(
+            fallback.reason.starts_with("service-fallback"),
+            "{fallback:?}"
+        );
     }
 
     #[test]
@@ -1580,27 +1596,32 @@ mod tests {
             crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
         let policy = RoutePolicy::new(&[direct, service]).unwrap();
 
-        // Probe both routes with their own real byte domains.
         let first = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
         assert_eq!(first.route_id, "ip-direct", "{first:?}");
         policy.observe_success(0, 1_000, Duration::from_millis(10));
-        let second = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
-        assert_eq!(second.route_id, "service-direct", "{second:?}");
-        policy.observe_success(1, 10_000, Duration::from_millis(50));
+        for _ in 0..2 {
+            let next = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
+            assert_eq!(next.route_id, "ip-direct", "{next:?}");
+            policy.observe_success(0, 1_000, Duration::from_millis(10));
+        }
 
         // Three samples each: direct 100 B/ms on the tunnel, service
         // 200 B/ms on the plaintext. At the same *tunnel* size the service
         // route would look twice as fast; at its real plaintext size it is
         // slower than direct's tunnel estimate.
-        for _ in 0..2 {
-            policy.observe_success(0, 1_000, Duration::from_millis(10));
+        for _ in 0..3 {
             policy.observe_success(1, 10_000, Duration::from_millis(50));
         }
         let choice = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
         assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
-        // The old single-domain call is still useful for callers that do not
-        // distinguish the two sizes (and for existing unit tests).
-        assert_eq!(policy.pick(2_000, &[]).unwrap().route_id, "service-direct");
+        // The fallback call still selects the service route when the tunnel
+        // line is excluded; both byte domains remain independently priced.
+        let fallback = policy.pick_with_sizes(2_000, 10_000, &[0]).unwrap();
+        assert_eq!(fallback.route_id, "service-direct", "{fallback:?}");
+        assert!(
+            (fallback.estimate - 48.828_125).abs() < 1e-6,
+            "{fallback:?}"
+        );
     }
 
     #[test]

@@ -485,11 +485,11 @@ async fn service_route_preserves_magpie_400_dictionary_miss() {
     handle.shutdown().await;
 }
 
-/// Both a tunnel line and a service line stay alive; after the one-time
-/// exploration probes, the capacity-weighted pool serves requests over both
-/// lines in the same run (no fallback-only behaviour).
+/// A healthy tunnel line owns requests; the service line is not explored or
+/// selected while the tunnel line is available. Only after the tunnel line
+/// fails does the service line take over.
 #[tokio::test]
-async fn live_direct_and_service_lines_both_carry_traffic() {
+async fn healthy_direct_line_keeps_traffic_and_service_stays_fallback() {
     use r9842_client::events::Event;
 
     let fake_primary = common::FakeServer::start(|_| {
@@ -525,6 +525,7 @@ async fn live_direct_and_service_lines_both_carry_traffic() {
         .await;
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with("HTTP/1.1 200"), "response: {text}");
+        assert!(text.contains("primary-ok"), "response: {text}");
     }
     let events = sink.snapshot().await;
     let primary_hits = events
@@ -535,13 +536,10 @@ async fn live_direct_and_service_lines_both_carry_traffic() {
         .iter()
         .filter(|event| matches!(event, Event::Completed { record } if record.route == "service-direct"))
         .count();
-    assert!(
-        primary_hits >= 1,
-        "direct line did not carry traffic: primary={primary_hits} service={service_hits}"
-    );
-    assert!(
-        service_hits >= 1,
-        "service line did not carry traffic: primary={primary_hits} service={service_hits}"
+    assert_eq!(primary_hits, 4, "direct line must carry every request");
+    assert_eq!(
+        service_hits, 0,
+        "service line must not compete while tunnel is healthy"
     );
 
     handle.shutdown().await;
@@ -619,10 +617,9 @@ async fn start_toggle_endpoint(upstream: SocketAddr) -> ToggleEndpoint {
     }
 }
 
-/// Both lines are probed once and prove healthy; when the direct line then
-/// fails, the same request retries on the service line (route_changed) and
-/// subsequent requests stay on service without re-dialing the dead primary.
-/// Recovery is covered by the policy's clock test (`FAIL_COOLDOWN`).
+/// A healthy direct line carries requests until it dies; the failed request
+/// retries on the service line (route_changed) and subsequent requests stay
+/// on service while the dead primary is cooling down.
 #[tokio::test]
 async fn live_primary_then_dead_switches_to_service_and_stays_there() {
     use r9842_client::events::Event;
@@ -663,26 +660,6 @@ async fn live_primary_then_dead_switches_to_service_and_stays_there() {
         first.contains("primary-ok"),
         "first request must use primary: {first}"
     );
-
-    // The unproven service route gets its exploration sample on the next
-    // request, so both lines are proven and share the weighted pool.
-    let probe = raw_http(
-        handle.local_addr(),
-        "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    let probe = String::from_utf8_lossy(&probe);
-    assert!(
-        probe.contains("{\"served\":\"service\"}"),
-        "second request must probe the service line: {probe}"
-    );
-
-    // Kill the primary line (sockets reset), keep the service line alive.
-    toggle.kill();
-
-    // Both lines are proven and the smooth scheduler alternates: the next pick
-    // is primary, which fails before the head; the same request switches to
-    // service (the route_changed event).
     let second = raw_http(
         handle.local_addr(),
         "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
@@ -690,8 +667,24 @@ async fn live_primary_then_dead_switches_to_service_and_stays_there() {
     .await;
     let second = String::from_utf8_lossy(&second);
     assert!(
-        second.contains("{\"served\":\"service\"}"),
-        "failed primary request must fail over to service: {second}"
+        second.contains("primary-ok"),
+        "healthy direct line must keep owning requests: {second}"
+    );
+
+    // Kill the primary line (sockets reset), keep the service line alive.
+    toggle.kill();
+
+    // The next pick is primary, which fails before the head; the same request
+    // switches to service (the route_changed event).
+    let third = raw_http(
+        handle.local_addr(),
+        "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let third = String::from_utf8_lossy(&third);
+    assert!(
+        third.contains("{\"served\":\"service\"}"),
+        "failed primary request must fail over to service: {third}"
     );
     let events = sink.snapshot().await;
     assert!(
@@ -708,19 +701,18 @@ async fn live_primary_then_dead_switches_to_service_and_stays_there() {
             _ => None,
         })
         .collect();
-    // Request 2 (probe) and request 3 (failover) both completed on service.
-    assert_eq!(completed.len(), 2, "{events:?}");
+    assert_eq!(completed.len(), 1, "{events:?}");
 
-    // A third request must go directly to the service line: the primary is in
+    // A later request must go directly to the service line: the primary is in
     // its failure cooldown, so the dead endpoint is not dialed again.
     let accepts_before = toggle.accepts.load(Ordering::SeqCst);
-    let third = raw_http(
+    let fourth = raw_http(
         handle.local_addr(),
         "GET /v1/models HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let third = String::from_utf8_lossy(&third);
-    assert!(third.contains("{\"served\":\"service\"}"), "{third}");
+    let fourth = String::from_utf8_lossy(&fourth);
+    assert!(fourth.contains("{\"served\":\"service\"}"), "{fourth}");
     assert_eq!(
         toggle.accepts.load(Ordering::SeqCst),
         accepts_before,

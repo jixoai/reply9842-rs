@@ -676,17 +676,27 @@ test("the request table fills the page and scrolls horizontally when narrow", as
   const scrollX = wide.layout("id:stream-table-scroll-x");
   const content = wide.layout("id:stream-table-content");
   const scrollY = wide.layout("id:stream-table-scroll-y");
+  const pages = wide.layout("id:app-pages");
+  const dock = wide.layout("id:sg-shell-dock");
   expect(page).not.toBeNull();
   expect(table).not.toBeNull();
   expect(scrollX).not.toBeNull();
   expect(content).not.toBeNull();
   expect(scrollY).not.toBeNull();
+  expect(pages).not.toBeNull();
+  expect(dock).not.toBeNull();
   // The table and its vertical body fill the page (the page is 832 pt tall;
   // the table leaves only the page title/padding above it).
   expect(table!.height).toBeGreaterThan(page!.height - 80);
   expect(scrollY!.height).toBeGreaterThan(table!.height - 40);
   expect(content!.width).toBe(scrollX!.width);
   expect(content!.height).toBe(scrollX!.height);
+  // The dock is an absolute overlay: the page container reserves its 34pt
+  // height plus the 16pt fade, so the table's bottom never sits under it.
+  const tableBottom = table!.y + table!.height;
+  expect(tableBottom).toBeLessThanOrEqual(dock!.y);
+  expect(scrollX!.y + scrollX!.height).toBeLessThanOrEqual(dock!.y);
+  expect(pages!.height).toBeGreaterThan(table!.height);
   const wideContentWidth = content!.width;
 
   // On a narrow window, the table keeps its 730 pt minimum and the wrapper

@@ -5,10 +5,12 @@ This note documents the route-selection algorithm in `r9842-client::route`
 
 ## Goal
 
-Two available lines (for example IP direct + CDN edge service direct) must both
+Two available tunnel lines (for example IP direct + local proxy) must both
 carry traffic. The line that can move more data gets proportionally more
 requests, anomalies shift traffic away automatically, and the distribution is
-smooth enough to feel deterministic rather than random.
+smooth enough to feel deterministic rather than random. `RouteTarget::Service`
+(HTTPS direct) is a fallback line only: it is selected when no healthy tunnel
+route is available.
 
 ## Algorithm
 
@@ -53,8 +55,8 @@ Why this matches intuition:
 ## Tests
 
 - `crates/r9842-client/src/route.rs`: capacity 3:1 distribution and burst cap,
-  equal-route alternation, failing-route share loss, service/direct same pool,
+  equal-route alternation, failing-route share loss, service is fallback-only,
   cooldown and clock-driven recovery.
-- `crates/r9842-client/tests/service.rs`: both lines probed, dead direct fails
-  over to service with `route_changed`, subsequent requests stay off the dead
-  primary.
+- `crates/r9842-client/tests/service.rs`: healthy direct keeps traffic, dead
+  direct fails over to service with `route_changed`, subsequent requests stay
+  off the dead primary.

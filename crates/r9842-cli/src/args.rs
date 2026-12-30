@@ -74,8 +74,10 @@ Flags:
                        off, replay defaults on; write on/off explicitly)
   -route NAME:KIND:SERVER[|PROXY]
                        add a route (repeatable, after -server): KIND is
-                       direct|proxy|relay|service; service speaks plain HTTPS
-                       (ALPN http/1.1) to an edge/origin as a capacity-weighted line;
+                       direct|proxy|relay|service; service is a fallback that
+                       speaks plain HTTPS (ALPN http/1.1) to an edge/origin when
+                       no tunnel route is available, while direct/proxy/relay
+                       compete in the capacity-weighted pool;
                        PROXY accepts http://, https://, socks5:// or socks5h://
                        (optional user:pass@ credentials)
   -log PATH            write JSONL events here (default stdout)

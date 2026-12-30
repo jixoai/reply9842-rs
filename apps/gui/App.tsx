@@ -25,6 +25,8 @@ import { Listener, TrayNative } from "reply9842-native";
 import {
   AppShell,
   Button as GlassButton,
+  DOCK_HEIGHT,
+  DOCK_RAMP_HEIGHT,
   IconButton as GlassIconButton,
   Input,
   Select,
@@ -4443,15 +4445,24 @@ function App() {
           }
           statusLeft={<Footer bare />}
         >
-          <If when={tab() === "panel"}>
-            <Panel />
-          </If>
-          <If when={tab() === "requests"}>
-            <RequestsPage />
-          </If>
-          <If when={tab() === "settings"}>
-            <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />
-          </If>
+          {/* The shell's fill mode hands the page the whole card height, while
+              the 34 pt status dock and its 16 pt fade are an absolute overlay
+              at the bottom. Reserve that band here so no page's last row (the
+              request stream in particular) renders underneath the dock. */}
+          <View
+            testID="app-pages"
+            style={{ flex: 1, minHeight: 0, paddingBottom: DOCK_HEIGHT + DOCK_RAMP_HEIGHT }}
+          >
+            <If when={tab() === "panel"}>
+              <Panel />
+            </If>
+            <If when={tab() === "requests"}>
+              <RequestsPage />
+            </If>
+            <If when={tab() === "settings"}>
+              <SettingsPane selected={selected} onSelect={selected.set} onClose={() => tab.set("panel")} />
+            </If>
+          </View>
         </AppShell>
       </Window>
       {/* The route/node editor: `SmallWindow` (`bottom` variant: opaque face
