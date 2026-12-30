@@ -820,7 +820,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.7");
+  expect(screen).toContain("v1.0.8");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -3179,7 +3179,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.7");
+  expect(screen).toContain("当前版本 v1.0.8");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.
