@@ -323,7 +323,7 @@ async fn dead_tunnel_primary_falls_back_to_service_route() {
         "fallback response: {text}"
     );
     assert!(text.contains("{\"served\":\"service\"}"), "{text}");
-    assert_eq!(server.seen.lock().await.len(), 1, "fallback line served it");
+    assert_eq!(server.seen.lock().await.len(), 1, "service line served it");
 
     let events = sink.snapshot().await;
     let changed = events
@@ -485,11 +485,12 @@ async fn service_route_preserves_magpie_400_dictionary_miss() {
     handle.shutdown().await;
 }
 
-/// A healthy tunnel line owns requests; the service line is not explored or
-/// selected while the tunnel line is available. Only after the tunnel line
-/// fails does the service line take over.
+/// A healthy tunnel line with a lower completion-time estimate carries the
+/// requests; the service line is not explored while that cheaper tunnel route
+/// is available. Only after the tunnel line fails does the service line take
+/// over.
 #[tokio::test]
-async fn healthy_direct_line_keeps_traffic_and_service_stays_fallback() {
+async fn healthy_direct_line_wins_when_its_completion_time_is_lower() {
     use r9842_client::events::Event;
 
     let fake_primary = common::FakeServer::start(|_| {
@@ -536,16 +537,141 @@ async fn healthy_direct_line_keeps_traffic_and_service_stays_fallback() {
         .iter()
         .filter(|event| matches!(event, Event::Completed { record } if record.route == "service-direct"))
         .count();
-    assert_eq!(primary_hits, 4, "direct line must carry every request");
+    assert_eq!(
+        primary_hits, 4,
+        "direct line must carry every request while its estimate is lower"
+    );
     assert_eq!(
         service_hits, 0,
-        "service line must not compete while tunnel is healthy"
+        "service line must not be scheduled while the tunnel route is cheaper"
     );
 
     handle.shutdown().await;
     drop(toggle);
     let _ = fake_primary.stop().await;
     drop(service);
+}
+
+/// The same completion-time model spills overflow to the service line while a
+/// tunnel line is still healthy: the direct line's in-flight backlog raises its
+/// predicted finish time above the service line, so concurrent requests do
+/// not all queue behind one bandwidth-capped tunnel.
+#[tokio::test]
+async fn direct_backlog_spills_overflow_to_service() {
+    let held_body = b"primary-held";
+    let mut held_head = common::Response::ok(vec![]).head;
+    held_head.body_len = held_body.len() as i64;
+    let fake_primary = common::FakeServer::start(move |_| {
+        vec![common::Step::HoldForCancel(
+            held_head.clone(),
+            vec![bytes::Bytes::from_static(held_body)],
+        )]
+    })
+    .await
+    .expect("fake primary starts");
+    let service = start_service_server().await;
+
+    let primary = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::direct("ip-direct", fake_primary.addr.to_string())
+    };
+    let service_route = RouteConfig {
+        insecure: true,
+        server_name: Some("localhost".to_owned()),
+        ..RouteConfig::service("service-direct", service.addr.to_string())
+    };
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(base_config(vec![primary, service_route]), sink.clone())
+        .await
+        .expect("client starts");
+    let policy = Arc::clone(handle.policy());
+
+    // Fit the live policy through its own observation path:
+    // direct: 100 ms overhead, 204.8 B/ms (0.2 KiB/ms)
+    // service: 100 ms overhead, 819.2 B/ms (0.8 KiB/ms)
+    // For a 2 MB plaintext request, direct carries only ~400 KB tunnel bytes:
+    // cost_direct_1 = 100 + 400_000/204.8 ≈ 2.05 s,
+    // cost_service  = 100 + 2_000_000/819.2 ≈ 2.54 s -> direct first.
+    // Once the first 400 KB is in flight, direct's next cost ≈ 4.01 s,
+    // above service, so the second request spills over.
+    for kb in [64_u64, 128, 256] {
+        policy.observe_success(
+            0,
+            kb * 1024,
+            Duration::from_secs_f64((100.0 + kb as f64 / 0.2) / 1000.0),
+        );
+        policy.observe_success(
+            1,
+            kb * 1024,
+            Duration::from_secs_f64((100.0 + kb as f64 / 0.8) / 1000.0),
+        );
+    }
+    let body = vec![b'x'; 2_000_000];
+    let request = |body: Vec<u8>| {
+        let mut bytes = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: ignored\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&body);
+        bytes
+    };
+
+    // First request picks direct and stays inside HoldForCancel: its
+    // reservation is held in flight on the policy.
+    let first = request(body.clone());
+    let first_task = tokio::spawn({
+        let addr = handle.local_addr();
+        async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(&first).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut out),
+            )
+            .await;
+            String::from_utf8_lossy(&out).into_owned()
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fake_primary.log.lock().unwrap().requests.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "primary never received the first request"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let second = raw_http_bytes(handle.local_addr(), request(body)).await;
+    let second_text = String::from_utf8_lossy(&second);
+    assert!(
+        second_text.contains("{\"served\":\"service\"}"),
+        "overflow should go to service while direct is backlogged: {second_text}"
+    );
+    let events = sink.snapshot().await;
+    let completed_on_service = events.iter().any(
+        |event| matches!(event, Event::Completed { record } if record.route == "service-direct"),
+    );
+    assert!(
+        completed_on_service,
+        "the overflow request must complete on service: {events:?}"
+    );
+
+    first_task.abort();
+    let _ = first_task.await;
+    handle.shutdown().await;
+    let _ = fake_primary.stop().await;
+    drop(service);
+}
+
+async fn raw_http_bytes(addr: SocketAddr, bytes: Vec<u8>) -> Vec<u8> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+    out
 }
 
 /// Toggleable TCP forwarder used as the primary route's endpoint: it forwards

@@ -7,7 +7,7 @@
 #### Scenario: IP 直连不被按隧道字节估算的 service 线路虚高权重抢占
 - GIVEN direct 隧道线路按隧道字节测得 100 B/ms，service 线路按明文字节测得 200 B/ms
 - WHEN 两条线路均已充分采样并持续选路
-- THEN service 线路按明文 200 B/ms 计算权重，不会因误用压缩后隧道估算字节而虚高抢占。
+- THEN service 线路按明文 200 B/ms 计算预测完成时间，不会因误用压缩后隧道估算字节而虚高抢占。
 
 ### Requirement: service 线路记录真实明文编码
 

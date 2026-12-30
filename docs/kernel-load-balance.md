@@ -1,62 +1,89 @@
-# Kernel: capacity-aware dynamic dual-line load balancing
+# Kernel: latency/bandwidth completion-time route selection
 
 This note documents the route-selection algorithm in `r9842-client::route`
-(change `feat-kernel-dynamic-load-balance`, 2026-12-24).
+(updated 2026-12-31; supersedes the fixed tunnel-first/service-fallback policy).
 
 ## Goal
 
-Two available tunnel lines (for example IP direct + local proxy) must both
-carry traffic. The line that can move more data gets proportionally more
-requests, anomalies shift traffic away automatically, and the distribution is
-smooth enough to feel deterministic rather than random. `RouteTarget::Service`
-(HTTPS direct) is a fallback line only: it is selected when no healthy tunnel
-route is available.
+Maximise the number of requests completed in the shortest total time. Every
+enabled route — direct/proxy tunnel lines and `RouteTarget::Service` (plain
+HTTPS) — is a server in the same scheduling model. No route type has a fixed
+primary/backup tier.
 
-## Algorithm
+## Model
 
-Every eligible route gets a capacity weight computed from its recent health:
+For route `r`, from recent successful samples inside a sliding five-minute
+window (`BANDWIDTH_WINDOW`):
 
 ```text
-est(bytes) = overhead_ms + bytes / bandwidth          # least-squares fit
-effective_failures(t) = failures * 0.5^(elapsed / FAIL_HALF_LIFE)
-penalty(t) = min(32, 1 + 0.5 * effective_failures(t))
-weight = 1 / max(est(bytes) * penalty(t), MIN_ESTIMATE_MS)
+T_r(w) = overhead_ms_r + w / bandwidth_r        # least-squares fit
 ```
 
-Selection is nginx-style **smooth weighted round-robin**:
+`w` is measured in the byte domain the route actually carries:
 
-1. A route with no success yet is probed once per `EXPLORE_INTERVAL` (its
-   probe request is `explore-unproven`) so it can be fitted; while a probe is
-   pending it does not skip its turn forever.
-2. For the remaining pool, add each eligible route's weight to its running
-   credit, pick the largest credit, subtract the total weight of the eligible
-   set from the winner, and reset credits for routes that were skipped.
-3. A route with a fresh failure (`FAIL_COOLDOWN` = 30 s) is skipped while any
-   healthy route exists. If every route is cooling down the emergency pass
-   picks the least penalized estimate with reason
-   `failed-cooldown-fallback`, without touching the smooth scheduler credits.
-4. `excluded` routes are skipped for the current request so a pre-head failure
-   retries on a different route at most once per route.
+```text
+w_r = tunnel_bytes     for direct/proxy tunnel routes   # compressed/delta wire
+w_r = plaintext_bytes  for RouteTarget::Service         # plain HTTPS body
+```
 
-Why this matches intuition:
+This captures the latency/compression trade-off: a tunnel line may start
+later but move only ~20 KB of compressed data, finishing sooner than a
+low-latency HTTPS line that must move ~2 MB of plaintext.
 
-- Weight is proportional to fitted bandwidth for large requests, and to low
-  overhead for small ones — faster/wider lines take a larger share.
-- Smooth WRR keeps the long-run ratio equal to `weight / total_weight` while
-  interleaving responses (3:1 yields A, A, B, A rather than three A's in a
-  row); equal lines simply alternate.
-- A failing line is skipped during cooldown, then re-enters with a time-decayed
-  penalty so a recovered line ramps back gradually; a success clears failures.
-- No randomness: the same state and clock produce the same choice, and every
-  `Choice.reason` explains why (`weighted-capacity`,
-  `weighted-capacity-after-downweight (peer-failures=N)`,
-  `explore-unproven`, `failed-cooldown-fallback`).
+In-flight requests already assigned to a route accumulate as backlog `L_r`.
+The predicted completion time of the next request on route `r` is:
+
+```text
+effective_failures(t) = failures * 0.5^(elapsed / FAIL_HALF_LIFE)
+penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
+cost_r                = penalty(t) * max(overhead_r + (L_r + w_r) / bandwidth_r, MIN_ESTIMATE_MS)
+```
+
+Selection is deterministic greedy minimisation:
+
+```text
+choose argmin_r cost_r
+```
+
+Ties go to configuration order. On selection, `w_r` is reserved into `L_r`; a
+success, failure, or cancellation releases the reservation. As a line's
+in-flight backlog grows or its recent five-minute sample fit reveals a
+bandwidth cap, its marginal completion time rises and later requests overflow
+to another route automatically (for example proxy or service) to obtain higher
+aggregate bandwidth.
+
+## Failure, exploration and limits
+
+1. Unproven routes are probed at most once per `EXPLORE_INTERVAL`, and only
+   when no proven route is available or the probe's predicted cost beats the
+   best proven route.
+2. A route with a fresh failure (`FAIL_COOLDOWN` = 30 s) is skipped while any
+   healthy route exists. If every route is cooling down, a second pass picks
+   the least-bad route with reason `failed-cooldown-fallback`.
+3. A success clears the failure count and restarts the decay window; the
+   raw failure count remains visible in snapshots.
+4. Samples older than five minutes are dropped before fitting and selection,
+   so an old fast period cannot mask a current bandwidth cap.
+5. `excluded` routes are skipped per request so a pre-head failure never
+   re-tries the same route twice. If every route is excluded, selection errors.
+
+## Observable reasons
+
+`Choice.reason` names the decision:
+
+- `min-completion-time` — lowest predicted completion time;
+- `completion-time-spillover` — another route had the lowest standalone cost,
+  but this route won after its backlog/saturation was priced in;
+- `completion-time-after-downweight (peer-failures=N)` — a peer was
+  down-weighted by failures;
+- `explore-unproven` — bounded exploration probe;
+- `failed-cooldown-fallback (peer-failures=N)` — all routes were cooling down.
 
 ## Tests
 
-- `crates/r9842-client/src/route.rs`: capacity 3:1 distribution and burst cap,
-  equal-route alternation, failing-route share loss, service is fallback-only,
-  cooldown and clock-driven recovery.
-- `crates/r9842-client/tests/service.rs`: healthy direct keeps traffic, dead
-  direct fails over to service with `route_changed`, subsequent requests stay
-  off the dead primary.
+- `crates/r9842-client/src/route.rs`: latency+compression priority, service
+  route competition, backlog spillover, five-minute sample expiry, failure
+  cooldown/recovery, exploration, and snapshot fits.
+- `crates/r9842-client/tests/service.rs`: HTTPS forwarding, failover to
+  service after direct failure, and completion-time spillover to service while
+  direct is saturated.

@@ -42,9 +42,9 @@
 客户端 SHALL 在主线路（direct/proxy 隧道）失败后自动切换到 service 直连线路并完成请求；主线路已持续失败时，后续请求 MUST NOT 被同一路线的完整 dial 超时阻塞，应直接由可用线路承载；主线路恢复（成功探测/样本）后应可重新参与竞争并在更优时切回。所有切换 MUST 在响应 head 未提交前完成，且记录 route/route_changed 事件。
 
 #### Scenario: 主线路瘫痪后切换并持续可用
-- GIVEN 配置 direct 主线路与 service 兜底线路，主线路已成功过若干请求
+- GIVEN 配置 direct 主线路与 service 线路，主线路已成功过若干请求
 - WHEN 主线路随后不可达（连接拒绝/超时）
-- THEN 当前请求在 dial 失败后自动改用 service 线路成功，后续请求直接走 service，不在死线路上反复等满超时
+- THEN 当前请求在 dial 失败后自动改用 service 线路成功，后续请求在 direct 冷却期直接走 service，不在死线路上反复等满超时
 
 #### Scenario: 主线路恢复
 - GIVEN 请求已在 service 线路成功

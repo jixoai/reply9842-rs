@@ -74,10 +74,11 @@ Flags:
                        off, replay defaults on; write on/off explicitly)
   -route NAME:KIND:SERVER[|PROXY]
                        add a route (repeatable, after -server): KIND is
-                       direct|proxy|relay|service; service is a fallback that
-                       speaks plain HTTPS (ALPN http/1.1) to an edge/origin when
-                       no tunnel route is available, while direct/proxy/relay
-                       compete in the capacity-weighted pool;
+                       direct|proxy|relay|service; service speaks plain HTTPS
+                       (ALPN http/1.1) to an edge/origin and is priced on its
+                       plaintext bytes, while direct/proxy/relay are priced on
+                       compressed tunnel bytes; all lines compete by predicted
+                       completion time (latency + backlog/bandwidth);
                        PROXY accepts http://, https://, socks5:// or socks5h://
                        (optional user:pass@ credentials)
   -log PATH            write JSONL events here (default stdout)
@@ -1073,7 +1074,7 @@ mod route_flag_tests {
     use super::*;
 
     #[test]
-    fn service_route_flag_builds_service_fallback() {
+    fn service_route_flag_builds_service_route() {
         let parsed = RouteSpec::parse("service-direct:service:tunnel.example.com:443").unwrap();
         assert_eq!(parsed.id, "service-direct");
         assert_eq!(parsed.kind, "service");

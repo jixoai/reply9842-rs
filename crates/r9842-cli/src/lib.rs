@@ -150,8 +150,9 @@ fn probe_tunnel(config: &Config) -> Result<(), String> {
     for route in &enabled {
         if matches!(route.target, r9842_client::RouteTarget::Service { .. }) {
             // Service-direct lines speak plain HTTPS; they have no reply9842
-            // HELLO to probe. Start-up only needs them present as the fallback
-            // line.
+            // HELLO to probe. Start-up only needs them present so HTTPS
+            // forwarding can be selected when the completion-time model prefers
+            // it or tunnel lines are unavailable.
             probed_service = true;
             continue;
         }
@@ -179,9 +180,9 @@ fn probe_tunnel(config: &Config) -> Result<(), String> {
         return Ok(());
     }
     if probed_service {
-        // A service-direct route is configured: start even when the primary
-        // tunnel line is unreachable — the kernel will route requests to the
-        // service line until the primary recovers.
+        // A service-direct route is configured: start even when no tunnel line
+        // is reachable — the kernel will price the service line on its own
+        // plaintext domain and route requests there until a tunnel line recovers.
         eprintln!(
             "r9842: WARNING: {}; continuing with service-direct route",
             last_error.unwrap_or_default()

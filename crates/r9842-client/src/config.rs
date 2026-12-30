@@ -300,11 +300,12 @@ pub enum RouteTarget {
         proxy: String,
     },
     /// 服务直连: speak plain HTTPS (ALPN `http/1.1`) to the upstream service
-    /// (for example an CDN edge-fronted API) without the reply9842 tunnel.
+    /// (for example a CDN edge-fronted API) without the reply9842 tunnel.
     ///
-    /// This is a fallback line: it is only selected when no healthy tunnel
-    /// route (`direct`/`proxy`) is available. The request is forwarded as
-    /// normalized HTTP over TLS to `server`.
+    /// It competes with tunnel routes in the same completion-time model, priced
+    /// in its plaintext byte domain: only when its predicted completion time
+    /// is lower (or tunnel lines are saturated/unavailable) is it selected.
+    /// The request is forwarded as normalized HTTP over TLS to `server`.
     Service {
         /// Optional source IP to bind before connecting.
         local_addr: Option<std::net::IpAddr>,

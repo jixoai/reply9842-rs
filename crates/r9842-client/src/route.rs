@@ -1,57 +1,67 @@
-//! Capacity-aware route selection, dynamic load balancing and failure
-//! down-weighting.
+//! Completion-time minimising route selection with latency, bandwidth and
+//! bottleneck spillover.
 //!
-//! Every healthy tunnel route carries traffic at the same time. Service
-//! (`RouteTarget::Service`) routes are fallback-only: they are selected when
-//! no healthy tunnel route is available. The policy keeps the original
-//! quality model — completion time, never raw latency — and uses it as a
-//! **capacity weight** for smooth weighted round-robin scheduling:
+//! The objective is to maximise the number of requests completed in the
+//! shortest total time. Each enabled route is modelled as a parallel server
+//! with a fixed latency `overhead_ms` and a bandwidth `bandwidth`
+//! (bytes/ms), fitted from its most recent successful requests inside a
+//! sliding five-minute window:
 //!
 //! ```text
-//! est(bytes) = overhead_ms + bytes / bandwidth
-//! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
-//! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
-//! weight                = 1 / max(est(bytes) * penalty(t), MIN_ESTIMATE_MS)
+//! T_r(w) = overhead_ms_r + w / bandwidth_r
 //! ```
 //!
-//! `overhead_ms` and `bandwidth` (bytes per millisecond) come from a
-//! two-parameter least-squares fit over the route's most recent successful
-//! samples (`estimation.go` in the Go reference; [`MIN_SAMPLES`],
-//! [`MAX_SAMPLES`], [`MIN_BANDWIDTH`], [`MAX_BANDWIDTH`] and
-//! [`MAX_OVERHEAD_MS`] carry its constants). Three samples are the minimum:
-//! fewer cannot separate an intercept from a slope, so before then the
-//! configured weight supplies a **prior** for selection only. The prior is
-//! never reported as a measurement — [`RoutePolicy::snapshots`] answers
-//! `None` for every fitted field until a fit exists, which is what lets the
-//! GUI print an em dash instead of a number it did not measure.
+//! A request has two byte domains: tunnel routes move the compressed/delta
+//! estimate `tunnel_bytes`, while a `RouteTarget::Service` route forwards the
+//! plaintext body over HTTPS without the reply9842 tunnel, so it is priced at
+//! `plaintext_bytes`. The route-specific wire size is therefore
 //!
-//! For large requests `weight` is proportional to fitted bandwidth; for small
-//! requests it is dominated by fixed overhead, so a low-latency route gets
-//! more tiny requests. Smooth weighted round-robin (the nginx algorithm) adds
-//! each eligible route's weight to its running credit, picks the largest
-//! credit and subtracts the total weight from the winner. The long-run share
-//! follows capacity, while requests interleave smoothly (3:1 -> A, A, B, A)
-//! and equal routes alternate. The scheduler is deterministic and carries no
-//! randomness, so decisions are explainable and reproducible.
+//! ```text
+//! w_r(request) = plaintext_bytes  if r is a Service route
+//!              = tunnel_bytes     otherwise
+//! ```
 //!
-//! Two degenerate shapes cannot yield a slope: samples of nearly identical
-//! size (no variance in `bytes`) and samples where the larger request was
-//! faster (`k <= 0`). Both fall back to mean throughput with zero overhead,
-//! and say so ([`RouteFit::MeanOnly`]) rather than inventing a negative
-//! bandwidth or an infinite estimate.
+//! Requests already picked but not yet finished are a per-route backlog
+//! `L_r` in the same byte domain. Adding a request to route `r` raises its
+//! expected completion time by the queueing term `L_r / bandwidth_r`, and
+//! failure down-weighting multiplies the whole estimate:
+//!
+//! ```text
+//! effective_failures(t) = failures * 0.5^(elapsed(t) / FAIL_HALF_LIFE)
+//! penalty(t)            = min(32, 1 + 0.5 * effective_failures(t))
+//! cost_r                = penalty(t) * (overhead_r + (L_r + w_r) / bandwidth_r)
+//! ```
+//!
+//! Selection is the deterministic greedy minimiser of expected completion
+//! time: `argmin_r cost_r` over the eligible routes (ties go to the lower
+//! index). This is list scheduling / shortest expected completion time for
+//! parallel heterogeneous servers: it minimises aggregate completion time
+//! without a fixed primary/secondary policy. A direct tunnel line with a high
+//! start-up cost but tiny compressed payload wins while its predicted
+//! completion time is lower; as concurrent requests build `L_r`, or as its
+//! five-minute bandwidth fit reveals a cap, its marginal cost rises and
+//! requests spill naturally onto another line (proxy or HTTPS service) to
+//! obtain higher aggregate throughput. Before a fit exists the route's
+//! configured weight supplies a prior for selection only; snapshots report no
+//! measurement until [`MIN_SAMPLES`] samples exist.
+//!
+//! `overhead_ms` and `bandwidth` come from a two-parameter least-squares fit
+//! over the route's successful samples inside [`BANDWIDTH_WINDOW`]
+//! (`estimation.go` in the Go reference; [`MIN_SAMPLES`], [`MAX_SAMPLES`],
+//! [`MIN_BANDWIDTH`], [`MAX_BANDWIDTH`] and [`MAX_OVERHEAD_MS`] carry its
+//! constants). Two degenerate shapes cannot yield a slope: samples of nearly
+//! identical size and samples where the larger request was faster (`k <= 0`).
+//! Both fall back to mean throughput with zero overhead and say so
+//! ([`RouteFit::MeanOnly`]).
 //!
 //! Failure handling is multiplicative down-weighting with time decay plus a
 //! short cooldown: a route that failed recently is skipped while another
-//! healthy route exists (so a dead line is not retried on every request); once
-//! the cooldown expires it re-enters the weighted pool with its penalty
-//! decaying over [`FAIL_HALF_LIFE`]. When every route is cooling down the
-//! policy still selects from the full pool rather than refusing to serve. A
-//! success clears the failure count. `failures` stays raw for snapshots; only
-//! the penalty reads the decayed figure.
-//!
-//! Exploration: a route with no successful outcome gets a bounded probe slot
-//! every [`EXPLORE_INTERVAL`], so a new or recovered route is measured once
-//! and then joins the weighted pool instead of being starved.
+//! healthy route exists; once the cooldown expires it competes again with its
+//! penalty decaying over [`FAIL_HALF_LIFE`]. When every route is cooling down
+//! the policy still selects the least-bad route rather than refusing to serve.
+//! A success clears the failure count. Exploration gives an unproven route a
+//! bounded probe slot (backed off as it keeps failing) so it can be measured
+//! and then compete on equal terms.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -79,18 +89,20 @@ pub const FAIL_HALF_LIFE: Duration = Duration::from_secs(120);
 /// three points already carry an order-of-magnitude answer. Fewer cannot
 /// separate an intercept from a slope.
 pub const MIN_SAMPLES: usize = 3;
-/// Most samples the fit keeps: the most recent ones.
+/// Most samples the fit keeps inside [`BANDWIDTH_WINDOW`]: the most recent
+/// ones.
 ///
-/// 24, matching the Go reference: at the measured cadence (about one request
-/// every six seconds) that covers two to three minutes, the scale on which a
-/// route's quality actually degrades. A longer history dilutes "it was bad a
-/// minute ago" into "it is fine on average".
+/// 24, matching the Go reference, bounds per-route memory and stops an old
+/// fast period from masking a recent bandwidth cap. Together with the
+/// five-minute window, a route's capacity is priced by its recent behaviour.
 pub const MAX_SAMPLES: usize = 24;
-/// Minimum bandwidth: 200 KiB/s, expressed in bytes per millisecond.
+/// Minimum bandwidth: 1 KiB/s, expressed in bytes per millisecond.
 ///
-/// Without a floor, one pathologically slow sample fits a bandwidth near zero
-/// and `est(bytes)` explodes, so a single outlier would decide the order.
-pub const MIN_BANDWIDTH: f64 = 204.8;
+/// This is a guard against division by zero and pathological near-zero fits,
+/// not an assumption about real links. A higher floor (previously 204.8
+/// B/ms, ~200 KiB/s) would override slow lines and hide their real bandwidth
+/// cap from the completion-time model.
+pub const MIN_BANDWIDTH: f64 = 1.0;
 /// Maximum bandwidth: 100 MiB/s, expressed in bytes per millisecond.
 ///
 /// Only a guard against division by zero and overflow; no real route reaches
@@ -98,6 +110,13 @@ pub const MIN_BANDWIDTH: f64 = 204.8;
 pub const MAX_BANDWIDTH: f64 = 104_857.6;
 /// Ceiling on the fitted fixed overhead, in milliseconds.
 pub const MAX_OVERHEAD_MS: f64 = 120_000.0;
+/// Sliding window for bandwidth accounting: five minutes.
+///
+/// Samples older than this no longer describe the line's current capacity, so
+/// they are dropped before fitting and selection. This is what lets a line
+/// that has reached a bandwidth cap over the last five minutes be priced by
+/// its current rate instead of an earlier fast period.
+pub const BANDWIDTH_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// Fixed overhead prior when a route does not specify one.
 pub const DEFAULT_FIXED_MS: f64 = 30.0;
 /// Bandwidth prior when a route does not specify one: `bytes / ms`.
@@ -107,18 +126,17 @@ pub const EXPLORE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a route with a fresh failure is skipped in favour of a healthy
 /// route (the failed-route cooldown).
 ///
-/// A failed primary route would otherwise be re-picked on the next request
-/// whenever its fitted estimate is still lower than the fallback's — a dead
-/// route with a fast prior can then consume one full dial timeout per request.
+/// A failed route would otherwise be re-picked on the next request whenever
+/// its fitted completion time is still lower than another route's — a dead
+/// line with a fast prior can then consume one full dial timeout per request.
 /// During the cooldown the failed route is not selected while any other
 /// healthy route exists; once it expires the route competes again (and a
 /// success clears the failure count immediately).
 pub const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
-/// Floor for the completion-time estimate used as a capacity weight, in ms.
+/// Floor for the completion-time cost, in milliseconds.
 ///
 /// A fitted intercept can be clamped to zero and zero-byte requests then have
-/// `est == 0`; flooring keeps `weight = 1 / est` finite and prevents one
-/// degenerate route from absorbing every request.
+/// `cost == 0`; flooring keeps the comparison positive and finite.
 pub const MIN_ESTIMATE_MS: f64 = 1.0;
 /// Phase 1 compressed-size estimate ratio for a request that was not
 /// compressed (zstd on real agent requests lands near this).
@@ -133,6 +151,7 @@ const ONE_MB_BYTES: u64 = 1024 * 1024;
 struct Sample {
     bytes: f64,
     ms: f64,
+    at: Instant,
 }
 
 /// What the samples support.
@@ -181,6 +200,18 @@ struct RouteHealth {
     prior_bandwidth: f64,
     /// The most recent successful samples, at most [`MAX_SAMPLES`].
     samples: VecDeque<Sample>,
+    /// Bytes reserved by requests picked on this route but not yet finished.
+    ///
+    /// This is the route's in-flight backlog `L_r`; it turns a saturated line
+    /// into a higher marginal completion-time estimate so overflow requests
+    /// spill to another route instead of queueing indefinitely.
+    inflight_bytes: u64,
+    /// Per-pick reservations `(id, bytes)`, released by the matching outcome
+    /// or cancellation. The id keeps concurrent requests of different sizes
+    /// from releasing each other's backlog.
+    reservations: VecDeque<(u64, u64)>,
+    /// Monotonic reservation id within this route.
+    next_reservation_id: u64,
     /// The fit over `samples`, recomputed only when a sample arrives (never
     /// on the pick path, and never by a reader).
     fit: Option<Fit>,
@@ -214,6 +245,9 @@ impl RouteHealth {
             prior_overhead_ms: DEFAULT_FIXED_MS,
             prior_bandwidth: (DEFAULT_BANDWIDTH * cfg.weight).clamp(MIN_BANDWIDTH, MAX_BANDWIDTH),
             samples: VecDeque::with_capacity(MAX_SAMPLES),
+            inflight_bytes: 0,
+            reservations: VecDeque::with_capacity(MAX_SAMPLES),
+            next_reservation_id: 1,
             fit: None,
             failures: 0,
             last_failure_at: None,
@@ -276,35 +310,125 @@ impl RouteHealth {
         now.saturating_duration_since(last) < FAIL_COOLDOWN
     }
 
-    /// Estimated completion time for `bytes` tunnel bytes.
-    ///
-    /// A fit once three samples exist; the configured prior before then, so
-    /// selection can rank a brand-new route. The prior is a selection input,
-    /// not a measurement — readers get `None` instead (see
-    /// [`RoutePolicy::snapshots`]).
-    fn estimate(&self, bytes: u64) -> f64 {
-        match self.fit {
-            Some(fit) => fit.estimate(bytes),
-            None => self.prior_overhead_ms + bytes as f64 / self.prior_bandwidth,
+    /// Drops samples outside the five-minute bandwidth window and beyond
+    /// [`MAX_SAMPLES`], refitting when the set changed.
+    fn prune(&mut self, now: Instant) {
+        let mut changed = false;
+        // Compare age rather than `Instant::checked_sub`: a process that has
+        // been up for less than five minutes would otherwise never expire old
+        // samples.
+        while self
+            .samples
+            .front()
+            .is_some_and(|sample| now.saturating_duration_since(sample.at) >= BANDWIDTH_WINDOW)
+        {
+            self.samples.pop_front();
+            changed = true;
+        }
+        while self.samples.len() > MAX_SAMPLES {
+            self.samples.pop_front();
+            changed = true;
+        }
+        if changed {
+            self.refit();
         }
     }
 
+    /// Reserves `bytes` of route backlog for a request just picked here and
+    /// returns the reservation token.
+    fn reserve(&mut self, bytes: u64) -> u64 {
+        self.inflight_bytes = self.inflight_bytes.saturating_add(bytes);
+        let id = self.next_reservation_id;
+        self.next_reservation_id = self.next_reservation_id.wrapping_add(1).max(1);
+        self.reservations.push_back((id, bytes));
+        id
+    }
+
+    /// Releases the reservation with token `id`, if it is still outstanding.
+    ///
+    /// Exact-id release keeps the backlog sum correct when concurrent requests
+    /// of different sizes finish out of order. A stale/unknown id is a no-op
+    /// (for example an outcome recorded without ever having been picked).
+    fn release_reservation(&mut self, id: u64) {
+        if let Some(position) = self.reservations.iter().position(|(held, _)| *held == id) {
+            if let Some((_, bytes)) = self.reservations.remove(position) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    /// Drops the oldest outstanding reservation. Used by the legacy
+    /// `release(index)` API for callers that did not retain the pick token.
+    fn release_oldest_reservation(&mut self) {
+        if let Some((_, bytes)) = self.reservations.pop_front() {
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(bytes);
+        }
+    }
+
+    /// Predicted completion time for a request whose route-specific byte size
+    /// is `bytes`, including this route's in-flight backlog and failure
+    /// penalty at `now`.
+    ///
+    /// This is the objective term. Minimising it per request is the online
+    /// list-scheduling rule on parallel heterogeneous servers and is what
+    /// makes overflow (bandwidth spillover) automatic instead of a policy
+    /// tier.
+    fn cost(&mut self, bytes: u64, now: Instant) -> f64 {
+        self.prune(now);
+        self.completion_cost(bytes, self.inflight_bytes, now)
+    }
+
+    /// Expected completion time without this route's in-flight backlog.
+    ///
+    /// Used only to name whether the final pick was shifted by backlog
+    /// (spillover) rather than by failure down-weighting.
+    fn base_cost(&mut self, bytes: u64, now: Instant) -> f64 {
+        self.prune(now);
+        self.completion_cost(bytes, 0, now)
+    }
+
+    fn completion_cost(&self, bytes: u64, queued: u64, now: Instant) -> f64 {
+        let (overhead_ms, bandwidth) = match self.fit {
+            Some(fit) => (fit.overhead_ms(), fit.bandwidth()),
+            // Before a fit exists the configured weight supplies a prior for
+            // selection only; readers still get `None` from snapshots.
+            None => (self.prior_overhead_ms, self.prior_bandwidth),
+        };
+        let completion = overhead_ms + (queued.saturating_add(bytes)) as f64 / bandwidth;
+        completion.max(MIN_ESTIMATE_MS) * self.penalty(now)
+    }
+
     fn observe_success(&mut self, bytes: u64, elapsed: Duration) {
+        self.observe_success_at(bytes, elapsed, Instant::now(), None);
+    }
+
+    fn observe_success_at(
+        &mut self,
+        bytes: u64,
+        elapsed: Duration,
+        now: Instant,
+        reservation: Option<u64>,
+    ) {
+        if let Some(id) = reservation {
+            self.release_reservation(id);
+        }
         self.failures = 0;
         // A success is the reset point of the decay too: the next failure
         // starts a fresh count from its own instant, never from a stale one.
         self.last_failure_at = None;
         self.proven = true;
         self.successes = self.successes.saturating_add(1);
-        self.last_used = Some(Instant::now());
+        self.last_used = Some(now);
         if bytes == 0 {
             // A completed response with no tunnel bytes proves the route and
             // counts as a success, but says nothing about its speed: it is
             // not a sample (the Go reference's `Observe` ignores it too).
+            self.prune(now);
             return;
         }
         let ms = elapsed.as_secs_f64() * 1000.0;
         if !ms.is_finite() || ms <= 0.0 {
+            self.prune(now);
             return;
         }
         let wire = bytes as f64;
@@ -313,24 +437,30 @@ impl RouteHealth {
         // connection reporting a truncated elapsed time). Dropping the sample
         // is better than letting it fit a fantasy bandwidth.
         if !wire.is_finite() || wire / ms > MAX_BANDWIDTH * 10.0 {
+            self.prune(now);
             return;
         }
-        self.samples.push_back(Sample { bytes: wire, ms });
-        while self.samples.len() > MAX_SAMPLES {
-            self.samples.pop_front();
-        }
+        self.samples.push_back(Sample {
+            bytes: wire,
+            ms,
+            at: now,
+        });
+        self.prune(now);
         self.refit();
     }
 
     fn observe_failure(&mut self) {
-        self.observe_failure_at(Instant::now());
+        self.observe_failure_at(Instant::now(), None);
     }
 
     /// `observe_failure` with the caller's clock, so tests can place failures
     /// on a timeline the decay can then be measured against. Production
     /// supplies `Instant::now()` through [`Self::observe_failure`]; tests
     /// supply a fixed `t0` so the decay can be described exactly.
-    fn observe_failure_at(&mut self, now: Instant) {
+    fn observe_failure_at(&mut self, now: Instant, reservation: Option<u64>) {
+        if let Some(id) = reservation {
+            self.release_reservation(id);
+        }
         self.failures = self.failures.saturating_add(1);
         self.failed_total = self.failed_total.saturating_add(1);
         self.last_used = Some(now);
@@ -514,16 +644,13 @@ struct Candidate {
     health: Mutex<RouteHealth>,
 }
 
-/// Smooth weighted round-robin state shared by all picks.
-///
-/// `credits[i]` is the running credit of candidate `i`. Each pick adds each
-/// eligible route's capacity weight to its credit, chooses the largest credit
-/// and subtracts the eligible total weight from the winner. This is the nginx
-/// smooth-WRR algorithm: the long-run share equals `weight / total_weight`,
-/// while consecutive picks interleave instead of bursting.
-#[derive(Debug, Default)]
-struct Scheduler {
-    credits: Vec<f64>,
+/// Route-specific wire size for a request: service forwards the plaintext
+/// body over HTTPS, tunnel routes move the compressed/delta figure.
+fn route_bytes(config: &RouteConfig, tunnel_bytes: u64, plaintext_bytes: u64) -> u64 {
+    match config.target {
+        RouteTarget::Service { .. } => plaintext_bytes,
+        _ => tunnel_bytes,
+    }
 }
 
 /// Where the policy landed and why.
@@ -533,20 +660,29 @@ pub struct Choice {
     pub index: usize,
     /// Route id.
     pub route_id: String,
-    /// Estimated completion time in milliseconds, penalty included.
+    /// Predicted completion time in milliseconds for this request on the
+    /// chosen route, including its in-flight backlog and failure penalty.
     pub estimate: f64,
     /// Human-readable reason, suitable for an event or a log line.
     pub reason: String,
+    /// Per-route token of the in-flight bytes reservation held by this pick.
+    /// Pass it together with `index` to `observe_success_reserved` /
+    /// `observe_failure_reserved` / `release_reserved` so a cancellation or
+    /// out-of-order completion releases exactly the bytes this pick reserved.
+    pub reservation_id: u64,
 }
 
-/// Ordered routes with per-route health and failure down-weighting.
+/// Ordered routes with per-route health and the completion-time objective.
 ///
-/// The picker is `Send + Sync` and cheap to share behind an `Arc`; a request
-/// picks once, records an outcome after the attempt, and never holds a lock
-/// across await points.
+/// The picker is `Send + Sync` and cheap to share behind an `Arc`; one pick
+/// reserves the request's bytes against the chosen route's backlog, and the
+/// matching outcome (or cancellation) releases that reservation. No lock is
+/// held across await points.
 pub struct RoutePolicy {
     candidates: Vec<Candidate>,
-    scheduler: Mutex<Scheduler>,
+    /// Serialises picks so selection and backlog reservation are atomic with
+    /// respect to other picks; outcomes only touch one route's health lock.
+    pick_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for RoutePolicy {
@@ -577,10 +713,9 @@ impl RoutePolicy {
                 message: "route policy needs at least one enabled route".to_owned(),
             });
         }
-        let credits = vec![0.0; candidates.len()];
         Ok(Self {
             candidates,
-            scheduler: Mutex::new(Scheduler { credits }),
+            pick_lock: Mutex::new(()),
         })
     }
 
@@ -612,23 +747,15 @@ impl RoutePolicy {
     /// layer's planning figure, but every actual attempt reports its real
     /// encoded size.
     ///
-    /// Selection rules, in order:
-    /// 1. tunnel routes (`direct`/`proxy`) compete in the same weighted pool:
-    ///    an unproven tunnel route that has not been probed for
-    ///    [`EXPLORE_INTERVAL`] gets one probe (ties broken by lowest estimate,
-    ///    then lowest index);
-    /// 2. every other eligible tunnel route carries a capacity weight
-    ///    `1 / max(est(bytes) * penalty, MIN_ESTIMATE_MS)` and smooth weighted
-    ///    round-robin chooses one, so faster and healthier lines serve
-    ///    proportionally more traffic while requests interleave;
-    /// 3. `service` routes are a fallback only: they speak plain HTTPS without
-    ///    delta/zstd, so they are considered only when no healthy tunnel route
-    ///    is available (excluded, cooling down, or no tunnel route enabled);
-    /// 4. a route in its failure cooldown is skipped while any healthy route
-    ///    exists; if every candidate is cooling down, a final pass ignores
-    ///    the cooldown rather than refusing to serve;
-    /// 5. `excluded` routes are skipped so one request never re-tries the same
-    ///    route twice; if every route is excluded the call returns an error.
+    /// Selection minimises expected completion time
+    /// `penalty * (overhead + (inflight + bytes) / bandwidth)` across every
+    /// eligible route, including service routes in their plaintext byte domain.
+    /// An unproven route due for a bounded probe is selected only when no
+    /// proven route is available or its predicted cost beats the best proven
+    /// route. Routes in failure cooldown are skipped for the healthy pass; if
+    /// every route is cooling down a second pass picks the least-bad one.
+    /// `excluded` routes are skipped so one request never re-tries the same
+    /// route twice; if every route is excluded the call returns an error.
     ///
     /// # Errors
     ///
@@ -642,11 +769,11 @@ impl RoutePolicy {
     ///
     /// Tunnel routes carry the compressed/delta wire figure while a
     /// `RouteTarget::Service` route forwards the plaintext body over HTTPS
-    /// without the reply9842 tunnel layer. Each route's fit is in the byte
-    /// domain that route actually moved, so using one compressed estimate for
-    /// both makes the service line look ~5–50× faster than it is and starves
-    /// a fast direct tunnel. `tunnel_bytes` prices tunnel routes;
-    /// `plaintext_bytes` prices service routes.
+    /// without the reply9842 tunnel layer. Each route is priced in the byte
+    /// domain it actually moves: `tunnel_bytes` for tunnel routes and
+    /// `plaintext_bytes` for service routes. The same completion-time
+    /// objective then chooses between them; service routes are not a special
+    /// tier.
     pub fn pick_with_sizes(
         &self,
         tunnel_bytes: u64,
@@ -673,138 +800,120 @@ impl RoutePolicy {
         excluded: &[usize],
         now: Instant,
     ) -> Result<Choice, crate::ClientError> {
-        // Tunnel routes compete in the capacity-weighted pool first. Service
-        // routes speak plain HTTPS without delta/zstd, so they are a fallback:
-        // only considered when no healthy tunnel route is available. The final
-        // pass ignores cooldown across all remaining routes so a fully-failed
-        // configuration still serves instead of refusing the request.
-        for &(service_tier, honor_cooldown) in
-            &[(Some(false), true), (Some(true), true), (None, false)]
-        {
-            let mut probe: Option<(usize, f64)> = None;
-            // (index, weight, penalized estimate)
+        let _pick_guard = match self.pick_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Pass 1 honours failure cooldown; pass 2 ignores it across all
+        // remaining routes so a fully-failed configuration still serves.
+        for &honor_cooldown in &[true, false] {
+            // (index, penalized cost, cost without this route's backlog)
+            let mut probe: Option<(usize, f64, f64)> = None;
             let mut eligible: Vec<(usize, f64, f64)> = Vec::new();
 
             for (index, candidate) in self.candidates.iter().enumerate() {
                 if excluded.contains(&index) {
                     continue;
                 }
-                let is_service = matches!(candidate.config.target, RouteTarget::Service { .. });
-                if let Some(want_service) = service_tier
-                    && is_service != want_service
-                {
-                    continue;
-                }
-                let health = match candidate.health.lock() {
+                let bytes = route_bytes(&candidate.config, tunnel_bytes, plaintext_bytes);
+                let mut health = match candidate.health.lock() {
                     Ok(health) => health,
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if honor_cooldown && health.cooling_down(now) {
                     continue;
                 }
-                // A service route sends the plaintext body over HTTPS; tunnel
-                // routes move the compressed/delta body. Price each route in
-                // its own measured byte domain.
-                let bytes = match candidate.config.target {
-                    RouteTarget::Service { .. } => plaintext_bytes,
-                    _ => tunnel_bytes,
-                };
                 if !health.proven
                     && health
                         .last_probe
                         .map(|last| now.duration_since(last))
                         .is_none_or(|elapsed| elapsed >= EXPLORE_INTERVAL)
                 {
-                    if probe
-                        .map(|(_, estimate)| estimate)
-                        .is_none_or(|estimate| health.estimate(bytes) < estimate)
-                    {
-                        probe = Some((index, health.estimate(bytes)));
+                    let cost = health.cost(bytes, now);
+                    if probe.is_none_or(|(_, best, _)| cost.total_cmp(&best).is_lt()) {
+                        probe = Some((index, cost, health.base_cost(bytes, now)));
                     }
                     continue;
                 }
-                let estimate = health.estimate(bytes) * health.penalty(now);
-                let weight = 1.0 / estimate.max(MIN_ESTIMATE_MS);
-                if weight.is_finite() && weight > 0.0 {
-                    eligible.push((index, weight, estimate));
+                let cost = health.cost(bytes, now);
+                if cost.is_finite() && cost > 0.0 {
+                    let base = health.base_cost(bytes, now);
+                    eligible.push((index, cost, base));
                 }
             }
 
-            if let Some((index, _)) = probe {
+            let eligible_best = eligible
+                .iter()
+                .min_by(|(a, ea, _), (b, eb, _)| ea.total_cmp(eb).then_with(|| a.cmp(b)))
+                .map(|(index, cost, _)| (*index, *cost));
+            // An unproven route is probed only when it can beat the best route
+            // already proven (or when no proven route is available). For a
+            // large plaintext HTTPS request, its prior cost is high enough
+            // that it is not probed while a cheap tunnel line is serving; once
+            // that line saturates, the same comparison schedules the probe.
+            let probe_is_better = probe.is_some_and(|(_, cost, _)| {
+                eligible_best.is_none_or(|(_, best)| cost.total_cmp(&best).is_lt())
+            });
+
+            if probe_is_better {
+                let (index, cost, _) = probe.expect("probe_is_better implies probe");
                 let candidate = &self.candidates[index];
-                if let Ok(mut health) = candidate.health.lock() {
-                    health.last_probe = Some(now);
-                    health.last_used = Some(now);
-                }
-                if let Ok(mut scheduler) = self.scheduler.lock() {
-                    scheduler.credits.fill(0.0);
-                }
+                let bytes = route_bytes(&candidate.config, tunnel_bytes, plaintext_bytes);
+                let reservation_id = {
+                    match candidate.health.lock() {
+                        Ok(mut health) => {
+                            health.last_probe = Some(now);
+                            health.last_used = Some(now);
+                            health.reserve(bytes)
+                        }
+                        Err(poisoned) => {
+                            let mut health = poisoned.into_inner();
+                            health.last_probe = Some(now);
+                            health.last_used = Some(now);
+                            health.reserve(bytes)
+                        }
+                    }
+                };
                 return Ok(Choice {
                     index,
                     route_id: candidate.config.id.clone(),
-                    estimate: self.estimate_of(index, tunnel_bytes, plaintext_bytes),
-                    reason: if service_tier == Some(true) {
-                        "service-fallback".to_owned()
-                    } else {
-                        "explore-unproven".to_owned()
-                    },
+                    estimate: cost,
+                    reason: "explore-unproven".to_owned(),
+                    reservation_id,
                 });
             }
 
             if !eligible.is_empty() {
-                let winner = if honor_cooldown {
-                    let total_weight: f64 = eligible.iter().map(|(_, weight, _)| *weight).sum();
-                    let mut scheduler = match self.scheduler.lock() {
-                        Ok(scheduler) => scheduler,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if scheduler.credits.len() != self.candidates.len() {
-                        scheduler.credits.resize(self.candidates.len(), 0.0);
-                    }
-                    // Routes outside the eligible set must not accumulate
-                    // credit while skipped: a returning route would otherwise
-                    // burst its saved share all at once.
-                    for (index, credit) in scheduler.credits.iter_mut().enumerate() {
-                        if !eligible.iter().any(|(candidate, _, _)| *candidate == index) {
-                            *credit = 0.0;
-                        }
-                    }
-                    let mut winner: Option<(usize, f64)> = None;
-                    for (index, weight, _) in &eligible {
-                        scheduler.credits[*index] += *weight;
-                        let credit = scheduler.credits[*index];
-                        if winner.map(|(_, best)| credit > best).unwrap_or(true) {
-                            winner = Some((*index, credit));
-                        }
-                    }
-                    let (index, _) = winner.expect("eligible is non-empty");
-                    scheduler.credits[index] -= total_weight;
-                    index
-                } else {
-                    // Emergency pass (every eligible route is cooling down):
-                    // pick the least-bad by penalized estimate and leave the
-                    // smooth scheduler untouched, so healthy traffic returning
-                    // later starts from a clean slate instead of distorted
-                    // emergency credits.
-                    eligible
-                        .iter()
-                        .min_by(|(a, _, ea), (b, _, eb)| ea.total_cmp(eb).then_with(|| a.cmp(b)))
-                        .map(|(index, _, _)| *index)
-                        .expect("eligible is non-empty")
-                };
-                let candidate = &self.candidates[winner];
-                if let Ok(mut health) = candidate.health.lock() {
-                    health.last_used = Some(now);
-                }
-                let estimate = eligible
+                let (winner, estimate, _) = eligible
                     .iter()
-                    .find(|(index, _, _)| *index == winner)
-                    .map(|(_, _, estimate)| *estimate)
-                    .unwrap_or_else(|| self.estimate_of(winner, tunnel_bytes, plaintext_bytes));
-                // Name the strongest down-weighting among the loser peers, not
-                // the winner's own count: "route A failed 4 times, so B took
-                // the request" is the decision that happened. The number is
-                // the raw consecutive count a snapshot also reports.
+                    .min_by(|(a, ea, _), (b, eb, _)| ea.total_cmp(eb).then_with(|| a.cmp(b)))
+                    .map(|(index, cost, base)| (*index, *cost, *base))
+                    .expect("eligible is non-empty");
+                // The route with the lowest standalone estimate shows whether
+                // the winner was shifted by queueing/bandwidth saturation. A
+                // lower base estimate on a loser means the pick overflowed to
+                // the winner because the cheaper line's backlog raised its
+                // marginal completion time.
+                let base_best = eligible
+                    .iter()
+                    .min_by(|(a, _, ba), (b, _, bb)| ba.total_cmp(bb).then_with(|| a.cmp(b)))
+                    .map(|(index, _, _)| *index)
+                    .unwrap_or(winner);
+                let candidate = &self.candidates[winner];
+                let bytes = route_bytes(&candidate.config, tunnel_bytes, plaintext_bytes);
+                let reservation_id = match candidate.health.lock() {
+                    Ok(mut health) => {
+                        health.last_used = Some(now);
+                        health.reserve(bytes)
+                    }
+                    Err(poisoned) => {
+                        let mut health = poisoned.into_inner();
+                        health.last_used = Some(now);
+                        health.reserve(bytes)
+                    }
+                };
+                // Name the strongest down-weighting among the loser peers: the
+                // number is the raw consecutive count a snapshot also reports.
                 let worst_failures = self
                     .candidates
                     .iter()
@@ -815,20 +924,21 @@ impl RoutePolicy {
                     })
                     .max()
                     .unwrap_or(0);
-                let reason = if service_tier == Some(true) {
-                    format!("service-fallback (peer-failures={worst_failures})")
-                } else if !honor_cooldown {
+                let reason = if !honor_cooldown {
                     format!("failed-cooldown-fallback (peer-failures={worst_failures})")
                 } else if worst_failures > 0 {
-                    format!("weighted-capacity-after-downweight (peer-failures={worst_failures})")
+                    format!("completion-time-after-downweight (peer-failures={worst_failures})")
+                } else if winner != base_best {
+                    "completion-time-spillover".to_owned()
                 } else {
-                    "weighted-capacity".to_owned()
+                    "min-completion-time".to_owned()
                 };
                 return Ok(Choice {
                     index: winner,
                     route_id: candidate.config.id.clone(),
                     estimate,
                     reason,
+                    reservation_id,
                 });
             }
         }
@@ -838,28 +948,42 @@ impl RoutePolicy {
         })
     }
 
-    fn estimate_of(&self, index: usize, tunnel_bytes: u64, plaintext_bytes: u64) -> f64 {
-        self.candidates
-            .get(index)
-            .and_then(|candidate| {
-                let bytes = match candidate.config.target {
-                    RouteTarget::Service { .. } => plaintext_bytes,
-                    _ => tunnel_bytes,
-                };
-                candidate
-                    .health
-                    .lock()
-                    .ok()
-                    .map(|health| health.estimate(bytes))
-            })
-            .unwrap_or(f64::MAX)
-    }
-
     /// Records a completed response for `index`.
+    ///
+    /// This compatibility path feeds a sample without releasing a reservation;
+    /// direct observers such as the GUI sample recorder use it. The request
+    /// path uses [`Self::observe_success_reserved`], which also releases the
+    /// pick's exact reservation.
     pub fn observe_success(&self, index: usize, bytes: u64, elapsed: Duration) {
         if let Some(candidate) = self.candidates.get(index) {
             if let Ok(mut health) = candidate.health.lock() {
                 health.observe_success(bytes, elapsed);
+            }
+        }
+    }
+
+    /// Records a completed response for `index` and releases the exact
+    /// reservation `reservation_id` taken by the matching pick.
+    pub fn observe_success_reserved(
+        &self,
+        index: usize,
+        reservation_id: u64,
+        bytes: u64,
+        elapsed: Duration,
+    ) {
+        if let Some(candidate) = self.candidates.get(index) {
+            match candidate.health.lock() {
+                Ok(mut health) => {
+                    health.observe_success_at(bytes, elapsed, Instant::now(), Some(reservation_id));
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().observe_success_at(
+                        bytes,
+                        elapsed,
+                        Instant::now(),
+                        Some(reservation_id),
+                    );
+                }
             }
         }
     }
@@ -869,6 +993,44 @@ impl RoutePolicy {
         if let Some(candidate) = self.candidates.get(index) {
             if let Ok(mut health) = candidate.health.lock() {
                 health.observe_failure();
+            }
+        }
+    }
+
+    /// Records a failed attempt for `index` and releases the exact reservation
+    /// taken by the matching pick.
+    pub fn observe_failure_reserved(&self, index: usize, reservation_id: u64) {
+        if let Some(candidate) = self.candidates.get(index) {
+            match candidate.health.lock() {
+                Ok(mut health) => {
+                    health.observe_failure_at(Instant::now(), Some(reservation_id));
+                }
+                Err(poisoned) => {
+                    poisoned
+                        .into_inner()
+                        .observe_failure_at(Instant::now(), Some(reservation_id));
+                }
+            }
+        }
+    }
+
+    /// Releases the oldest outstanding reservation for `index` without
+    /// recording an outcome (the legacy cancellation path).
+    pub fn release(&self, index: usize) {
+        if let Some(candidate) = self.candidates.get(index) {
+            if let Ok(mut health) = candidate.health.lock() {
+                health.release_oldest_reservation();
+            }
+        }
+    }
+
+    /// Releases the exact reservation `reservation_id` without recording an
+    /// outcome (cancelled, abandoned, or otherwise unfinished attempt).
+    pub fn release_reserved(&self, index: usize, reservation_id: u64) {
+        if let Some(candidate) = self.candidates.get(index) {
+            match candidate.health.lock() {
+                Ok(mut health) => health.release_reservation(reservation_id),
+                Err(poisoned) => poisoned.into_inner().release_reservation(reservation_id),
             }
         }
     }
@@ -903,10 +1065,11 @@ impl RoutePolicy {
         self.candidates
             .iter()
             .map(|candidate| {
-                let health = match candidate.health.lock() {
+                let mut health = match candidate.health.lock() {
                     Ok(health) => health,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                health.prune(Instant::now());
                 let fit = match health.fit {
                     Some(Fit::Linear { .. }) => RouteFit::Linear,
                     Some(Fit::MeanOnly { .. }) => RouteFit::MeanOnly,
@@ -1277,7 +1440,7 @@ mod tests {
         {
             let mut health = policy.candidates[0].health.lock().unwrap();
             for _ in 0..8 {
-                health.observe_failure_at(t0);
+                health.observe_failure_at(t0, None);
             }
             assert_eq!(health.failures, 8, "raw count is kept for the UI");
             // At the instant of failure there is no elapsed time: raw count.
@@ -1315,7 +1478,7 @@ mod tests {
         let mut health = policy.candidates[0].health.lock().unwrap();
         // 20 failures, one every 6 s, the last at t0 + 114 s.
         for second in (0..120).step_by(6) {
-            health.observe_failure_at(t0 + Duration::from_secs(second));
+            health.observe_failure_at(t0 + Duration::from_secs(second), None);
         }
         assert_eq!(health.failures, 20);
         // Six seconds after the last failure, not two minutes: the decay
@@ -1353,7 +1516,7 @@ mod tests {
         let t0 = Instant::now();
         let mut health = policy.candidates[0].health.lock().unwrap();
         for _ in 0..62 {
-            health.observe_failure_at(t0);
+            health.observe_failure_at(t0, None);
         }
         assert_eq!(health.failures, 62);
         assert_eq!(health.penalty(t0), FAIL_CAP, "62 failures hit the cap");
@@ -1405,7 +1568,7 @@ mod tests {
                 .health
                 .lock()
                 .unwrap()
-                .observe_failure_at(t0);
+                .observe_failure_at(t0, None);
         }
         let bytes = 30 * 1024 * 1024;
 
@@ -1429,14 +1592,14 @@ mod tests {
         {
             let mut health = policy.candidates[0].health.lock().unwrap();
             for _ in 0..4 {
-                health.observe_failure_at(t0);
+                health.observe_failure_at(t0, None);
             }
             health.observe_success(1024, Duration::from_millis(10));
             assert_eq!(health.failures, 0);
             assert_eq!(health.effective_failures(t0), 0.0);
             // A failure five minutes later starts a brand-new window; the old
             // instant (five minutes ago) is not reused.
-            health.observe_failure_at(t0 + Duration::from_secs(5 * 60));
+            health.observe_failure_at(t0 + Duration::from_secs(5 * 60), None);
         }
         let health = policy.candidates[0].health.lock().unwrap();
         assert_eq!(health.failures, 1);
@@ -1492,38 +1655,136 @@ mod tests {
         assert_eq!(choice.route_id, "fast", "{choice:?}");
     }
 
-    #[test]
-    fn service_route_is_a_fallback_not_a_peer() {
-        let policy = RoutePolicy::new(&[
-            route("ip-direct", 1.0),
-            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443"),
-        ])
-        .unwrap();
-        let first = policy.pick(1000, &[]).unwrap();
-        assert_eq!(first.route_id, "ip-direct");
-        assert_eq!(first.reason, "explore-unproven");
-        policy.observe_success(0, 1000, Duration::from_millis(10));
-        // A healthy tunnel route owns every request: the service line is not
-        // explored or scheduled while the direct line is available.
-        for _ in 0..4 {
-            let choice = policy.pick(1000, &[]).unwrap();
-            assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
-            assert_eq!(choice.reason, "weighted-capacity");
+    /// Build a proven route from a two-parameter model: `ms = overhead + KB /
+    /// bandwidth_kib`. Samples at 64/128/256 KB fit exactly.
+    fn prove_route(policy: &RoutePolicy, index: usize, overhead_ms: f64, bandwidth_kib: f64) {
+        for kb in [64_u64, 128, 256] {
+            policy.observe_success(
+                index,
+                kb * 1024,
+                Duration::from_secs_f64((overhead_ms + kb as f64 / bandwidth_kib) / 1000.0),
+            );
         }
-        // Only when the tunnel line is excluded/failed does the service line
-        // step in, and its choice names the fallback.
-        let fallback = policy.pick(1000, &[0]).unwrap();
-        assert_eq!(fallback.route_id, "service-direct");
+    }
+
+    #[test]
+    fn latency_and_compression_can_prefer_tunnel_over_plain_https() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        // Tunnel: 8 s startup, 2 KiB/ms, and the request is only 20 KB after
+        // compression -> ~8.01 s.
+        prove_route(&policy, 0, 8_000.0, 2.0);
+        // Plain HTTPS: 1 s startup, 0.2 KiB/ms, and it must move 2 MB of
+        // plaintext -> ~10.2 s.
+        prove_route(&policy, 1, 1_000.0, 0.2);
+
+        let choice = policy.pick_with_sizes(20_000, 2_000_000, &[]).unwrap();
+        assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
+        assert!(choice.estimate < 9_000.0, "{choice:?}");
+        assert_eq!(choice.reason, "min-completion-time");
+        policy.release_reserved(choice.index, choice.reservation_id);
+    }
+
+    #[test]
+    fn service_route_competes_when_its_predicted_time_is_better() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        // A tunnel line with a huge startup delay / narrow pipe loses to a
+        // lower-latency HTTPS service even with the plaintext byte domain.
+        prove_route(&policy, 0, 10_000.0, 0.2);
+        prove_route(&policy, 1, 100.0, 2.0);
+        let choice = policy.pick_with_sizes(20_000, 100_000, &[]).unwrap();
+        assert_eq!(choice.route_id, "service-direct", "{choice:?}");
+        assert!(choice.estimate < 1_000.0, "{choice:?}");
+        assert_eq!(choice.reason, "min-completion-time");
+        policy.release_reserved(choice.index, choice.reservation_id);
+    }
+
+    #[test]
+    fn backlog_saturation_spills_overflow_to_another_line() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        // Equal fitted bandwidth; tunnel pays 1 MB on the wire, service pays
+        // 2 MB plaintext. The first two picks fit on direct; as direct's
+        // in-flight backlog grows, its marginal completion time passes
+        // service's and the third request spills over automatically.
+        prove_route(&policy, 0, 100.0, 2.0);
+        prove_route(&policy, 1, 100.0, 2.0);
+        let first = policy
+            .pick_with_sizes(1024 * 1024, 2 * 1024 * 1024, &[])
+            .unwrap();
+        assert_eq!(first.route_id, "ip-direct", "{first:?}");
+        let second = policy
+            .pick_with_sizes(1024 * 1024, 2 * 1024 * 1024, &[])
+            .unwrap();
+        assert_eq!(second.route_id, "ip-direct", "{second:?}");
+        let third = policy
+            .pick_with_sizes(1024 * 1024, 2 * 1024 * 1024, &[])
+            .unwrap();
+        assert_eq!(third.route_id, "service-direct", "{third:?}");
         assert!(
-            fallback.reason.starts_with("service-fallback"),
-            "{fallback:?}"
+            third.reason == "completion-time-spillover" || third.reason.contains("completion-time"),
+            "{third:?}"
         );
     }
 
     #[test]
-    fn capacity_ratio_drives_smooth_weighted_distribution() {
+    fn bandwidth_window_expires_stale_samples_and_refits() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        {
+            let mut health = policy.candidates[0].health.lock().unwrap();
+            for kb in [64_u64, 128, 256] {
+                health.observe_success_at(
+                    kb * 1024,
+                    Duration::from_secs_f64((5.0 + kb as f64 / 2.0) / 1000.0),
+                    t0,
+                    None,
+                );
+            }
+            assert_eq!(health.fit.map(Fit::bandwidth), Some(2048.0));
+            // Still inside the window.
+            health.prune(t0 + BANDWIDTH_WINDOW - Duration::from_secs(1));
+            assert_eq!(health.samples.len(), 3);
+            // At and past the boundary the old fast period is gone.
+            health.prune(t0 + BANDWIDTH_WINDOW + Duration::from_secs(1));
+            assert_eq!(health.samples.len(), 0);
+            assert!(health.fit.is_none());
+        }
+    }
+
+    #[test]
+    fn service_route_is_not_a_fallback_tier() {
+        // With the completion-time objective every route is in the same pool,
+        // including service routes; there is no tunnel-first gate to hide a
+        // genuinely better service route.
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        prove_route(&policy, 0, 100.0, 2.0);
+        prove_route(&policy, 1, 100.0, 2.0);
+        let picked = policy.pick_with_sizes(20_000, 2_000_000, &[]).unwrap();
+        assert_eq!(picked.route_id, "ip-direct", "{picked:?}");
+        policy.release_reserved(picked.index, picked.reservation_id);
+        // Once the direct route is excluded, the policy selects service
+        // without needing a special fallback pass.
+        let fallback = policy.pick_with_sizes(20_000, 2_000_000, &[0]).unwrap();
+        assert_eq!(fallback.route_id, "service-direct", "{fallback:?}");
+        assert_eq!(fallback.reason, "min-completion-time");
+        policy.release_reserved(fallback.index, fallback.reservation_id);
+    }
+
+    #[test]
+    fn uncontested_requests_follow_the_fastest_estimate() {
         // Three samples each at matching sizes: fast fits 3x the bandwidth of
-        // slow (4 KB/ms vs 4/3 KB/ms with the same 5 ms overhead) -> 3:1.
+        // slow (4 KiB/ms vs 4/3 KiB/ms with the same 5 ms overhead).
         let policy = RoutePolicy::new(&[route("fast", 1.0), route("slow", 1.0)]).unwrap();
         for kb in [64_u64, 128, 256] {
             policy.observe_success(
@@ -1537,37 +1798,35 @@ mod tests {
                 Duration::from_secs_f64((5.0 + kb as f64 * 3.0 / 4.0) / 1000.0),
             );
         }
-        let picks: Vec<_> = (0..16)
-            .map(|_| policy.pick(256 * 1024, &[]).unwrap().route_id)
-            .collect();
-        let fast = picks.iter().filter(|id| *id == "fast").count();
-        let slow = picks.len() - fast;
-        // 3:1 capacity -> about 12 fast and 4 slow out of 16, never all one way.
+        // With no concurrent backlog every pick goes to the line with the
+        // lower predicted completion time. Capacity sharing is driven by real
+        // in-flight backlog: the spillover test below exercises it.
+        let mut picks = Vec::new();
+        for _ in 0..16 {
+            let choice = policy.pick(256 * 1024, &[]).unwrap();
+            picks.push(choice.route_id);
+            policy.release_reserved(choice.index, choice.reservation_id);
+        }
         assert!(
-            (10..=14).contains(&fast),
-            "distribution not ~3:1: {picks:?}"
+            picks.iter().all(|id| *id == "fast"),
+            "uncontested slots should follow the fastest estimate: {picks:?}"
         );
-        assert!((2..=6).contains(&slow), "distribution not ~3:1: {picks:?}");
-        // Smooth: the faster line never monopolises a long run.
-        let max_run = picks
-            .iter()
-            .fold((0_usize, 0_usize, ""), |(best, run, last), id| {
-                let next = if id == last { run + 1 } else { 1 };
-                (best.max(next), next, id.as_str())
-            })
-            .0;
-        assert!(max_run <= 4, "bursty distribution: {picks:?}");
     }
 
     #[test]
-    fn equal_routes_round_robin_instead_of_sticking_to_the_first() {
+    fn equal_routes_balance_onto_the_other_line_when_backlog_grows() {
         let policy = RoutePolicy::new(&[route("a", 1.0), route("b", 1.0)]).unwrap();
         policy.observe_success(0, 0, Duration::from_millis(1));
         policy.observe_success(1, 0, Duration::from_millis(1));
-        let picks: Vec<_> = (0..6)
-            .map(|_| policy.pick(1000, &[]).unwrap().route_id)
-            .collect();
-        assert_eq!(picks, vec!["a", "b", "a", "b", "a", "b"]);
+        // With equal estimates both routes cost the same; the lower index wins
+        // the first uncontested pick. Next, while that request is still in
+        // flight (no release), the second request must balance onto the other
+        // route instead of stacking on the first line's backlog.
+        let first = policy.pick(1000, &[]).unwrap();
+        let second = policy.pick(1000, &[]).unwrap();
+        assert_eq!(first.route_id, "a", "{first:?}");
+        assert_eq!(second.route_id, "b", "{second:?}");
+        assert_eq!(second.reason, "completion-time-spillover");
     }
 
     #[test]
@@ -1576,11 +1835,13 @@ mod tests {
         policy.observe_success(0, 0, Duration::from_millis(1));
         policy.observe_success(1, 0, Duration::from_millis(1));
         // Route A fails: it is skipped while cooling down, so every pick goes
-        // to the healthy route B.
+        // to the healthy route B. Release each reservation so the scenario is
+        // about cooldown, not backlog pressure.
         policy.observe_failure(0);
         for _ in 0..5 {
             let choice = policy.pick(10_000, &[]).unwrap();
             assert_eq!(choice.route_id, "b", "{choice:?}");
+            policy.release_reserved(choice.index, choice.reservation_id);
         }
     }
 
@@ -1595,33 +1856,128 @@ mod tests {
         let service =
             crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
         let policy = RoutePolicy::new(&[direct, service]).unwrap();
-
-        let first = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
-        assert_eq!(first.route_id, "ip-direct", "{first:?}");
+        // Direct: 100 B/ms on tunnel bytes. Service: three equal 10 KB/50 ms
+        // plaintext samples -> MeanOnly at 200 B/ms. At its real 10 KB
+        // plaintext service costs 50 ms; at the same 2 KB tunnel bytes it
+        // would look 10 ms and steal the request.
         policy.observe_success(0, 1_000, Duration::from_millis(10));
-        for _ in 0..2 {
-            let next = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
-            assert_eq!(next.route_id, "ip-direct", "{next:?}");
-            policy.observe_success(0, 1_000, Duration::from_millis(10));
-        }
-
-        // Three samples each: direct 100 B/ms on the tunnel, service
-        // 200 B/ms on the plaintext. At the same *tunnel* size the service
-        // route would look twice as fast; at its real plaintext size it is
-        // slower than direct's tunnel estimate.
         for _ in 0..3 {
             policy.observe_success(1, 10_000, Duration::from_millis(50));
         }
         let choice = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
         assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
-        // The fallback call still selects the service route when the tunnel
-        // line is excluded; both byte domains remain independently priced.
         let fallback = policy.pick_with_sizes(2_000, 10_000, &[0]).unwrap();
         assert_eq!(fallback.route_id, "service-direct", "{fallback:?}");
-        assert!(
-            (fallback.estimate - 48.828_125).abs() < 1e-6,
-            "{fallback:?}"
-        );
+        assert!((fallback.estimate - 50.0).abs() < 1e-6, "{fallback:?}");
+    }
+
+    #[test]
+    fn completion_time_priority_flips_only_when_backlog_breaks_it() {
+        // Direct: 2 s start-up, 2 KiB/ms compressed, 20 KB on the wire -> ~2.01 s.
+        // Service: 100 ms start-up, 1 KiB/ms plaintext, 1.96 MB -> ~2.014 s.
+        // Direct wins the first request. Its 10 ms of added backlog then makes
+        // direct ~2.02 s while service stays ~2.014 s, so the next request
+        // overflows; clearing direct's reservation restores its priority.
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        prove_route(&policy, 0, 2_000.0, 2.0);
+        prove_route(&policy, 1, 100.0, 1.0);
+
+        let first = policy.pick_with_sizes(20_000, 1_960_000, &[]).unwrap();
+        assert_eq!(first.route_id, "ip-direct", "{first:?}");
+        assert!(first.estimate < 2_020.0, "{first:?}");
+        let second = policy.pick_with_sizes(20_000, 1_960_000, &[]).unwrap();
+        assert_eq!(second.route_id, "service-direct", "{second:?}");
+        assert_eq!(second.reason, "completion-time-spillover");
+        policy.release_reserved(first.index, first.reservation_id);
+        policy.release_reserved(second.index, second.reservation_id);
+        let third = policy.pick_with_sizes(20_000, 1_960_000, &[]).unwrap();
+        assert_eq!(third.route_id, "ip-direct", "{third:?}");
+    }
+
+    #[test]
+    fn five_minute_window_limits_old_capacity_samples() {
+        let policy = RoutePolicy::new(&[route("a", 1.0), route("b", 1.0)]).unwrap();
+        let t0 = Instant::now();
+        let mut a = policy.candidates[0].health.lock().unwrap();
+        for kb in [64_u64, 128, 256] {
+            a.observe_success_at(
+                kb * 1024,
+                Duration::from_secs_f64((5.0 + kb as f64 / 8.0) / 1000.0),
+                t0,
+                None,
+            );
+        }
+        assert!(a.fit.is_some());
+        // Older than the window: samples are gone before the next selection,
+        // and the route reverts to its configured prior instead of trusting
+        // stale bandwidth.
+        a.prune(t0 + BANDWIDTH_WINDOW + Duration::from_secs(1));
+        assert!(a.fit.is_none());
+        assert_eq!(a.samples.len(), 0);
+    }
+
+    #[test]
+    fn zero_byte_requests_are_reserved_and_released_exactly() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        policy.observe_success(0, 0, Duration::from_millis(1));
+        let choice = policy.pick(0, &[]).unwrap();
+        assert_eq!(choice.route_id, "a");
+        let due = policy.candidates[0].health.lock().unwrap();
+        assert_eq!(due.inflight_bytes, 0);
+        assert_eq!(due.reservations.len(), 1);
+        drop(due);
+        policy.release(0);
+        let due = policy.candidates[0].health.lock().unwrap();
+        assert_eq!(due.reservations.len(), 0);
+    }
+
+    #[test]
+    fn reservation_tokens_release_only_their_own_reserved_bytes() {
+        let policy = RoutePolicy::new(&[route("a", 1.0)]).unwrap();
+        prove_route(&policy, 0, 100.0, 1.0);
+        let first = policy.pick(1_000, &[]).unwrap();
+        let second = policy.pick(1_000, &[]).unwrap();
+        assert_ne!(first.reservation_id, second.reservation_id);
+        // Out-of-order completion: release the second token first; the first
+        // pick's bytes remain reserved.
+        policy.release_reserved(second.index, second.reservation_id);
+        let inflight = policy.candidates[0].health.lock().unwrap().inflight_bytes;
+        assert_eq!(inflight, 1_000, "only the second reservation was released");
+        policy.release_reserved(first.index, first.reservation_id);
+        let inflight = policy.candidates[0].health.lock().unwrap().inflight_bytes;
+        assert_eq!(inflight, 0);
+    }
+
+    /// The motivating case from the routing-model discussion: IP direct has a
+    /// high start-up delay but only moves ~20 KB of compressed data (~9 s);
+    /// HTTPS direct starts fast but must move the full 2 MB plaintext (~12 s).
+    /// Repeating a representative-sized completion fits each line's mean
+    /// throughput, and the direct tunnel wins on predicted completion time.
+    /// Once one 20 KB request is in flight, its next marginal estimate rises
+    /// above service's 12 s, so the next request spills over; there is no
+    /// hard-coded route-type preference.
+    #[test]
+    fn user_example_tunnel_compression_wins_then_spills_on_bandwidth_cap() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        // Identical sample sizes exercise the MeanOnly path; the old 204.8
+        // floor would have turned the 20 KB / 9 s line into ~100 ms.
+        for _ in 0..3 {
+            policy.observe_success(0, 20_000, Duration::from_secs(9));
+            policy.observe_success(1, 2_000_000, Duration::from_secs(12));
+        }
+        let choice = policy.pick_with_sizes(20_000, 2_000_002, &[]).unwrap();
+        assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
+        assert!((choice.estimate - 9_000.0).abs() < 1.0, "{choice:?}");
+        let second = policy.pick_with_sizes(20_000, 2_000_002, &[]).unwrap();
+        assert_eq!(second.route_id, "service-direct", "{second:?}");
+        assert_eq!(second.reason, "completion-time-spillover");
+        assert!((second.estimate - 12_000.0).abs() < 1.0, "{second:?}");
     }
 
     #[test]

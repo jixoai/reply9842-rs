@@ -375,6 +375,8 @@ impl Engine {
             {
                 Some(route) => route.clone(),
                 None => {
+                    self.policy
+                        .release_reserved(choice.index, choice.reservation_id);
                     record.err = format!("route `{}` is not configured", choice.route_id);
                     record.err_hint = String::new();
                     return self.fail(record, head, &body).await;
@@ -402,8 +404,9 @@ impl Engine {
                     Exchange::Completed { clean: _ } => {
                         record.err = String::new();
                         record.err_hint = String::new();
-                        self.policy.observe_success(
+                        self.policy.observe_success_reserved(
                             choice.index,
+                            choice.reservation_id,
                             record.up_wire.saturating_add(record.down_wire),
                             attempt_started.elapsed(),
                         );
@@ -419,7 +422,8 @@ impl Engine {
                         };
                     }
                     Exchange::Failed(error, written) => {
-                        self.policy.observe_failure(choice.index);
+                        self.policy
+                            .observe_failure_reserved(choice.index, choice.reservation_id);
                         record.err = error.summary();
                         record.err_hint = error.hint().unwrap_or_default();
                         let head_uncommitted = head.is_some();
@@ -438,6 +442,8 @@ impl Engine {
                         return self.abort(record, &body).await;
                     }
                     Exchange::DownstreamGone => {
+                        self.policy
+                            .release_reserved(choice.index, choice.reservation_id);
                         record.err = "downstream gone".to_owned();
                         record.err_hint = String::new();
                         record.ms_total =
@@ -454,6 +460,8 @@ impl Engine {
             }
 
             let Some(pool) = self.pools.get(choice.index) else {
+                self.policy
+                    .release_reserved(choice.index, choice.reservation_id);
                 record.err = "route pool index out of range".to_owned();
                 record.err_hint = String::new();
                 return self.fail(record, head, &body).await;
@@ -481,9 +489,12 @@ impl Engine {
                     // user request per `EXPLORE_INTERVAL` at a full dial
                     // timeout each time.
                     if is_transient_dial_error(&error) {
+                        self.policy
+                            .release_reserved(choice.index, choice.reservation_id);
                         return self.fail(record, head, &body).await;
                     }
-                    self.policy.observe_failure(choice.index);
+                    self.policy
+                        .observe_failure_reserved(choice.index, choice.reservation_id);
                     excluded.push(choice.index);
                     if excluded.len() >= enabled_routes {
                         return self.fail(record, head, &body).await;
@@ -519,8 +530,9 @@ impl Engine {
                     // route attempts: the request as a whole completed.
                     record.err = String::new();
                     record.err_hint = String::new();
-                    self.policy.observe_success(
+                    self.policy.observe_success_reserved(
                         choice.index,
+                        choice.reservation_id,
                         record.up_wire.saturating_add(record.down_wire),
                         attempt_started.elapsed(),
                     );
@@ -553,8 +565,12 @@ impl Engine {
                         error,
                         SessionError::DeltaMiss { .. } | SessionError::ResumeMiss { .. }
                     );
-                    if !miss {
-                        self.policy.observe_failure(choice.index);
+                    if miss {
+                        self.policy
+                            .release_reserved(choice.index, choice.reservation_id);
+                    } else {
+                        self.policy
+                            .observe_failure_reserved(choice.index, choice.reservation_id);
                     }
                     record.err = error.summary();
                     record.err_hint = error.hint().unwrap_or_default();
@@ -609,6 +625,8 @@ impl Engine {
                         .cancel(request_id, self.resume_enabled())
                         .await;
                     lease.release(false);
+                    self.policy
+                        .release_reserved(choice.index, choice.reservation_id);
                     record.err = "downstream gone".to_owned();
                     record.err_hint = String::new();
                     record.ms_total = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);

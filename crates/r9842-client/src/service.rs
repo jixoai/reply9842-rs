@@ -1,11 +1,12 @@
 //! Service-direct HTTPS forwarding (`RouteTarget::Service`).
 //!
 //! A service route speaks ordinary HTTPS (ALPN `http/1.1`) to the upstream
-//! service instead of the reply9842 tunnel. It is a fallback line: tunnel
-//! routes carry traffic while any is healthy, and the service route is only
-//! selected when no tunnel route is available (excluded, cooling down, or no
-//! tunnel route enabled). It forwards normalized HTTP to the global edge (for
-//! example CDN edge) in front of the service without delta/zstd.
+//! service instead of the reply9842 tunnel. It competes with tunnel routes on
+//! predicted completion time in its plaintext byte domain, so it carries
+//! requests when its latency/plaintext cost is lower or tunnel lines are
+//! saturated; it is not a fixed fallback tier. It forwards normalized HTTP to
+//! the global edge (for example CDN edge) in front of the service without
+//! delta/zstd.
 //!
 //! The request has already been normalized by the local listener (`Host`
 //! replaced with the configured authority, hop-by-hop headers stripped,

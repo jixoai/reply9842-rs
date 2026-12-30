@@ -23,27 +23,39 @@
 - WHEN 下一请求
 - THEN 事件包含从 primary 到 service 的 route_changed， Completed 记录 route=service 且 status=200
 
-### Requirement: 双线路容量感知动态负载均衡
+### Requirement: 基于延迟与带宽的完成时间最小化线路选择
 
-客户端 `RoutePolicy` MUST 让所有健康隧道线路（`direct`/`proxy`）同时承载流量，按线路承载能力动态分配而非固定主/备；`RouteTarget::Service`（HTTPS 直连）MUST 仅作为兜底线路，在不存在可用隧道线路时才被选择：
-- 每次选择以近期成功拟合的完成时间估算 `est(bytes)` 与失败惩罚 `penalty(t)` 计算权重 `1 / max(est * penalty, MIN_ESTIMATE_MS)`；拟合带宽越大/估算耗时越低的线路获得越多请求；
-- 使用平滑加权轮询（smooth weighted round-robin）逐请求交错分配，长期比例贴合权重；同权重时轮转，不偏向配置首条；
+客户端 `RoutePolicy` MUST 以「最短时间完成最多请求」为目标，将所有可用线路（隧道 `direct`/`proxy`/`relay` 与 `RouteTarget::Service`）放入同一完成时间模型竞价，不得按线路类型设置固定的主/备或隧道优先层级：
+- 每条线路以近期成功样本（滑动窗口 `BANDWIDTH_WINDOW` = 5 分钟，最多 `MAX_SAMPLES` 条）拟合完成时间 `T_r(w) = overhead_r + w / bandwidth_r`；超过 5 分钟的样本 MUST 在选路前剔除并重拟合；
+- 请求按线路实际字节域计费：隧道线路使用压缩/delta 后的隧道字节 `tunnel_bytes`，service（HTTPS 直连）使用明文 body 字节 `plaintext_bytes`；
+- 已选中但未完成的请求按线路累计在途积压 `L_r`；每次选择按 `cost_r = penalty(t) * max(overhead_r + (L_r + w_r) / bandwidth_r, MIN_ESTIMATE_MS)` 计算预测完成时间，选择 `argmin cost_r`（平局取配置顺序靠前者），并在选中时预留 `w_r`、在成功/失败/取消时释放；
+- 当某线路因带宽上限或并发积压在途量增大，使 `cost_r` 高于另一线路时，后续请求 MUST 自动溢出到另一线路（如 service 或 proxy）以获取更高聚合吞吐；service 线路在延迟与字节成本更优时同样可以被直接选择；
 - 线路近期失败时降权并在 `FAIL_COOLDOWN` 内被跳过（仍有健康线路时）；全部线路冷却时才进入 `failed-cooldown-fallback` 应急选择；冷却结束重新参与竞争，成功立即清零失败计数；
-- 未证明线路按 `EXPLORE_INTERVAL` 获得有界探测机会；
+- 未证明线路按 `EXPLORE_INTERVAL` 获得有界探测机会，但只有在无可用已证明线路或其预测成本优于当前最优线路时才探测；
 - 单请求 `excluded` 列表禁止同一请求重试同一线路；
-- 每次选择产出可解释 `reason`（`weighted-capacity`、`weighted-capacity-after-downweight`、`explore-unproven`、`failed-cooldown-fallback`、`service-fallback`）；纯 service 配置仍可选。
+- 每次选择产出可解释 `reason`（`min-completion-time`、`completion-time-spillover`、`completion-time-after-downweight`、`explore-unproven`、`failed-cooldown-fallback`）；纯 service 配置仍可选。
 
-#### Scenario: 双线路按承载能力分担
-- GIVEN 两条隧道线路均已 proven，线路 A 拟合带宽约为线路 B 的 3 倍
-- WHEN 连续发起大量请求
-- THEN 请求按约 3:1 比例分配且逐请求平滑交错，不出现一长串全走同一条。
+#### Scenario: 延迟+压缩综合优势让隧道线路优先
+- GIVEN `ip-direct` 隧道线路起步延迟较高但请求压缩后仅约 20 KB，预测完成约 9 秒；`service-direct` 走明文 HTTPS 需约 2 MB，完成约 12 秒
+- WHEN 选路
+- THEN 选择 `ip-direct`（`min-completion-time`），因为其预测完成时间更低；不因 service 的固定兜底策略而排斥它，也不因隧道类型而强制切回。
 
-#### Scenario: 线路异常降权
-- GIVEN 两条隧道线路正常分担
+#### Scenario: 带宽瓶颈触发溢出
+- GIVEN 两条线路都已拟合且首条线路在 5 分钟窗口内的带宽/预测完成时间更优
+- WHEN 该线路的在途积压或带宽上限把下一条请求的预测完成时间抬高到超过另一条线路
+- THEN 下一条请求溢出到另一条线路（reason 为 `completion-time-spillover`），聚合吞吐不被单线带宽上限封顶。
+
+#### Scenario: service 线路按预测完成时间竞争
+- GIVEN service 按明文 body 字节拟合，隧道线路按压缩字节拟合
+- WHEN service 的预测完成时间更低（例如低延迟 HTTPS 或隧道线路饱和）
+- THEN service 可被选中；当隧道线路更优时则选择隧道线路，二者按同一公式比较。
+
+#### Scenario: 线路异常降权与恢复
+- GIVEN 两条线路正常参与完成时间竞价
 - WHEN 线路 A 连续失败
-- THEN 后续请求在冷却期绕开 A 走 B；冷却结束或 A 成功恢复后重新参与按权重分配。
+- THEN 后续请求在冷却期绕开 A 走 B；冷却结束或 A 成功恢复后重新参与按预测完成时间竞价。
 
-#### Scenario: service 线路仅作兜底
-- GIVEN 配置健康的 direct 隧道线路与 service 线路
-- WHEN 连续请求
-- THEN 所有请求均由 direct 隧道线路承载，service 线路不参与选路；direct 被排除或冷却时 service 才被选中并标注兜底原因。
+#### Scenario: 5 分钟带宽窗口
+- GIVEN 某线路已有 5 分钟前的成功样本且旧带宽更高
+- WHEN 当前时间超过 `BANDWIDTH_WINDOW`
+- THEN 旧样本被剔除，线路按剩余样本重拟合或回退到配置先验，不会用过期带宽长期压价。
