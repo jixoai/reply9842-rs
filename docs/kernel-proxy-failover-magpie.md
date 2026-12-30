@@ -30,11 +30,13 @@ The CLI's additional `-route` entries inherit the global `-server-name`,
 
 All enabled routes (direct/proxy tunnel lines and `RouteTarget::Service` plain
 HTTPS) compete in one completion-time model: each request chooses the route
-minimising `penalty(t) * (overhead + (inflight + bytes) / bandwidth)`, with
-bytes priced in the route's actual byte domain (compressed tunnel bytes vs
-plaintext for service), and bandwidth fitted over the last five minutes.
-In-flight reservations make requests overflow automatically when a line
-reaches its bandwidth cap (see `docs/kernel-load-balance.md`). A failed route
+minimising `penalty(t) * (1 + uncertainty) * (connect + overhead + (inflight +
+bytes) / bandwidth + slot_wait)`, with bytes priced in the route's actual byte
+domain (compressed tunnel bytes vs plaintext for service), connection/head-wait
+phases excluded from bandwidth fitting, and a robust five-minute recency-weighted
+fit with stale/dispersion uncertainty (see `docs/kernel-load-balance.md`).
+In-flight reservations and the 32-slot concurrency cap make requests overflow
+automatically when a line reaches its bandwidth/concurrency cap. A failed route
 enters a 30-second cooldown (`FAIL_COOLDOWN`): while any healthy route exists
 the cooled-down route is skipped, so a dead primary does not consume a full
 dial timeout on every subsequent request. If every candidate is cooling down,
