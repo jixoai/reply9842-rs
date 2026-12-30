@@ -810,7 +810,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.6");
+  expect(screen).toContain("v1.0.7");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -2532,6 +2532,32 @@ test("立即应用 persists configuration so a restart restores it", async () =>
   await restarted.waitUntil(() => !restarted.shows("id:route-editor"));
 });
 
+/// Concatenating a route edit to Storage happens as soon as the editor saves
+/// it, before 立即应用: the Go GUI's draft-persists-on-edit semantics, so a
+/// restart keeps an unapplied edit instead of losing it.
+test("route draft edits persist immediately, before 立即应用", async () => {
+  const app = await openSettings();
+  await openRouteEditor(app, 0);
+  await app.clear("id:field-route-0-server");
+  await app.type("id:field-route-0-server", "127.0.0.1:28446");
+  await saveRouteEditor(app);
+  await app.waitUntil(() => app.storage()["reply9842.config"] !== undefined);
+  const saved = JSON.parse(app.storage()["reply9842.config"]!) as {
+    routes: { server: string }[];
+  };
+  expect(saved.routes[0].server).toBe("127.0.0.1:28446");
+  // The draft is ahead of the running kernel until 立即应用 is pressed.
+  expect(app.enabled("id:apply-settings")).toBe(true);
+
+  const restarted = await openApp({ storage: { "reply9842.config": app.storage()["reply9842.config"]! } });
+  await restarted.wait(300);
+  await restarted.press("设置");
+  await openRouteEditor(restarted, 0);
+  expect(restarted.value("id:field-route-0-server")).toBe("127.0.0.1:28446");
+  await restarted.press("id:editor-cancel");
+  await restarted.waitUntil(() => !restarted.shows("id:route-editor"));
+});
+
 /// 取消 discards only the draft: it restores the last applied configuration
 /// rather than resetting the visible settings to hard-coded defaults.
 test("取消 restores the last applied configuration, not defaults", async () => {
@@ -3143,7 +3169,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.6");
+  expect(screen).toContain("当前版本 v1.0.7");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.

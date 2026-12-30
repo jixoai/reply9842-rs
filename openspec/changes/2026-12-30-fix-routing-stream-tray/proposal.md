@@ -17,7 +17,7 @@
 - 请求流使用固定两行布局的共享列定义 `REQUEST_COLUMNS`，表头与数据行完全共享 flex/minWidth 单元；编码徽章和响应编码单元始终占位对齐；表格纵向滚动区撑满页面，外层横向滚动在内容低于 730px 最小宽度时启用；`原始 → 线上` 改用 KB/MB 紧凑单位（`pairCompactText`）。
 - macOS 托盘改为自绘模板 bitmap：`OffscreenCanvas` 绘制 112×22pt 图像（左侧总体节省百分比、中间 9842 logo、右侧两行固定宽度速率），PNG 由原生 `TrayNative.apply_bitmap` 安装为 `NSImage` 模板图，跟随系统菜单栏主题渲染为纯白或纯黑，并修正 NSH 图标加载为 18pt 方形的限制、恢复固定宽度与 `ScaleNone`；托盘事实增加下行原始/隧道字节与速率；通用设置新增「托盘刷新」（1/2/5/10 秒，持久化至 Storage）。
 
-- 设置页应用成功后将 routes/listen/historyMb 写入 Storage（`reply9842.config`），启动时异步读回并通过同一 `Listener.apply` 路径恢复内核与草稿；「取消」改为恢复到最后一次已应用配置而非硬编码默认值；延迟读回不覆盖用户已经开始的编辑。
+- 设置页每次编辑草稿（线路/监听/保留期）立即将 routes/listen/historyMb 写入 Storage（`reply9842.config`），「立即应用」成功同样落盘；启动时异步读回并通过同一 `Listener.apply` 路径恢复内核与草稿；「取消」改为恢复到最后一次已应用配置而非硬编码默认值并写回；延迟读回不覆盖用户已经开始的编辑。
 - 请求流「变化」列改用流量下降百分比（如 `98.3%`），与全体界面的节省比例口径一致；`formatSaved` 同步使用百分比。
 
 ## Non-goals

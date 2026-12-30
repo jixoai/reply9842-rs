@@ -455,6 +455,14 @@ function persistStoredConfig(routes: Route[], listen: string, historyMb: number)
   ).catch(() => {});
 }
 
+/// Persists the settings draft on every edit, matching the Go GUI's
+/// `routesDraft 改了 → 立刻落盘`: an edit survives a restart even before it is
+/// applied, while 立即应用 still owns the kernel restart. `Storage` calls run
+/// in order, so rapid typing cannot let an older snapshot overwrite a newer one.
+function persistDraft(): void {
+  persistStoredConfig(draftRoutes(), draftListen(), draftHistoryMb());
+}
+
 /// Whether a user apply already happened before the async restore returned:
 /// a late restore must never clobber the configuration just applied.
 let configAppliedOnce = false;
@@ -2867,6 +2875,7 @@ function saveRouteEditor(): void {
     return;
   }
   draftRoutes.set(routes.map((route, i) => (i === at ? { ...edited } : route)));
+  persistDraft();
   const dialChanged = DIAL_FIELDS.some((field) => before[field] !== edited[field]);
   const probe = routeEditorProbe();
   const next = { ...routeProbes() };
@@ -2948,7 +2957,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.6";
+const GUI_VERSION_FALLBACK = "1.0.7";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
@@ -3325,6 +3334,7 @@ function SettingsPane(props: {
     draftRoutes.set(
       routes.map((route, at) => (at === index ? { ...route, ...patch } : route)),
     );
+    persistDraft();
     if (DIAL_FIELDS.some((field) => field in patch)) {
       const next = { ...routeProbes() };
       delete next[before.id];
@@ -3380,6 +3390,7 @@ function SettingsPane(props: {
       if (!text.trim()) throw new Error("剪贴板为空");
       const imported = parseRouteConfig(text);
       draftRoutes.set(imported);
+      persistDraft();
       routeProbes.set({});
       applyNote.set(`已导入 ${imported.length} 条线路，点「立即应用」生效`);
       applyNoteErr.set(false);
@@ -3454,6 +3465,7 @@ function SettingsPane(props: {
     draftRoutes.set(cloneRoutes(appliedRouteList()));
     draftListen.set(appliedListen());
     draftHistoryMb.set(appliedHistoryMb());
+    persistDraft();
     routeProbes.set({});
     applyNote.set("");
     applyNoteErr.set(false);
@@ -3479,7 +3491,10 @@ function SettingsPane(props: {
               label="监听地址"
               value={draftListen()}
               placeholder="127.0.0.1:18901"
-              onChange={(value) => draftListen.set(value)}
+              onChange={(value) => {
+                draftListen.set(value);
+                persistDraft();
+              }}
               onSubmit={() => apply()}
             />
           </SettingRow>
@@ -3534,6 +3549,7 @@ function SettingsPane(props: {
                     return;
                   }
                   draftRoutes.set(draftRoutes().filter((_, row) => row !== index()));
+                  persistDraft();
                 }}
               />
             )}
@@ -3545,7 +3561,7 @@ function SettingsPane(props: {
               icon="plus"
               size="sm"
               variant="secondary"
-              onPress={() =>
+              onPress={() => {
                 draftRoutes.set([
                   ...draftRoutes(),
                   {
@@ -3554,8 +3570,9 @@ function SettingsPane(props: {
                     server: "",
                     enabled: false,
                   },
-                ])
-              }
+                ]);
+                persistDraft();
+              }}
             />
             <GlassButton
               testID="export-config"
@@ -3611,7 +3628,10 @@ function SettingsPane(props: {
                 placeholder="64"
                 onChange={(value) => {
                   const parsed = Number.parseInt(value, 10);
-                  if (Number.isFinite(parsed) && parsed > 0) draftHistoryMb.set(parsed);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    draftHistoryMb.set(parsed);
+                    persistDraft();
+                  }
                 }}
               />
               <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
