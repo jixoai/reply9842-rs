@@ -116,11 +116,20 @@ export function savedBytes(totals: Totals): number {
 
 /// `103,883 B → 1,801 B`: the two ends of one request's body, in exact bytes.
 ///
-/// Exact on purpose — this is the evidence line, and rounding it would make
-/// `1,801 B` and `1,800 B` look alike. The headline above it rounds; this
-/// does not.
+/// Exact on purpose — this is the summary evidence line, and rounding it would
+/// make `1,801 B` and `1,800 B` look alike. The headline above it rounds; this
+/// does not. The per-request stream uses [`pairCompactText`] so a narrow row
+/// reads in human units instead of long raw-byte numbers.
 export function pairText(raw: number, wire: number): string {
   return `${grouped(raw)} B → ${grouped(wire)} B`;
+}
+
+/// `101 KB → 1.8 KB`: one request's upload pair in compact human units for
+/// the request-stream row. It uses the same precision ladder as the panel's
+/// headline (`formatBytes`), where a tiny body keeps bytes and larger figures
+/// use KB/MB/GB rather than hanging a 1 MB body on a six-digit raw byte count.
+export function pairCompactText(raw: number, wire: number): string {
+  return `${formatBytes(raw)} → ${formatBytes(wire)}`;
 }
 
 /// How many times the body shrank: `57.7×`, one decimal.

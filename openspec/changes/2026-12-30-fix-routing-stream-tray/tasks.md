@@ -1,0 +1,12 @@
+# Tasks: fix-routing-stream-tray
+
+- [x] 1.1 修复 `RoutePolicy` 按字节域估算：隧道线路用隧道估算字节，service 线路用明文 body 字节；新增回归测试 `service_route_is_priced_in_its_plaintext_domain`
+- [x] 1.2 线路尝试计时仅覆盖本次线路交换：service 从 `service_exchange` 开始，隧道从取得 lease 后开始
+- [x] 1.3 service 记录强制 `request_encoding="identity"`、`delta_reused_bytes=0`，并在隧道最终尝试时按实际 `DeltaPlan` 回写复用字节；service 集成测试断言三项编码字段
+- [x] 2.1 请求流 `原始 → 线上` 使用紧凑 KB/MB 单位（`pairCompactText`）并更新测试断言
+- [x] 2.2 请求流表头与数据行共享 `REQUEST_COLUMNS` flex/minWidth 定义，编码与响应编码单元保持占位对齐
+- [x] 2.3 请求页使用 fill 高度，纵向滚动区撑满内容，窄窗口横向滚动（730px 最小内容宽度），宽窗口按 flex 展开
+- [x] 3.1 托盘改为自绘 88×22pt 两行 bitmap（百分比 + 蓝底绿前景柱 + 固定宽度速率），保留 tooltip/menu/点击行为
+- [x] 3.2 托盘事实增加 `downRaw`/`downWire`/`downPerSecond`；新增原生 `TrayNative.apply_bitmap` 恢复固定宽度与图像缩放策略
+- [x] 3.3 设置「通用」新增托盘刷新频率选择（1/2/5/10 秒），持久化到 Storage；切换内核时立即刷新托盘
+- [x] 3.4 更新并新增 GUI 测试（109 项通过），`nsh check` 通过；Rust `cargo fmt --check`、`r9842-client` service 集成与 route 单元测试通过

@@ -1,0 +1,47 @@
+## ADDED Requirements
+
+### Requirement: 线路选路按线路字节域估算并仅计时本线路尝试
+
+客户端 `RoutePolicy` SHALL 对隧道线路使用压缩/delta 后的隧道估算字节、对 service（HTTPS 直连）线路使用明文 body 字节进行容量估算与选路；每个线路成功样本耗时 SHALL 仅覆盖该线路自身尝试（service 从发起 HTTPS 交换起，隧道从取得连接租约后起），不包含 delta 准备、等待连接或先前失败线路的耗时。
+
+#### Scenario: IP 直连不被按隧道字节估算的 service 线路虚高权重抢占
+- GIVEN direct 隧道线路按隧道字节测得 100 B/ms，service 线路按明文字节测得 200 B/ms
+- WHEN 两条线路均已充分采样并持续选路
+- THEN service 线路按明文 200 B/ms 计算权重，不会因误用压缩后隧道估算字节而虚高抢占。
+
+### Requirement: service 线路记录真实明文编码
+
+service（HTTPS 直连）线路转发明文 body，不执行 dcz2/zstd 隧道编码；该线路完成的记录 SHALL 报告 `request_encoding="identity"`、`delta_reused_bytes=0`；若该线路失败后最终由隧道线路完成，SHALL 按最终使用的 `DeltaPlan` 报告真实编码与复用字节。
+
+#### Scenario: HTTPS 直连记录不残留隧道 delta 计划
+- GIVEN 请求先准备 delta 计划但由 service 线路成功转发
+- WHEN 查看该请求记录
+- THEN `request_encoding` 为 `identity`，`delta_reused_bytes` 为 0。
+
+### Requirement: 请求流表格全高、弹性列宽与紧凑字节单位
+
+GUI 请求流表格 SHALL 填满请求页剩余高度并在纵向上滚动；表头与数据行 SHALL 共享同一组 flex/minWidth 列定义，宽窗口自动伸展、内容低于最小宽度时由外层横向滚动；`原始 → 线上` SHALL 显示 KB/MB 等紧凑单位而非长串精确字节。
+
+#### Scenario: 窄窗口横向滚动与宽窗口展开
+- GIVEN 请求页有记录且窗口宽度为 720pt
+- WHEN 查看请求流表格
+- THEN 表格内容保持 730pt 最小宽度并可在横向滚动容器内滚动；窗口宽 1400pt 时内容展开到更大宽度。
+
+#### Scenario: 线上字节使用紧凑单位
+- GIVEN 一条记录 `upRaw=103883`、`upWire=1801`
+- WHEN 查看请求块
+- THEN 显示 `101 KB → 1.8 KB`。
+
+### Requirement: 自绘固定尺寸托盘 bitmap 与刷新频率设置
+
+macOS 系统托盘 SHALL 使用自绘 88×22pt 两行 bitmap：每行依次显示节省百分比、蓝底绿前景柱（最大 100%）与固定宽度实时速率（`↑ 00.00kb` / `↓ 00.00mb`），状态项宽度固定不随数值跳动；设置页「通用」SHALL 提供托盘刷新频率选择并持久化。
+
+#### Scenario: 托盘两行状态
+- GIVEN 上行原始 320559 B/线上 45493 B，下行原始 80000 B/线上 46400 B
+- WHEN 生成托盘 bitmap 模型
+- THEN 两行文本为 `85 ▍ ↑ 00.00kb` 与 `42 ▍ ↓ 00.00kb`，宽高为 88×22，柱高比例分别为 0.858 与 0.42。
+
+#### Scenario: 修改托盘刷新频率
+- GIVEN 打开设置 → 通用
+- WHEN 选择「10 秒」
+- THEN Storage 中 `reply9842.trayRefresh` 写入 `10000`

@@ -336,7 +336,11 @@ impl Engine {
         };
 
         loop {
-            let choice = match self.policy.pick(delta.estimate(&plan), &excluded) {
+            let choice = match self.policy.pick_with_sizes(
+                delta.estimate(&plan),
+                plan.request.body.len() as u64,
+                &excluded,
+            ) {
                 Ok(choice) => choice,
                 Err(error) => {
                     record.err = error.to_string();
@@ -378,6 +382,11 @@ impl Engine {
             };
             if matches!(route.target, RouteTarget::Service { .. }) {
                 record.transport = "https";
+                // A service exchange opens a fresh HTTPS connection, so its
+                // connect belongs to this attempt; tunnel samples start after
+                // the lease is taken (Go resets `wireStart` after getConn).
+                // Neither includes delta preparation or earlier failed routes.
+                let attempt_started = Instant::now();
                 let exchange = self
                     .service_exchange(
                         &plan,
@@ -396,7 +405,7 @@ impl Engine {
                         self.policy.observe_success(
                             choice.index,
                             record.up_wire.saturating_add(record.down_wire),
-                            started.elapsed(),
+                            attempt_started.elapsed(),
                         );
                         record.ms_total =
                             started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -484,6 +493,11 @@ impl Engine {
             };
             record.transport = lease.transport;
 
+            // Route quality samples measure only this route attempt: not
+            // delta preparation, not waiting for a pooled connection, and
+            // not time spent failing on an earlier route (Go's `wireStart`
+            // resets after the connection is leased and after failover).
+            let attempt_started = Instant::now();
             let exchange = self
                 .exchange(
                     &plan,
@@ -508,7 +522,7 @@ impl Engine {
                     self.policy.observe_success(
                         choice.index,
                         record.up_wire.saturating_add(record.down_wire),
-                        started.elapsed(),
+                        attempt_started.elapsed(),
                     );
                     // Only a lease that itself finished this exchange at
                     // RESPONSE_END may go back to the pool. Never release a
@@ -639,6 +653,11 @@ impl Engine {
         };
         record.up_raw = plan.request.body.len() as u64;
         record.up_wire = plan.request.body.len() as u64;
+        // The service route forwards the plaintext body unchanged: any delta
+        // plan prepared before route selection was not sent, and its reused
+        // byte count must not describe this record.
+        record.delta_reused_bytes = 0;
+        record.request_encoding = "identity";
         let started = Instant::now();
         let mut exchange =
             match service::send(route, &self.config, request, DEFAULT_HEAD_TIMEOUT).await {
@@ -774,6 +793,13 @@ impl Engine {
             }
         };
         record.request_encoding = effective.name();
+        // A service route attempt resets this field before forwarding because
+        // it sends plaintext; if it fails and a tunnel route then succeeds,
+        // re-state the deltas actually used by this final attempt.
+        record.delta_reused_bytes = match &effective {
+            DeltaPlan::Delta { reused_bytes, .. } => *reused_bytes as u64,
+            DeltaPlan::Identity | DeltaPlan::Zstd { .. } => 0,
+        };
         record.ms_encode = encode_start
             .elapsed()
             .as_millis()

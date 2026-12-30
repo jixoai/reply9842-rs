@@ -277,6 +277,12 @@ async fn service_route_forwards_over_https_with_edge_vhost() {
     assert_eq!(record.route, "service-direct");
     assert_eq!(record.transport, "https");
     assert_eq!(record.down_raw, 20);
+    // The HTTPS route forwards the plaintext body unchanged: it must not
+    // report a delta plan prepared for the tunnel or claim compression it
+    // never applied.
+    assert_eq!(record.request_encoding, "identity");
+    assert_eq!(record.delta_reused_bytes, 0);
+    assert_eq!(record.response_encoding, "identity");
 
     handle.shutdown().await;
 }

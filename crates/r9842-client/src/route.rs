@@ -55,7 +55,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::config::RouteConfig;
+use crate::config::{RouteConfig, RouteTarget};
 
 /// Multiplicative penalty added per consecutive failure.
 pub const FAIL_STEP: f64 = 0.5;
@@ -628,12 +628,42 @@ impl RoutePolicy {
     ///
     /// Returns [`ClientError::Config`] when every route is excluded.
     pub fn pick(&self, bytes: u64, excluded: &[usize]) -> Result<Choice, crate::ClientError> {
-        self.pick_at(bytes, excluded, Instant::now())
+        self.pick_with_sizes(bytes, bytes, excluded)
     }
 
+    /// Selects a route when the tunnel-wire estimate and the plaintext body
+    /// size differ.
+    ///
+    /// Tunnel routes carry the compressed/delta wire figure while a
+    /// `RouteTarget::Service` route forwards the plaintext body over HTTPS
+    /// without the reply9842 tunnel layer. Each route's fit is in the byte
+    /// domain that route actually moved, so using one compressed estimate for
+    /// both makes the service line look ~5–50× faster than it is and starves
+    /// a fast direct tunnel. `tunnel_bytes` prices tunnel routes;
+    /// `plaintext_bytes` prices service routes.
+    pub fn pick_with_sizes(
+        &self,
+        tunnel_bytes: u64,
+        plaintext_bytes: u64,
+        excluded: &[usize],
+    ) -> Result<Choice, crate::ClientError> {
+        self.pick_with_sizes_at(tunnel_bytes, plaintext_bytes, excluded, Instant::now())
+    }
+
+    #[cfg(test)]
     fn pick_at(
         &self,
         bytes: u64,
+        excluded: &[usize],
+        now: Instant,
+    ) -> Result<Choice, crate::ClientError> {
+        self.pick_with_sizes_at(bytes, bytes, excluded, now)
+    }
+
+    fn pick_with_sizes_at(
+        &self,
+        tunnel_bytes: u64,
+        plaintext_bytes: u64,
         excluded: &[usize],
         now: Instant,
     ) -> Result<Choice, crate::ClientError> {
@@ -658,6 +688,13 @@ impl RoutePolicy {
                 if honor_cooldown && health.cooling_down(now) {
                     continue;
                 }
+                // A service route sends the plaintext body over HTTPS; tunnel
+                // routes move the compressed/delta body. Price each route in
+                // its own measured byte domain.
+                let bytes = match candidate.config.target {
+                    RouteTarget::Service { .. } => plaintext_bytes,
+                    _ => tunnel_bytes,
+                };
                 if !health.proven
                     && health
                         .last_probe
@@ -691,7 +728,7 @@ impl RoutePolicy {
                 return Ok(Choice {
                     index,
                     route_id: candidate.config.id.clone(),
-                    estimate: self.estimate_of(index, bytes),
+                    estimate: self.estimate_of(index, tunnel_bytes, plaintext_bytes),
                     reason: "explore-unproven".to_owned(),
                 });
             }
@@ -745,7 +782,7 @@ impl RoutePolicy {
                     .iter()
                     .find(|(index, _, _)| *index == winner)
                     .map(|(_, _, estimate)| *estimate)
-                    .unwrap_or_else(|| self.estimate_of(winner, bytes));
+                    .unwrap_or_else(|| self.estimate_of(winner, tunnel_bytes, plaintext_bytes));
                 // Name the strongest down-weighting among the loser peers, not
                 // the winner's own count: "route A failed 4 times, so B took
                 // the request" is the decision that happened. The number is
@@ -781,10 +818,14 @@ impl RoutePolicy {
         })
     }
 
-    fn estimate_of(&self, index: usize, bytes: u64) -> f64 {
+    fn estimate_of(&self, index: usize, tunnel_bytes: u64, plaintext_bytes: u64) -> f64 {
         self.candidates
             .get(index)
             .and_then(|candidate| {
+                let bytes = match candidate.config.target {
+                    RouteTarget::Service { .. } => plaintext_bytes,
+                    _ => tunnel_bytes,
+                };
                 candidate
                     .health
                     .lock()
@@ -1525,6 +1566,41 @@ mod tests {
             let choice = policy.pick(10_000, &[]).unwrap();
             assert_eq!(choice.route_id, "b", "{choice:?}");
         }
+    }
+
+    /// A service route is priced in its own byte domain: its samples are
+    /// plaintext bytes forwarded over HTTPS, while tunnel routes sample the
+    /// compressed/delta bytes they actually move. Passing the tunnel estimate
+    /// to both makes a service route look faster than its measured bandwidth
+    /// and starves a healthy direct tunnel route.
+    #[test]
+    fn service_route_is_priced_in_its_plaintext_domain() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+
+        // Probe both routes with their own real byte domains.
+        let first = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
+        assert_eq!(first.route_id, "ip-direct", "{first:?}");
+        policy.observe_success(0, 1_000, Duration::from_millis(10));
+        let second = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
+        assert_eq!(second.route_id, "service-direct", "{second:?}");
+        policy.observe_success(1, 10_000, Duration::from_millis(50));
+
+        // Three samples each: direct 100 B/ms on the tunnel, service
+        // 200 B/ms on the plaintext. At the same *tunnel* size the service
+        // route would look twice as fast; at its real plaintext size it is
+        // slower than direct's tunnel estimate.
+        for _ in 0..2 {
+            policy.observe_success(0, 1_000, Duration::from_millis(10));
+            policy.observe_success(1, 10_000, Duration::from_millis(50));
+        }
+        let choice = policy.pick_with_sizes(2_000, 10_000, &[]).unwrap();
+        assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
+        // The old single-domain call is still useful for callers that do not
+        // distinguish the two sizes (and for existing unit tests).
+        assert_eq!(policy.pick(2_000, &[]).unwrap().route_id, "service-direct");
     }
 
     #[test]

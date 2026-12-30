@@ -26,6 +26,7 @@ import {
   MIN_BAR_PX,
   MIN_WIRE_PX,
   overheadBytes,
+  pairCompactText,
   pairText,
   peakTrafficBucket,
   peakVolumeBucket,
@@ -75,14 +76,19 @@ import {
   type HealthTotals,
 } from "./ledger";
 import {
+  drawTrayBitmap,
+  formatTrayRate,
   hourLine,
+  parseTrayRefreshMs,
   runShare,
   sharePercent,
   statusLine,
+  TRAY_BITMAP_HEIGHT,
+  TRAY_BITMAP_WIDTH,
   TRAY_INK,
+  trayBitmapModel,
+  trayBitmapText,
   trayMenu,
-  trayTitleRuns,
-  trayTitleText,
   trayTooltip,
   type TrayFacts,
   type TrayRecord,
@@ -229,6 +235,14 @@ test("the exact pair is grouped and unrounded", () => {
   expect(grouped(1_801)).toBe("1,801");
   expect(grouped(72)).toBe("72");
   expect(grouped(0)).toBe("0");
+});
+
+test("the compact pair prints KB/MB units for the request row", () => {
+  expect(pairCompactText(103_883, 1_801)).toBe("101 KB → 1.8 KB");
+  expect(pairCompactText(103_883, 38_244)).toBe("101 KB → 37 KB");
+  expect(pairCompactText(112_793, 5_448)).toBe("110 KB → 5.3 KB");
+  expect(pairCompactText(72, 72)).toBe("72 B → 72 B");
+  expect(pairCompactText(1_780_000, 1_200_000)).toBe("1.7 MB → 1.1 MB");
 });
 
 test("a ratio exists only where something actually shrank", () => {
@@ -624,10 +638,12 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
 
   await app.press("请求");
   const screen = app.texts().join("\n");
-  // Each row's pair, exact.
-  expect(screen).toContain("103,883 B → 38,244 B");
-  expect(screen).toContain("103,883 B → 1,801 B");
-  expect(screen).toContain("112,793 B → 5,448 B");
+  // Each row's pair, in compact KB units (the exact bytes stay on the panel's
+  // retention line and each row's ratio).
+  expect(screen).toContain("101 KB → 37 KB");
+  expect(screen).toContain("101 KB → 1.8 KB");
+  expect(screen).toContain("110 KB → 5.3 KB");
+  expect(screen).not.toContain("103,883 B →");
   // The hit's ratio and the miss's ratio are both on screen and different.
   expect(screen).toContain("57.7×");
   expect(screen).toContain("20.7×");
@@ -639,6 +655,59 @@ test("the request rows keep a hit, a miss and an overhead apart", async () => {
   // Encoding names are printed as the kernel reported them.
   expect(screen).toContain("dcz2");
   expect(screen).toContain("zstd");
+});
+
+/// The request table owns the page height, flexes its columns above their
+/// minimum width on a wide window, and keeps that minimum width inside a
+/// horizontal scroll on a narrow one. Scrolling both axes moves the shared
+/// header and body together, so a column can never drift from its heading.
+test("the request table fills the page and scrolls horizontally when narrow", async () => {
+  const wide = await openApp();
+  await wide.fake("reply9842-native/accumulator", "push", [asRecord(0, { requestId: 1 })]);
+  await wide.wait(1200);
+  await wide.press("请求");
+
+  const page = wide.layout("id:requests-page");
+  const table = wide.layout("id:stream-table");
+  const scrollX = wide.layout("id:stream-table-scroll-x");
+  const content = wide.layout("id:stream-table-content");
+  const scrollY = wide.layout("id:stream-table-scroll-y");
+  expect(page).not.toBeNull();
+  expect(table).not.toBeNull();
+  expect(scrollX).not.toBeNull();
+  expect(content).not.toBeNull();
+  expect(scrollY).not.toBeNull();
+  // The table and its vertical body fill the page (the page is 832 pt tall;
+  // the table leaves only the page title/padding above it).
+  expect(table!.height).toBeGreaterThan(page!.height - 80);
+  expect(scrollY!.height).toBeGreaterThan(table!.height - 40);
+  expect(content!.width).toBe(scrollX!.width);
+  expect(content!.height).toBe(scrollX!.height);
+  const wideContentWidth = content!.width;
+
+  // On a narrow window, the table keeps its 730 pt minimum and the wrapper
+  // scrolls; scrolling moves content left instead of shrinking a cell.
+  const narrow = await openApp({ width: 720 });
+  await narrow.fake("reply9842-native/accumulator", "push", [asRecord(0, { requestId: 1 })]);
+  await narrow.wait(1200);
+  await narrow.press("请求");
+  const narrowContent = narrow.layout("id:stream-table-content");
+  const narrowScrollX = narrow.layout("id:stream-table-scroll-x");
+  expect(narrowContent).not.toBeNull();
+  expect(narrowScrollX).not.toBeNull();
+  expect(narrowContent!.width).toBe(730);
+  expect(narrowScrollX!.width).toBeLessThan(730);
+  await narrow.scroll("id:stream-table-scroll-x", 120);
+  const moved = narrow.layout("id:stream-table-content");
+  expect(moved!.x).toBeLessThan(narrowContent!.x - 100);
+
+  // The wide content expands with the window instead of staying fixed.
+  const wider = await openApp({ width: 1400 });
+  await wider.fake("reply9842-native/accumulator", "push", [asRecord(0, { requestId: 1 })]);
+  await wider.wait(1200);
+  await wider.press("请求");
+  const widerContent = wider.layout("id:stream-table-content");
+  expect(widerContent!.width).toBeGreaterThan(wideContentWidth + 100);
 });
 
 /// Each request row states which route carried it.
@@ -1959,7 +2028,10 @@ function runningFacts(overrides: Partial<TrayFacts> = {}): TrayFacts {
     // The three measured requests summed: 320,559 B in, 45,493 B on the wire.
     upRaw: 320_559,
     upWire: 45_493,
+    downRaw: 80_000,
+    downWire: 46_400,
     upPerSecond: null,
+    downPerSecond: null,
     records: [],
     launchAtLogin: false,
     ...overrides,
@@ -1997,75 +2069,78 @@ test("sharePercent floors, so no saving is rounded up to 100%", () => {
   expect(sharePercent(0.30004)).toBe("30%");
 });
 
-/// The title names the state it is in, in one short run.
+/// The self-drawn tray bitmap has a fixed 88 × 22 frame and two rows.
 ///
-/// The four states, each with its own word and colour:
-///  * stopped → `已停止`, the idle grey;
-///  * a failed start → `启动失败`, the bad red (the panel's failure line's
-///    condition, said in four characters);
-///  * bound with nothing measured → `运行中`;
-///  * a saving → `省 91.9%` in the good green.
-test("the title names stopped, failed, running and saving in its own words", () => {
-  const ink = TRAY_INK;
+/// Every state keeps the same geometry so the menu bar does not jump when a
+/// percentage or rate changes. Stopped or empty counters print `--` at zero
+/// fill and zero rates; a running pair prints the floored saving share and the
+/// clamped green bar fraction.
+test("the tray bitmap states both directions in a fixed two-row frame", () => {
+  const model = trayBitmapModel(runningFacts());
+  expect(model.width).toBe(TRAY_BITMAP_WIDTH);
+  expect(model.height).toBe(TRAY_BITMAP_HEIGHT);
+  expect(model.rows.map((row) => row.direction)).toEqual(["up", "down"]);
+  expect(model.rows[0].percentText).toBe("85");
+  expect(model.rows[0].fraction).toBeCloseTo(0.858, 2);
+  expect(model.rows[1].percentText).toBe("42");
+  expect(model.rows[1].fraction).toBeCloseTo(0.42, 2);
+  expect(model.rows[0].rateText).toBe("↑ 00.00kb");
+  expect(model.rows[1].rateText).toBe("↓ 00.00kb");
+  expect(trayBitmapText(runningFacts())).toBe("85 ▍ ↑ 00.00kb\n42 ▍ ↓ 00.00kb");
 
-  expect(trayTitleText(runningFacts({ running: false }))).toBe("已停止");
-  expect(trayTitleRuns(runningFacts({ running: false }))).toEqual([
-    { text: "已停止", color: ink.idle },
-  ]);
+  // Nothing measured in a direction: `--`, an empty bar, no fabricated 0%.
+  const empty = trayBitmapModel(
+    runningFacts({ upRaw: 0, upWire: 0, downRaw: 0, downWire: 0, upPerSecond: null, downPerSecond: null }),
+  );
+  expect(empty.rows[0].percentText).toBe("--");
+  expect(empty.rows[0].fraction).toBe(0);
+  expect(empty.rows[1].percentText).toBe("--");
+  expect(empty.rows[1].fraction).toBe(0);
 
-  // A start failed: red, and not `已停止` — the two are different facts.
-  expect(trayTitleText(runningFacts({ running: false, failed: true }))).toBe("启动失败");
-  expect(trayTitleRuns(runningFacts({ running: false, failed: true }))[0].color).toBe(ink.bad);
-
-  // Bound, but no request yet: no percentage to print.
-  expect(trayTitleText(runningFacts({ upRaw: 0, upWire: 0 }))).toBe("运行中");
-
-  // The saving: 86% of 320,559 B never entered the tunnel.
-  expect(trayTitleText(runningFacts())).toBe("省 85.8%");
-  expect(trayTitleRuns(runningFacts())[0].color).toBe(ink.good);
+  // Stopped: same frame, same placeholder rows.
+  const stopped = trayBitmapText(runningFacts({ running: false }));
+  expect(stopped).toBe("-- ▍ ↑ 00.00kb\n-- ▍ ↓ 00.00kb");
 });
 
-/// An overhead says 多花, never a negative percentage.
-///
-/// The tunnel's frame header can cost more than a small body saves: 72 B in,
-/// 338 B out. `省 -369.4%` would be a contradiction to decode; `多花 266 B`
-/// says the same fact in the direction it happened, which is the rule the
-/// panel's own headline follows.
-test("an overhead reads 多花 in bytes, never a negative share", () => {
-  const facts = runningFacts({ upRaw: 72, upWire: 338 });
-  expect(trayTitleText(facts)).toBe("多花 266 B");
-  expect(trayTitleRuns(facts)[0].color).toBe(TRAY_INK.bad);
+/// An overhead is a bad red percentage and an empty bar, never a negative bar.
+test("an overhead never fills the bar backwards", () => {
+  const model = trayBitmapModel(runningFacts({ upRaw: 72, upWire: 338 }));
+  expect(model.rows[0].share).toBeLessThan(0);
+  expect(model.rows[0].percentText).toBe("00");
+  expect(model.rows[0].fraction).toBe(0);
 });
 
-/// The rate run appears only while bytes move, and only as a second run.
-///
-/// `↑ 0 B/s` forever would be noise; the one moment the slope matters is the
-/// moment it is non-zero. The rate is its own run so the saving keeps its
-/// green while the rate stays neutral — the menu bar cannot colour half a
-/// string.
-test("the live rate is a second run, and only while it is non-zero", () => {
-  const facts = runningFacts({ upPerSecond: 2457.6 });
-  const runs = trayTitleRuns(facts);
-  expect(runs).toHaveLength(2);
-  expect(runs[0].text).toBe("省 85.8%");
-  expect(runs[1].text).toBe(" · ↑2.4 KB/s");
-  // The rate's colour is the idle grey: it is a reading, not a judgement.
-  expect(runs[1].color).toBe(TRAY_INK.idle);
+/// The live rate text is fixed-width, two decimals, kb/mb.
+test("the tray rate text keeps a fixed numeric field and unit", () => {
+  expect(formatTrayRate(null, "↑")).toBe("↑ 00.00kb");
+  expect(formatTrayRate(0, "↓")).toBe("↓ 00.00kb");
+  expect(formatTrayRate(2457.6, "↑")).toBe("↑ 02.40kb");
+  expect(formatTrayRate(1024 * 1024, "↓")).toBe("↓ 01.00mb");
+  expect(formatTrayRate(1024 * 1024 * 9.5, "↓")).toBe("↓ 09.50mb");
+  expect(formatTrayRate(1024 * 1024 * 1000, "↑")).toBe("↑ 99.99mb");
+  const facts = runningFacts({ upPerSecond: 2457.6, downPerSecond: 4_000 });
+  expect(trayBitmapModel(facts).rows[0].rateText).toBe("↑ 02.40kb");
+  expect(trayBitmapModel(facts).rows[1].rateText).toBe("↓ 03.91kb");
+});
 
-  // No baseline, or a slope of zero: the title is the saving alone.
-  expect(trayTitleRuns(runningFacts({ upPerSecond: null }))).toHaveLength(1);
-  expect(trayTitleRuns(runningFacts({ upPerSecond: 0 }))).toHaveLength(1);
+/// The refresh choice stored by the settings row maps back to milliseconds;
+/// an unknown or missing value falls back to the default.
+test("the tray refresh choice maps stored values back to milliseconds", () => {
+  expect(parseTrayRefreshMs("5000")).toBe(5000);
+  expect(parseTrayRefreshMs("10000")).toBe(10000);
+  expect(parseTrayRefreshMs(null)).toBe(1000);
+  expect(parseTrayRefreshMs("bogus")).toBe(1000);
 });
 
 /// The ink clears 3.4:1 on a light menu bar and on a dark one.
 ///
 /// This pins the arithmetic the constants were chosen by, so an edit that
-/// "just picks a nicer green" fails here instead of shipping text that
+/// "just picks a nicer green" fails here instead of shipping bitmap text that
 /// disappears into one of the two bars a Mac can have.
 test("the ink clears 3.4:1 on a light menu bar and on a dark one", () => {
   // 3.48 is the best any hue manages on both at once; see `TRAY_INK`. 4.5 is
-  // unreachable here, which is why the title also spells the state out in
-  // words instead of colouring alone.
+  // unreachable here, which is why the bitmap draws a dark halo behind every
+  // label instead of relying on colour alone.
   const lightBar = "#ededed";
   const darkBar = "#2b2b2b";
 
@@ -2217,11 +2292,11 @@ test("a stopped menu offers 启动, and 开机启动 mirrors the system", () => 
 /// The tray and the panel describe **one** run, not two.
 ///
 /// The menu bar's share is the same arithmetic the volume card's summary
-/// prints, over the same counters: a title that disagreed with the panel
+/// prints, over the same counters: a bitmap that disagreed with the panel
 /// would be a second, false account of the same bytes. This reads the panel
 /// first (through the native `push` fake), then the facts the tray would get
 /// for the same state.
-test("the tray title and the panel agree about the run's saving", async () => {
+test("the tray bitmap and the panel agree about the run's saving", async () => {
   const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
@@ -2232,9 +2307,10 @@ test("the tray title and the panel agree about the run's saving", async () => {
   // The panel's retention line: 320,559 B in, 45,493 B on the wire.
   expect(screen).toContain("320,559 B");
 
-  // The tray's facts for that exact state.
+  // The tray's facts for that exact state: 85% of the upload and 42% of the
+  // download never entered the tunnel.
   const facts = runningFacts({ port: 18901, uptime: 114, upRaw: 320_559, upWire: 45_493 });
-  expect(trayTitleText(facts)).toBe("省 85.8%");
+  expect(trayBitmapText(facts)).toBe("85 ▍ ↑ 00.00kb\n42 ▍ ↓ 00.00kb");
   // 320,559 - 45,493 = 275,066 B, which is 269 KB at the panel's precision
   // (`formatBytes` rounds to whole KiB above 10 KiB).
   expect(savingsHeadline({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("省下 269 KB");
@@ -2936,10 +3012,24 @@ test("general settings shows only controls", async () => {
   expect(screen).toContain("保留期");
   expect(screen).toContain("MiB");
   expect(screen).toContain("显示区间");
+  expect(screen).toContain("托盘刷新");
   expect(screen).not.toContain("日志保留");
   expect(screen).not.toContain("Go 版把带时间戳");
   expect(screen).not.toContain("内核 64");
   expect(screen).not.toContain("应用行为");
+});
+
+/// The tray refresh setting is persisted and restored: a stored value is
+/// applied on launch, and changing the choice writes the new interval.
+test("the tray refresh setting persists through storage", async () => {
+  const app = await openApp({ storage: { "reply9842.trayRefresh": "5000" } });
+  await app.wait(100);
+  await app.press("设置");
+  await openSettingsTab(app, "general");
+  await app.press("id:choice-tray-refresh");
+  await app.press("role:option[10 秒]");
+  await app.waitUntil(() => app.storage()["reply9842.trayRefresh"] === "10000");
+  expect(app.storage()["reply9842.trayRefresh"]).toBe("10000");
 });
 
 /// Editing 保留期 or 监听地址 makes the apply button say it is needed.
@@ -3467,7 +3557,10 @@ test("the window renders the glass shell's floating canvas", async () => {
   expect(app.shows("id:sg-shell-chrome")).toBe(true);
   expect(app.shows("id:sg-shell-canvas")).toBe(true);
   expect(app.shows("id:sg-shell-content")).toBe(false);
-  expect(app.shows("id:sg-shell-scroll")).toBe(true);
+  // Fill mode owns the content height instead of wrapping pages in the
+  // shell's outer padded scroll.
+  expect(app.shows("id:sg-shell-scroll")).toBe(false);
+  expect(app.shows("id:sg-shell-fill")).toBe(true);
 
   const shell = app.layout("id:sg-shell");
   const canvas = app.layout("id:sg-shell-canvas");

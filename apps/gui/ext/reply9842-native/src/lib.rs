@@ -43,6 +43,8 @@ use r9842_client::{
     RouteSnapshot, Toggle,
 };
 
+mod tray_native;
+
 /// Deadline for the one-shot probe's dial (DNS, TCP, TLS and `HELLO`).
 ///
 /// The CLI's own startup probe uses ten seconds (`r9842-cli`'s
@@ -67,6 +69,7 @@ const PROTOCOL_LABEL: &str = "reply9842/3";
 #[native_module("reply9842-native")]
 fn native(registry: &mut Registry) {
     registry.class::<Listener>();
+    registry.module::<tray_native::TrayNative>();
     // Headless runs (`nsh test`) only: the driver installs this fake before
     // the app starts, and a test feeds it synthetic kernel events
     // (`app.fake("reply9842-native/accumulator", "complete", [...])`). Apps

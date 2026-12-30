@@ -20,6 +20,32 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io
 # workspace; here it is built as an ordinary path dependency.
 r9842-client = { path = "../../../../crates/r9842-client" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSImage",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSGeometry",
+    "NSKeyValueCoding",
+    "NSObject",
+    "NSPointerArray",
+    "NSString",
+] }
+dispatch2 = "0.3.1"
+
 [dev-dependencies]
 # The probe tests dial a real wire-v3 peer. The test server crate is the
 # repository's own (the same one the client's integration tests use), so the

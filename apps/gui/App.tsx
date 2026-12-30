@@ -12,6 +12,8 @@ import {
   token,
   View,
   windowSize,
+  untracked,
+  OffscreenCanvas,
   Canvas,
 } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
@@ -19,7 +21,7 @@ import { Application, Tray, Window, isAvailable } from "nsh/desktop";
 import { host as nshHost } from "nsh";
 import { Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
-import { Listener } from "reply9842-native";
+import { Listener, TrayNative } from "reply9842-native";
 import {
   AppShell,
   Button as GlassButton,
@@ -33,7 +35,16 @@ import {
   type ShellItem,
 } from "./solid-glass";
 import trayIcon from "./assets/tray.svg";
-import { trayMenu, trayTitleRuns, trayTooltip, type TrayFacts } from "./tray";
+import {
+  drawTrayBitmap,
+  parseTrayRefreshMs,
+  trayBitmapModel,
+  trayMenu,
+  trayTooltip,
+  TRAY_REFRESH_DEFAULT_MS,
+  TRAY_REFRESH_OPTIONS,
+  type TrayFacts,
+} from "./tray";
 import {
   DEFAULT_UPDATE_SETTINGS,
   UPDATE_SETTINGS_KEY,
@@ -78,6 +89,7 @@ import {
   latencyReadings,
   overheadBytes,
   activeRouteLine,
+  pairCompactText,
   pairText,
   probeLine,
   probeNoteFullText,
@@ -317,6 +329,12 @@ const chartWindow = signal<string>("1h");
 /// app in the same store cannot collide.
 const CHART_WINDOW_KEY = "reply9842.chartWindow";
 
+/// The self-drawn tray bitmap's repaint interval. The bridge itself is still
+/// read once a second for the panel; this signal only controls how often the
+/// bitmap and menu are rebuilt from that latest state.
+const trayRefresh = signal(TRAY_REFRESH_DEFAULT_MS);
+const TRAY_REFRESH_KEY = "reply9842.trayRefresh";
+
 /// The span `chartWindow()` names, in milliseconds. Every chart caller reads
 /// this once and passes it down, so the bars, their slots, their axis and
 /// their sentences are cut on one number.
@@ -435,6 +453,10 @@ const runUpWire = signal(0);
 /// panel's `sampleStats` does exactly this, and a rate is only honest as a
 /// slope of cumulative bytes — never as an average over a bounded record ring.
 const runDownWire = signal(0);
+/// Cumulative plaintext response bytes, the other side of the tray's
+/// download saving share. `downWire` alone can show a rate but not whether
+/// the downlink saved bytes against the plaintext.
+const runDownRaw = signal(0);
 /// The previous sample of those two counters, and when it was taken.
 /// Module scope like the counters: a baseline is app state, not a row's.
 let rateBaseUp = 0;
@@ -509,6 +531,8 @@ function refresh(): void {
   if (runUpWire() !== nextWire) runUpWire.set(nextWire);
   const nextDownWire = listener.downWire;
   if (runDownWire() !== nextDownWire) runDownWire.set(nextDownWire);
+  const nextDownRaw = listener.downRaw;
+  if (runDownRaw() !== nextDownRaw) runDownRaw.set(nextDownRaw);
 
   // The footer's live rate: two cumulative counters differenced across the
   // interval since the previous refresh. The baseline is replaced every time
@@ -577,6 +601,13 @@ refresh();
 void Storage.getItem(CHART_WINDOW_KEY).then(
   (value) => {
     if (value !== null) chartWindow.set(value);
+  },
+  () => {},
+);
+
+void Storage.getItem(TRAY_REFRESH_KEY).then(
+  (value) => {
+    trayRefresh.set(parseTrayRefreshMs(value));
   },
   () => {},
 );
@@ -1897,6 +1928,22 @@ function Footer(props: { bare?: boolean }) {
     </View>
   );
 }
+// The request-stream columns are one layout table, shared by the header and
+// every row so flex distribution and gaps give both the same cell boundaries.
+// Each column has a flex weight and a min width: a wide window spreads the
+// columns, a narrow one keeps the minimum and lets the horizontal Scroll above
+// carry the extra width without crushing any cell.
+const REQUEST_COLUMNS = {
+  time: { flex: "0 0 auto", minWidth: 62 },
+  route: { flex: "1 1 0", minWidth: 92 },
+  path: { flex: "1.6 1 0", minWidth: 140 },
+  pair: { flex: "1.2 1 0", minWidth: 110 },
+  verdict: { flex: "0.7 1 0", minWidth: 62 },
+  ms: { flex: "0.7 1 0", minWidth: 62 },
+  encoding: { flex: "0 0 auto", minWidth: 80 },
+  response: { flex: "0.5 1 0", minWidth: 44 },
+} as const;
+
 
 // ---------------------------------------------------------------------------
 // ③ 最近请求流 — the evidence
@@ -1949,12 +1996,12 @@ function RequestRow(props: { record: RecordView }) {
         : token("muted-foreground");
   return (
     <View class="flex-row items-center" style={{ gap: 8, paddingVertical: 5 }}>
-      <View style={{ width: 6 }}>
+      <View style={{ width: 6, flexShrink: 0 }}>
         <Dot tone={tone} size={6} />
       </View>
       <Text
         class="text-muted-foreground"
-        style={{ width: 62, fontSize: 10.5, fontVariant: ["tabular-nums"] }}
+        style={{ ...REQUEST_COLUMNS.time, fontSize: 10.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
       >
         {clockOf(record.timeMs)}
       </Text>
@@ -1962,7 +2009,7 @@ function RequestRow(props: { record: RecordView }) {
         testID={`record-route-${record.requestId}`}
         class="text-foreground"
         style={{
-          width: 92,
+          ...REQUEST_COLUMNS.route,
           fontSize: 10.5,
           numberOfLines: 1,
         }}
@@ -1973,7 +2020,7 @@ function RequestRow(props: { record: RecordView }) {
       <Text
         class="text-foreground"
         style={{
-          width: 118,
+          ...REQUEST_COLUMNS.path,
           fontSize: 11.5,
           fontVariant: ["tabular-nums"],
           numberOfLines: 1,
@@ -1984,17 +2031,20 @@ function RequestRow(props: { record: RecordView }) {
       </Text>
       <Text
         class="text-foreground"
-        style={{ width: 150, fontSize: 11.5, fontVariant: ["tabular-nums"] }}
+        style={{ ...REQUEST_COLUMNS.pair, fontSize: 11.5, fontVariant: ["tabular-nums"], numberOfLines: 1 }}
       >
-        {record.upRaw > 0 || record.upWire > 0 ? pairText(record.upRaw, record.upWire) : "—"}
+        {record.upRaw > 0 || record.upWire > 0
+          ? pairCompactText(record.upRaw, record.upWire)
+          : "—"}
       </Text>
       <Text
         style={{
-          width: 62,
+          ...REQUEST_COLUMNS.verdict,
           fontSize: 11.5,
           fontWeight: 600,
           textAlign: "right",
           fontVariant: ["tabular-nums"],
+          numberOfLines: 1,
           color: verdictColor,
         }}
       >
@@ -2004,7 +2054,7 @@ function RequestRow(props: { record: RecordView }) {
         testID={`record-error-${record.requestId}`}
         class="text-muted-foreground"
         style={{
-          width: 56,
+          ...REQUEST_COLUMNS.ms,
           fontSize: 10.5,
           textAlign: "right",
           fontVariant: ["tabular-nums"],
@@ -2029,15 +2079,22 @@ function RequestRow(props: { record: RecordView }) {
       >
         {record.ok ? formatMs(record.msTotal) : shortError(record.err) || "失败"}
       </Text>
-      <EncodingBadge encoding={record.requestEncoding} />
+      {/* Keep the cell present even when the badge is narrow: header and row
+          must have the same children in the same flex table or their columns
+          drift apart. */}
+      <View style={{ ...REQUEST_COLUMNS.encoding, alignItems: "flex-start" }}>
+        <EncodingBadge encoding={record.requestEncoding} />
+      </View>
       {/* The response encoding is a second fact, shown only when it is not
           identity: a column of `identity` would be noise, and this screen is
-          about the upload. */}
-      {record.responseEncoding && record.responseEncoding !== "identity" ? (
-        <Text class="text-muted-foreground" style={{ fontSize: 10 }}>
-          ↓{record.responseEncoding}
-        </Text>
-      ) : null}
+          about the upload. The cell itself stays for alignment. */}
+      <View style={REQUEST_COLUMNS.response}>
+        {record.responseEncoding && record.responseEncoding !== "identity" ? (
+          <Text class="text-muted-foreground" style={{ fontSize: 10, numberOfLines: 1 }}>
+            ↓{record.responseEncoding}
+          </Text>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -2058,64 +2115,86 @@ function RequestRow(props: { record: RecordView }) {
 /// Scrolls inside itself (`Scroll` with a max height) so a 50-row ring does
 /// not push the diagnostics below it out of the pane.
 function StreamTable(props: { fill?: boolean } = {}) {
+  // Their minimum width is what keeps the columns readable on a narrow
+  // window; above it every column flexes so a wide window spreads the table
+  // instead of pinning every cell to a fixed width. One horizontal scroll
+  // wraps the header and the rows together, so both share the same scroll
+  // offset; the body scrolls vertically inside it and fills the remaining
+  // height (`contentMode="fill"` gives this page a bounded height).
+  const rowMinWidth = 6 + 62 + 92 + 140 + 110 + 62 + 62 + 80 + 44 + 9 * 8;
+  const columns = REQUEST_COLUMNS;
   return (
     <View
       testID="stream-table"
       style={props.fill ? { flex: 1, minHeight: 0, gap: 2 } : undefined}
     >
-      {/* Column names, once, so the row shape is readable without guessing. */}
-      <View class="flex-row items-center" style={{ gap: 8, paddingBottom: 5 }}>
-        <View style={{ width: 6 }} />
-        <Text class="text-muted-foreground" style={{ width: 62, fontSize: 10 }}>
-          时间
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 92, fontSize: 10 }}>
-          线路
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 118, fontSize: 10 }}>
-          路径
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 150, fontSize: 10 }}>
-          原始 → 线上
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 62, fontSize: 10, textAlign: "right" }}>
-          变化
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 56, fontSize: 10, textAlign: "right" }}>
-          耗时
-        </Text>
-        <Text class="text-muted-foreground" style={{ width: 44, fontSize: 10 }}>
-          编码
-        </Text>
-      </View>
-      <Divider />
-
-      {records().length === 0 ? (
-        <View style={{ paddingVertical: 18, gap: 4 }}>
-          <Text class="text-muted-foreground" style={{ fontSize: 12.5 }}>
-            还没有请求经过隧道
-          </Text>
-        </View>
-      ) : (
-        <Scroll
-          style={props.fill ? { flex: 1, minHeight: 0, marginTop: 2 } : { maxHeight: 320, marginTop: 2 }}
-          contentStyle={{ gap: 0 }}
+      <Scroll
+        horizontal
+        testID="stream-table-scroll-x"
+        style={{ width: "100%", flex: props.fill ? 1 : undefined, minHeight: props.fill ? 0 : undefined }}
+        contentStyle={{ width: "100%", minWidth: rowMinWidth, height: "100%", minHeight: 0 }}
+      >
+        <View
+          testID="stream-table-content"
+          style={{ flex: 1, width: "100%", minWidth: rowMinWidth, minHeight: 0, flexDirection: "column", gap: 2 }}
         >
-          {records().map((record, index) => (
-            <View
-              style={{
-                borderBottomWidth: index === records().length - 1 ? 0 : 1,
-                borderBottomColor: token("border"),
-              }}
-            >
-              {/* The record is passed by value: a row's numbers are read once,
-                  where the row is built, and every field is in it already. */}
-              <RequestRow record={record} />
-            </View>
-          ))}
-        </Scroll>
-      )}
+          {/* Column names, once, so the row shape is readable without guessing. */}
+          <View class="flex-row items-center" style={{ gap: 8, paddingBottom: 5 }}>
+            <View style={{ width: 6, flexShrink: 0 }} />
+            <Text class="text-muted-foreground" style={{ ...columns.time, fontSize: 10, numberOfLines: 1 }}>
+              时间
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.route, fontSize: 10, numberOfLines: 1 }}>
+              线路
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.path, fontSize: 10, numberOfLines: 1 }}>
+              路径
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.pair, fontSize: 10, numberOfLines: 1 }}>
+              原始 → 线上
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.verdict, fontSize: 10, textAlign: "right", numberOfLines: 1 }}>
+              变化
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.ms, fontSize: 10, textAlign: "right", numberOfLines: 1 }}>
+              耗时
+            </Text>
+            <Text class="text-muted-foreground" style={{ ...columns.encoding, fontSize: 10, numberOfLines: 1 }}>
+              编码
+            </Text>
+            <View style={{ ...columns.response }} />
+          </View>
+          <Divider />
 
+          {records().length === 0 ? (
+            <View style={{ paddingVertical: 18, gap: 4 }}>
+              <Text class="text-muted-foreground" style={{ fontSize: 12.5 }}>
+                还没有请求经过隧道
+              </Text>
+            </View>
+          ) : (
+            <Scroll
+              testID="stream-table-scroll-y"
+              style={props.fill ? { flex: 1, minHeight: 0 } : { maxHeight: 320 }}
+              contentStyle={{ gap: 0 }}
+            >
+              {records().map((record, index) => (
+                <View
+                  testID={`stream-row-${record.requestId}`}
+                  style={{
+                    borderBottomWidth: index === records().length - 1 ? 0 : 1,
+                    borderBottomColor: token("border"),
+                  }}
+                >
+                  {/* The record is passed by value: a row's numbers are read once,
+                      where the row is built, and every field is in it already. */}
+                  <RequestRow record={record} />
+                </View>
+              ))}
+            </Scroll>
+          )}
+        </View>
+      </Scroll>
     </View>
   );
 }
@@ -3062,7 +3141,7 @@ function RequestsPage() {
       testID="requests-page"
       style={{
         flex: 1,
-        minHeight: Math.max(520, windowSize().height - 170),
+        minHeight: 0,
         paddingHorizontal: 16,
         paddingTop: 16,
         paddingBottom: 16,
@@ -3432,6 +3511,22 @@ function SettingsPane(props: {
               }}
             />
           </SettingRow>
+          <Divider style={{ marginVertical: 8 }} />
+          <SettingRow label="托盘刷新">
+            <Choice
+              testID="choice-tray-refresh"
+              label="托盘刷新"
+              value={() => String(trayRefresh())}
+              items={TRAY_REFRESH_OPTIONS.map((option) => ({
+                value: option.value,
+                title: option.title,
+              }))}
+              onChange={(value) => {
+                trayRefresh.set(parseTrayRefreshMs(value));
+                void Storage.setItem(TRAY_REFRESH_KEY, value).catch(() => {});
+              }}
+            />
+          </SettingRow>
         </If>
 
         <If when={id === "update"}>
@@ -3534,7 +3629,11 @@ function SettingsPane(props: {
   );
 
   return (
-    <View testID="settings-page" style={{ paddingHorizontal: 16, paddingBottom: 16, gap: 10 }}>
+    <Scroll
+      testID="settings-page"
+      style={{ flex: 1, minHeight: 0 }}
+      contentStyle={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: 16, gap: 10 }}
+    >
       <View class="flex-row items-center" style={{ gap: 10, flexWrap: "wrap" }}>
         <Tabs
           testID="settings-tabs"
@@ -3587,7 +3686,7 @@ function SettingsPane(props: {
           onPress={() => discardAndClose()}
         />
       </View>
-    </View>
+    </Scroll>
   );
 }
 
@@ -3865,13 +3964,7 @@ function Panel() {
       testID="panel"
       style={{
         flex: 1,
-        // `AppShell` scrolls its content, so this column has no bounded
-        // height to flex into: without a floor the two chart cards collapse to
-        // their content and leave the lower half of the window empty. The
-        // floor is the window minus the chrome the shell draws (44 title bar
-        // + 32 status bar + the content padding), so the cards fill a normal
-        // window and the page scrolls only when it is genuinely short.
-        minHeight: Math.max(520, windowSize().height - 170),
+        minHeight: 0,
         paddingHorizontal: 16,
         paddingTop: 16,
         paddingBottom: 14,
@@ -3916,6 +4009,49 @@ function Panel() {
 /// 设置       分组表单（连接 / 通用 / 更新）
 /// footer     运行态 · 传输 · 实时带宽 …… 请求数 · 版本号
 /// ```
+/// The last self-drawn tray image URL. Kept at module scope so a new bitmap
+/// only replaces the old one after its PNG is ready; a failed conversion
+/// leaves the previous image in place rather than blanking the menu bar.
+let trayBitmapUrl: string | null = null;
+let trayBitmapSeq = 0;
+
+/// Redraws and publishes the tray. A synchronous `Tray.set` keeps the menu
+/// and click handler current even while the new PNG is encoding; the PNG
+/// lands as the icon as soon as `convertToBlob` resolves.
+async function setTrayBitmap(
+  facts: TrayFacts,
+  handlers: Parameters<typeof trayMenu>[1],
+): Promise<void> {
+  const menu = trayMenu(facts, handlers);
+  const tooltip = trayTooltip(facts);
+  Tray.set({
+    icon: trayBitmapUrl ?? trayIcon,
+    tooltip,
+    menu,
+    onClick: handlers.open,
+  });
+
+  const seq = ++trayBitmapSeq;
+  const model = trayBitmapModel(facts);
+  try {
+    const canvas = new OffscreenCanvas(model.width, model.height);
+    const context = canvas.getContext("2d");
+    drawTrayBitmap(context, model);
+    const blob = await canvas.convertToBlob({ type: "image/png", scale: 2 });
+    if (seq !== trayBitmapSeq) return;
+    const png = new Uint8Array(await blob.arrayBuffer());
+    const url = URL.createObjectURL(blob);
+    const previous = trayBitmapUrl;
+    trayBitmapUrl = url;
+    if (previous !== null) URL.revokeObjectURL(previous);
+    Tray.set({ icon: url, tooltip, menu, onClick: handlers.open });
+    TrayNative.applyBitmap(model.width, model.height, png);
+  } catch {
+    // Headless test runs and non-desktop hosts cannot render an offscreen
+    // canvas. The panel still works; there is simply no tray bitmap to show.
+  }
+}
+
 function App() {
   const tab = signal<ShellPage>("panel");
   // The settings tab edits one route, so selection lives here: the route rows
@@ -3935,6 +4071,15 @@ function App() {
       refresh();
       updated.set(Date.now());
     }, 1000);
+    return () => clearInterval(timer);
+  });
+  // The tray repaint clock. It is separate from the panel's one-second poll
+  // so the settings' 托盘刷新 interval really controls the menu bar bitmap
+  // without changing how often the window's own facts update.
+  const trayTick = signal(Date.now());
+  effect(() => {
+    const period = trayRefresh();
+    const timer = setInterval(() => trayTick.set(Date.now()), period);
     return () => clearInterval(timer);
   });
   // One background update check per launch when the pref is on; the updater
@@ -3987,6 +4132,7 @@ function App() {
     else listener.start();
     refresh();
     updated.set(Date.now());
+    trayTick.set(Date.now());
   }
 
   // Whether the system opens the app at login, as the system last said. Read
@@ -4038,51 +4184,50 @@ function App() {
     Application.setQuitMode("explicit");
   });
 
-  // The tray itself. An `effect` is what makes the title follow the data:
-  // the API reads the signals this callback reads, so a new `port()`, `upRaw()`
-  // or `running()` re-runs it and re-sets the tray — no timer of our own.
+  // The tray itself. An `effect` is what makes the tray follow the data:
+  // `trayTick()` is the only tracked read, so the bitmap and menu repaint at
+  // the configured 托盘刷新 interval while the panel keeps its own clock.
   //
-  // The reads below are inline for the same reason the panel's are: a
-  // `const facts = ...` built once would freeze at the first frame.
+  // The menu bar's two-row image is self-drawn with `OffscreenCanvas` and
+  // handed to `Tray.set` as a PNG blob. The macOS helper restores the fixed
+  // 88 × 22 status item frame after NSH's 18 pt icon loader has run.
   effect(() => {
     if (!isAvailable) return;
+    trayTick();
 
-    const facts: TrayFacts = {
+    const facts: TrayFacts = untracked(() => ({
       running: running(),
       failed: !running() && lastError() !== "",
       port: port(),
       uptime: uptime(),
       upRaw: runUpRaw(),
       upWire: runUpWire(),
+      downRaw: runDownRaw(),
+      downWire: runDownWire(),
       upPerSecond: upRate(),
+      downPerSecond: downRate(),
       records: records(),
       launchAtLogin: launchAtLogin(),
+    }));
+
+    const handlers = {
+      open: openPanel,
+      toggle: toggleKernel,
+      setLaunchAtLogin: (enabled: boolean) => {
+        // Optimistic, then re-read: the checkbox follows the write at once
+        // (no second of a stale mark), and the system's answer replaces it
+        // as soon as it comes — including when the write was refused
+        // (`ERR_ACCESS_DENIED`, a login item the user must approve).
+        const reread = (): void => {
+          void Application.launchAtLogin().then(launchAtLogin.set, () => {});
+        };
+        launchAtLogin.set(enabled);
+        void Application.setLaunchAtLogin(enabled).then(reread, reread);
+      },
+      quit: () => Application.quit(),
     };
 
-    Tray.set({
-      icon: trayIcon,
-      tooltip: trayTooltip(facts),
-      title: trayTitleRuns(facts),
-      menu: trayMenu(facts, {
-        open: openPanel,
-        toggle: toggleKernel,
-        setLaunchAtLogin: (enabled) => {
-          // Optimistic, then re-read: the checkbox follows the write at once
-          // (no second of a stale mark), and the system's answer replaces it
-          // as soon as it comes — including when the write was refused
-          // (`ERR_ACCESS_DENIED`, a login item the user must approve).
-          const reread = (): void => {
-            void Application.launchAtLogin().then(launchAtLogin.set, () => {});
-          };
-          launchAtLogin.set(enabled);
-          void Application.setLaunchAtLogin(enabled).then(reread, reread);
-        },
-        quit: () => Application.quit(),
-      }),
-      // Left click opens the window: the macOS habit, and the one that makes
-      // the icon useful without a second gesture.
-      onClick: openPanel,
-    });
+    void setTrayBitmap(facts, handlers);
   });
 
   // The OS asking the app to show itself: a Dock or Finder click, or a later
@@ -4136,6 +4281,7 @@ function App() {
             is the footer's facts. */}
         <AppShell
           floatingCanvas
+          contentMode="fill"
           windowBackdrop={platform.os === "windows" ? "window" : undefined}
           items={SHELL_ITEMS}
           activeId={tab()}
