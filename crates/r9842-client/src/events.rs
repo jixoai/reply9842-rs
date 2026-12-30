@@ -147,6 +147,15 @@ pub struct Record {
     pub ms_total: u64,
     /// Time spent encoding the request body.
     pub ms_encode: u64,
+    /// Time to open the route connection (DNS/TCP/TLS/HTTP for HTTPS service;
+    /// pool wait + dial for tunnel routes when no pooled session was reused).
+    pub ms_connect: u64,
+    /// Time spent writing the encoded request to the route (uplink phase).
+    pub ms_send: u64,
+    /// Time from the request write finishing to the response head.
+    pub ms_head_wait: u64,
+    /// Time from the response head to the response end (downlink phase).
+    pub ms_download: u64,
     /// Time from request start to response head.
     pub ms_wire: u64,
     /// Time spent decoding response chunks (0 with identity encoding).

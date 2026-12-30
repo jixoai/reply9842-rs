@@ -7,10 +7,11 @@
 ## What Changes
 
 - 将 `RoutePolicy` 改为统一完成时间最小化模型：所有可用线路（direct/proxy/relay/service）使用同一公式竞价，不再按类型设置主/备或兜底层级。每条线路按实际字节域计费（隧道压缩字节 vs service 明文字节），按 `cost = penalty * (overhead + (inflight + bytes) / bandwidth)` 选择 `argmin`。
-- 每个 `pick` 为其所选线路预留请求字节（返回 `reservation_id`），成功、失败、取消或重试路径以精确 token 释放；在途积压 `L_r` 使饱和线路边际完成时间升高，后续请求自然溢出到另一线路（reason `completion-time-spillover`）。
-- 成功样本按 5 分钟滑动窗口（`BANDWIDTH_WINDOW`）与 `MAX_SAMPLES` 上限裁剪并重新拟合；过期带宽不再压低当前饱和线路的代价。
-- 保留失败冷却、时间衰减惩罚、探索探测、`excluded` 重试保护与可解释 `reason`，但 reason 改为 `min-completion-time` / `completion-time-spillover` / `completion-time-after-downweight` / `explore-unproven` / `failed-cooldown-fallback`。
-- 更新规格、文档与测试：延迟+压缩使隧道优先、service 预测更优时被选中、积压触发溢出、5 分钟窗口过期，以及真实客户端到 service 的溢出集成测试。
+- 把线路观察拆成连接建立、请求发送、等待响应头、下载四阶段（`Record` 增加 `ms_connect/ms_send/ms_head_wait/ms_download`，`ResponseReader` 暴露写帧与 waiting-head 时间，`ServiceExchange` 暴露 connect/send 时间）；带宽拟合并只使用真实 payload 传输阶段，小响应单独进入延迟窗口，避免冷连接、上游思考或上传阶段污染带宽估计。
+- 稳健拟合：5 分钟窗口 + 最多 24 条样本，60 秒半衰期 recency 权重；仅当样本尺寸 CV ≥ 15% 且线性回归解释 ≥ 25% 方差时用加权最小二乘，否则退化为加权中位数吞吐（service 用下载字节，隧道用上下行 wire 字节）；用吞吐离散度、样本稀疏度和样本过期（>60s）形成 `(1 + uncertainty)` 惩罚，避免单点离群、旧数据或先验值误导选路。
+- 并发上限：每条线路最多 32 个并发（对齐 tunnel pool 的 max-conns），达到上限后把估计槽位等待计入边际完成时间，溢出逻辑可提前分流而不是等到 pool wait 超时；同时保留精确 `reservation_id` 令牌并在成功/失败/取消/重试路径释放。
+- 在途积压 `L_r` 使饱和线路边际完成时间升高，后续请求自然溢出到另一线路（reason `completion-time-spillover`）；失败冷却、时间衰减惩罚、探索探测、`excluded` 重试保护与可解释 reason 保留。
+- 更新规格、文档与测试：延迟+压缩使隧道优先、service 预测更优时被选中、积压/并发上限触发溢出、连接时间不计入带宽、小响应延迟保留、离群点稳健、过期数据降权、5 分钟窗口过期，以及真实客户端到 service 的溢出集成测试。
 
 ## Non-goals
 

@@ -72,7 +72,7 @@ use crate::error::{
 use crate::events::{Event, EventSink, Record, unix_millis};
 use crate::idem::{IdemMaterial, derive};
 use crate::normalize::NormalizedRequest;
-use crate::route::RoutePolicy;
+use crate::route::{RouteObservation, RoutePolicy, SMALL_RESPONSE_BYTES};
 use crate::service;
 use crate::session::{DEFAULT_HEAD_TIMEOUT, RequestSpec, ResumeOutcome, ResumeSpec};
 use crate::tunnel::{Leased, RoutePool, is_transient_dial_error};
@@ -407,8 +407,7 @@ impl Engine {
                         self.policy.observe_success_reserved(
                             choice.index,
                             choice.reservation_id,
-                            record.up_wire.saturating_add(record.down_wire),
-                            attempt_started.elapsed(),
+                            route_observation(&record, attempt_started.elapsed(), true),
                         );
                         record.ms_total =
                             started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -467,6 +466,7 @@ impl Engine {
                 return self.fail(record, head, &body).await;
             };
 
+            let connect_started = Instant::now();
             let mut lease = match pool.take(&route, &self.config, DEFAULT_HEAD_TIMEOUT).await {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -503,6 +503,11 @@ impl Engine {
                 }
             };
             record.transport = lease.transport;
+            record.ms_connect = connect_started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
 
             // Route quality samples measure only this route attempt: not
             // delta preparation, not waiting for a pooled connection, and
@@ -530,11 +535,11 @@ impl Engine {
                     // route attempts: the request as a whole completed.
                     record.err = String::new();
                     record.err_hint = String::new();
+                    let elapsed = connect_started.elapsed().max(attempt_started.elapsed());
                     self.policy.observe_success_reserved(
                         choice.index,
                         choice.reservation_id,
-                        record.up_wire.saturating_add(record.down_wire),
-                        attempt_started.elapsed(),
+                        route_observation(&record, elapsed, false),
                     );
                     // Only a lease that itself finished this exchange at
                     // RESPONSE_END may go back to the pool. Never release a
@@ -686,8 +691,14 @@ impl Engine {
         let headers = service::response_headers(exchange.response().headers());
         record.status = status;
         record.response_encoding = "identity";
+        let connect_ms = duration_ms(exchange.connect_time());
+        let send_ms = duration_ms(exchange.send_time());
+        record.ms_connect = connect_ms;
+        record.ms_send = 0;
+        record.ms_upstream = connect_ms.saturating_add(send_ms);
+        record.ms_head_wait = send_ms;
         record.ms_wire = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        record.ms_upstream = record.ms_wire;
+        let body_started = Instant::now();
         self.sink.emit(Event::Headed {
             request_id,
             status,
@@ -739,6 +750,11 @@ impl Engine {
                     );
                 }
                 None => {
+                    record.ms_download = body_started
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
                     return Exchange::Completed { clean: true };
                 }
             }
@@ -810,6 +826,8 @@ impl Engine {
                 return Exchange::Failed(error, down_raw.load(Ordering::SeqCst));
             }
         };
+        record.ms_send = duration_ms(reader.request_write_time());
+        record.ms_head_wait = duration_ms(reader.head_wait_time());
         record.request_encoding = effective.name();
         // A service route attempt resets this field before forwarding because
         // it sends plaintext; if it fails and a tunnel route then succeeds,
@@ -858,6 +876,7 @@ impl Engine {
         }
 
         let decode_start = Instant::now();
+        let body_started = Instant::now();
         loop {
             // A downstream that disappears while the tunnel is silent must
             // still send CANCEL; waiting only on the tunnel would strand the
@@ -895,6 +914,11 @@ impl Engine {
                     record.down_wire = reader.down_wire();
                     record.up_wire = reader.up_wire();
                     record.ms_decode = decode_start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
+                    record.ms_download = body_started
                         .elapsed()
                         .as_millis()
                         .try_into()
@@ -1518,6 +1542,52 @@ impl DeltaPlan {
             }
         }
     }
+}
+
+/// Builds the route-quality observation from the final attempt record.
+///
+/// The bandwidth sample uses the measured payload-transfer phase:
+/// - tunnel routes: request-write time plus response-body download time, with
+///   bytes up+down (both halves are measured separately from the head wait);
+/// - HTTPS service: hyper exposes only request-to-response-head as one phase
+///   (`ms_head_wait`, which includes request upload and origin think time);
+///   for a service route the transfer phase is that phase plus download time,
+///   because a service request carries its full plaintext body and omitting
+///   upload would make a 2 MB upload look like a fast narrow-response line.
+///   For a small request/response pair the same phase is retained as fixed
+///   latency; for a large pair it is transfer time and connect remains
+///   excluded.
+///
+/// The latency component is only reported for small request/response pairs:
+/// for a large body the request-to-head time includes body upload and cannot
+/// be treated as fixed route latency.
+fn route_observation(record: &Record, elapsed: Duration, service: bool) -> RouteObservation {
+    let small = record.up_raw <= SMALL_RESPONSE_BYTES && record.down_raw <= SMALL_RESPONSE_BYTES;
+    let first_byte_ms = record.ms_head_wait;
+    let latency = if small && first_byte_ms > 0 {
+        Some(Duration::from_millis(first_byte_ms))
+    } else {
+        None
+    };
+    let bytes = record.up_wire.saturating_add(record.down_wire);
+    let transfer_ms = if service {
+        record.ms_head_wait.saturating_add(record.ms_download)
+    } else {
+        record.ms_send.saturating_add(record.ms_download)
+    };
+    let transfer = (transfer_ms > 0).then(|| Duration::from_millis(transfer_ms));
+    RouteObservation {
+        bytes,
+        elapsed,
+        connect: Duration::from_millis(record.ms_connect),
+        transfer,
+        latency,
+    }
+}
+
+/// Converts a Duration to saturating milliseconds for record fields.
+fn duration_ms(for_time: Duration) -> u64 {
+    u64::try_from(for_time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The wire encoding as the string this client records and displays.

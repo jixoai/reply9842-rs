@@ -2,6 +2,8 @@
 //!
 //! See the crate-level documentation for lifecycle and cancellation rules.
 
+use std::time::Instant;
+
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
@@ -244,12 +246,15 @@ where
             body: spec.body,
         };
         let frame = request.to_frame().map_err(SessionError::encode)?;
+        let write_started = Instant::now();
         self.write_frame(&frame).await?;
+        let write_time = write_started.elapsed();
         self.state = State::InFlight {
             request_id: spec.request_id,
         };
 
         let timeout_duration = self.head_timeout;
+        let head_started = Instant::now();
         let frame = match timeout(timeout_duration, self.read_frame_with_heartbeats()).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(err)) => return Err(self.fail_exchange(err)),
@@ -260,6 +265,7 @@ where
                 });
             }
         };
+        let head_wait_time = head_started.elapsed();
 
         match frame.frame_type {
             FrameType::ResponseHead => {
@@ -281,6 +287,8 @@ where
                     Some(head),
                     encoding,
                     0,
+                    write_time,
+                    head_wait_time,
                 ))
             }
             FrameType::DeltaMiss => {
@@ -413,7 +421,15 @@ where
                     headers: info.headers,
                     info_flags: info.flags,
                     upstream_error: info.upstream_error,
-                    reader: ResponseReader::new(self, spec.request_id, head, encoding, spec.from),
+                    reader: ResponseReader::new(
+                        self,
+                        spec.request_id,
+                        head,
+                        encoding,
+                        spec.from,
+                        Duration::ZERO,
+                        Duration::ZERO,
+                    ),
                 })
             }
             FrameType::DeltaMiss => {

@@ -551,6 +551,18 @@ where
         self.up_wire
     }
 
+    /// Time to encode and write the request frame on the tunnel.
+    #[must_use]
+    pub fn request_write_time(&self) -> Duration {
+        self.inner.request_write_time()
+    }
+
+    /// Time from the request write finishing to the response head.
+    #[must_use]
+    pub fn head_wait_time(&self) -> Duration {
+        self.inner.head_wait_time()
+    }
+
     /// Response payload bytes consumed so far.
     ///
     /// This is the sum of `RESPONSE_CHUNK` payload lengths: the compressed

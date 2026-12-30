@@ -4,6 +4,7 @@ use std::fmt;
 use std::io;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -62,6 +63,10 @@ pub struct ResponseReader<'a, S> {
     /// zstd stream when the head declared `Zstd`, the plaintext otherwise.
     /// Frame headers and the per-chunk `request_id` prefix are excluded.
     wire_payload: u64,
+    /// Time to encode and write the request frame (uplink phase).
+    write_time: Duration,
+    /// Time from the request write finishing to the response head.
+    head_wait_time: Duration,
     /// `RESPONSE_END` was received.
     finished: bool,
     /// `RESPONSE_END.body_written` awaiting the final plaintext check (zstd).
@@ -106,6 +111,8 @@ where
         head: Option<ResponseHead>,
         encoding: ResponseEncoding,
         written: u64,
+        write_time: Duration,
+        head_wait_time: Duration,
     ) -> Self {
         let headers = match head.as_ref() {
             Some(head) => head.headers.clone(),
@@ -119,6 +126,8 @@ where
             encoding,
             written,
             wire_payload: 0,
+            write_time,
+            head_wait_time,
             finished: false,
             declared_end: None,
             stream_complete: false,
@@ -136,6 +145,18 @@ where
     #[must_use]
     pub fn request_id(&self) -> u64 {
         self.request_id
+    }
+
+    /// Time to encode and write the request frame.
+    #[must_use]
+    pub fn request_write_time(&self) -> Duration {
+        self.write_time
+    }
+
+    /// Time from the request write finishing to the response head.
+    #[must_use]
+    pub fn head_wait_time(&self) -> Duration {
+        self.head_wait_time
     }
 
     /// Response head, waiting for it when a resumed stream has none yet.

@@ -50,6 +50,10 @@ pub struct ServiceExchange {
     /// The upstream response (status, headers, streaming body).
     response: Option<HttpResponse<Incoming>>,
     connection: Option<JoinHandle<()>>,
+    /// DNS + TCP + TLS + HTTP connect time.
+    connect_time: Duration,
+    /// Time from sending the request to receiving the response head.
+    send_time: Duration,
 }
 
 impl ServiceExchange {
@@ -64,6 +68,18 @@ impl ServiceExchange {
     /// returned body and is aborted when this exchange is dropped.
     pub fn take_response(&mut self) -> HttpResponse<Incoming> {
         self.response.take().expect("response taken once")
+    }
+
+    /// Time spent establishing the TCP, TLS and HTTP connection.
+    #[must_use]
+    pub fn connect_time(&self) -> Duration {
+        self.connect_time
+    }
+
+    /// Time from sending the request to receiving the response head.
+    #[must_use]
+    pub fn send_time(&self) -> Duration {
+        self.send_time
     }
 }
 
@@ -266,7 +282,10 @@ pub async fn send(
     let sni = route
         .sni()
         .map_err(|error| SessionError::Protocol(error.to_string()))?;
+    let connect_started = Instant::now();
     let (mut sender, task) = dial(route, cfg, &sni, &host, port).await?;
+    let connect_time = connect_started.elapsed();
+    let send_started = Instant::now();
     let response = match timeout(head_timeout, sender.send_request(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -280,9 +299,12 @@ pub async fn send(
             });
         }
     };
+    let send_time = send_started.elapsed();
     Ok(ServiceExchange {
         response: Some(response),
         connection: Some(task),
+        connect_time,
+        send_time,
     })
 }
 
