@@ -4009,15 +4009,13 @@ function Panel() {
 /// 设置       分组表单（连接 / 通用 / 更新）
 /// footer     运行态 · 传输 · 实时带宽 …… 请求数 · 版本号
 /// ```
-/// The last self-drawn tray image URL. Kept at module scope so a new bitmap
-/// only replaces the old one after its PNG is ready; a failed conversion
-/// leaves the previous image in place rather than blanking the menu bar.
-let trayBitmapUrl: string | null = null;
-let trayBitmapSeq = 0;
-
-/// Redraws and publishes the tray. A synchronous `Tray.set` keeps the menu
-/// and click handler current even while the new PNG is encoding; the PNG
-/// lands as the icon as soon as `convertToBlob` resolves.
+/// Redraws and publishes the tray.
+///
+/// `Tray.set` always receives the same SVG asset as its icon so NSH's loader
+/// does not re-fit a new image into its 18 pt square on every tick. The
+/// self-drawn PNG is installed directly by `TrayNative.applyBitmap`, which
+/// also marks the NSImage as a macOS template so AppKit tints the whole
+/// bitmap white or black to match the menu bar.
 async function setTrayBitmap(
   facts: TrayFacts,
   handlers: Parameters<typeof trayMenu>[1],
@@ -4025,26 +4023,19 @@ async function setTrayBitmap(
   const menu = trayMenu(facts, handlers);
   const tooltip = trayTooltip(facts);
   Tray.set({
-    icon: trayBitmapUrl ?? trayIcon,
+    icon: trayIcon,
     tooltip,
     menu,
     onClick: handlers.open,
   });
 
-  const seq = ++trayBitmapSeq;
   const model = trayBitmapModel(facts);
   try {
     const canvas = new OffscreenCanvas(model.width, model.height);
     const context = canvas.getContext("2d");
-    drawTrayBitmap(context, model);
+    drawTrayBitmap(context, model, trayIcon);
     const blob = await canvas.convertToBlob({ type: "image/png", scale: 2 });
-    if (seq !== trayBitmapSeq) return;
     const png = new Uint8Array(await blob.arrayBuffer());
-    const url = URL.createObjectURL(blob);
-    const previous = trayBitmapUrl;
-    trayBitmapUrl = url;
-    if (previous !== null) URL.revokeObjectURL(previous);
-    Tray.set({ icon: url, tooltip, menu, onClick: handlers.open });
     TrayNative.applyBitmap(model.width, model.height, png);
   } catch {
     // Headless test runs and non-desktop hosts cannot render an offscreen
@@ -4188,9 +4179,10 @@ function App() {
   // `trayTick()` is the only tracked read, so the bitmap and menu repaint at
   // the configured 托盘刷新 interval while the panel keeps its own clock.
   //
-  // The menu bar's two-row image is self-drawn with `OffscreenCanvas` and
-  // handed to `Tray.set` as a PNG blob. The macOS helper restores the fixed
-  // 88 × 22 status item frame after NSH's 18 pt icon loader has run.
+  // The menu bar's template image is self-drawn with `OffscreenCanvas` and
+  // installed by `TrayNative.applyBitmap`. The macOS helper marks it as a
+  // template (system-tinted white or black) and restores the fixed 112 × 22
+  // status item frame after NSH's 18 pt icon loader has run.
   effect(() => {
     if (!isAvailable) return;
     trayTick();

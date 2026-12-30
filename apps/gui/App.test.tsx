@@ -77,6 +77,7 @@ import {
 } from "./ledger";
 import {
   drawTrayBitmap,
+  formatTrayPercent,
   formatTrayRate,
   hourLine,
   parseTrayRefreshMs,
@@ -85,7 +86,10 @@ import {
   statusLine,
   TRAY_BITMAP_HEIGHT,
   TRAY_BITMAP_WIDTH,
-  TRAY_INK,
+  TRAY_LOGO_SIZE,
+  TRAY_LOGO_X,
+  TRAY_LOGO_Y,
+  TRAY_TEMPLATE_INK,
   trayBitmapModel,
   trayBitmapText,
   trayMenu,
@@ -2069,45 +2073,42 @@ test("sharePercent floors, so no saving is rounded up to 100%", () => {
   expect(sharePercent(0.30004)).toBe("30%");
 });
 
-/// The self-drawn tray bitmap has a fixed 88 × 22 frame and two rows.
-///
-/// Every state keeps the same geometry so the menu bar does not jump when a
-/// percentage or rate changes. Stopped or empty counters print `--` at zero
-/// fill and zero rates; a running pair prints the floored saving share and the
-/// clamped green bar fraction.
-test("the tray bitmap states both directions in a fixed two-row frame", () => {
+/// The self-drawn tray bitmap has a fixed 112 × 22 frame: the overall upload
+/// saving on the left, the 9842 logo in the middle, and the two fixed-width
+/// live rates on the right. Every state keeps the same geometry so the menu
+/// bar does not jump when a value changes.
+test("the tray bitmap states the saving, logo and rates in a fixed frame", () => {
   const model = trayBitmapModel(runningFacts());
   expect(model.width).toBe(TRAY_BITMAP_WIDTH);
   expect(model.height).toBe(TRAY_BITMAP_HEIGHT);
+  expect(model.percentText).toBe("85.8 %");
+  expect(model.logo).toEqual({ x: TRAY_LOGO_X, y: TRAY_LOGO_Y, size: TRAY_LOGO_SIZE });
   expect(model.rows.map((row) => row.direction)).toEqual(["up", "down"]);
-  expect(model.rows[0].percentText).toBe("85");
-  expect(model.rows[0].fraction).toBeCloseTo(0.858, 2);
-  expect(model.rows[1].percentText).toBe("42");
-  expect(model.rows[1].fraction).toBeCloseTo(0.42, 2);
   expect(model.rows[0].rateText).toBe("↑ 00.00kb");
   expect(model.rows[1].rateText).toBe("↓ 00.00kb");
-  expect(trayBitmapText(runningFacts())).toBe("85 ▍ ↑ 00.00kb\n42 ▍ ↓ 00.00kb");
+  expect(trayBitmapText(runningFacts())).toBe("85.8 % 9842\n↑ 00.00kb\n↓ 00.00kb");
 
-  // Nothing measured in a direction: `--`, an empty bar, no fabricated 0%.
+  // Nothing measured yet: a placeholder percentage, never a fabricated 0.0%.
   const empty = trayBitmapModel(
     runningFacts({ upRaw: 0, upWire: 0, downRaw: 0, downWire: 0, upPerSecond: null, downPerSecond: null }),
   );
-  expect(empty.rows[0].percentText).toBe("--");
-  expect(empty.rows[0].fraction).toBe(0);
-  expect(empty.rows[1].percentText).toBe("--");
-  expect(empty.rows[1].fraction).toBe(0);
+  expect(empty.percentText).toBe("-- %");
+  expect(empty.rows[0].rateText).toBe("↑ 00.00kb");
+  expect(empty.rows[1].rateText).toBe("↓ 00.00kb");
 
-  // Stopped: same frame, same placeholder rows.
-  const stopped = trayBitmapText(runningFacts({ running: false }));
-  expect(stopped).toBe("-- ▍ ↑ 00.00kb\n-- ▍ ↓ 00.00kb");
+  // Stopped: same frame, same placeholder values.
+  expect(trayBitmapText(runningFacts({ running: false }))).toBe(
+    "-- % 9842\n↑ 00.00kb\n↓ 00.00kb",
+  );
 });
 
-/// An overhead is a bad red percentage and an empty bar, never a negative bar.
-test("an overhead never fills the bar backwards", () => {
-  const model = trayBitmapModel(runningFacts({ upRaw: 72, upWire: 338 }));
-  expect(model.rows[0].share).toBeLessThan(0);
-  expect(model.rows[0].percentText).toBe("00");
-  expect(model.rows[0].fraction).toBe(0);
+/// The percentage is floored to one decimal and never negative.
+test("the tray percentage floors and clamps", () => {
+  expect(formatTrayPercent(10_000, 10)).toBe("99.9 %");
+  expect(formatTrayPercent(100, 50)).toBe("50.0 %");
+  expect(formatTrayPercent(0, 0)).toBe("-- %");
+  expect(formatTrayPercent(72, 338)).toBe("0.0 %");
+  expect(trayBitmapModel(runningFacts({ upRaw: 72, upWire: 338 })).percentText).toBe("0.0 %");
 });
 
 /// The live rate text is fixed-width, two decimals, kb/mb.
@@ -2132,35 +2133,34 @@ test("the tray refresh choice maps stored values back to milliseconds", () => {
   expect(parseTrayRefreshMs("bogus")).toBe(1000);
 });
 
-/// The ink clears 3.4:1 on a light menu bar and on a dark one.
-///
-/// This pins the arithmetic the constants were chosen by, so an edit that
-/// "just picks a nicer green" fails here instead of shipping bitmap text that
-/// disappears into one of the two bars a Mac can have.
-test("the ink clears 3.4:1 on a light menu bar and on a dark one", () => {
-  // 3.48 is the best any hue manages on both at once; see `TRAY_INK`. 4.5 is
-  // unreachable here, which is why the bitmap draws a dark halo behind every
-  // label instead of relying on colour alone.
-  const lightBar = "#ededed";
-  const darkBar = "#2b2b2b";
-
-  const luminance = (hex: string): number => {
-    const value = hex.replace("#", "");
-    const channel = (index: number): number => {
-      const raw = Number.parseInt(value.slice(index, index + 2), 16) / 255;
-      return raw <= 0.03928 ? raw / 12.92 : ((raw + 0.055) / 1.055) ** 2.4;
-    };
-    return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+/// The bitmap is drawn as pure black + alpha so macOS can treat it as a
+/// template image and paint it white on a dark menu bar or black on a light
+/// one. No manual halo, no fixed grey, and the 9842 logo is composited in.
+test("the tray bitmap is a template image with the 9842 logo", () => {
+  const fills: string[] = [];
+  const texts: { text: string; x: number; y: number }[] = [];
+  const images: unknown[][] = [];
+  let strokes = 0;
+  const ctx = {
+    fillStyle: "",
+    font: "",
+    textBaseline: "",
+    textAlign: "",
+    clearRect: () => {},
+    fillText: (text: string, x: number, y: number) => texts.push({ text, x, y }),
+    strokeText: () => { strokes += 1; },
+    drawImage: (...args: unknown[]) => images.push(args),
   };
-  const contrast = (a: string, b: string): number => {
-    const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
-    return (high + 0.05) / (low + 0.05);
-  };
-
-  for (const color of [TRAY_INK.good, TRAY_INK.bad, TRAY_INK.idle]) {
-    expect(contrast(color, lightBar)).toBeGreaterThan(3.4);
-    expect(contrast(color, darkBar)).toBeGreaterThan(3.4);
-  }
+  const model = trayBitmapModel(runningFacts({ upPerSecond: 2457.6, downPerSecond: 4_000 }));
+  const logo = { url: "asset:/assets/tray.svg", size: { width: 1024, height: 1024 } };
+  drawTrayBitmap(ctx as unknown as Parameters<typeof drawTrayBitmap>[0], model, logo);
+  expect(strokes).toBe(0);
+  expect(ctx.fillStyle).toBe(TRAY_TEMPLATE_INK);
+  expect(TRAY_TEMPLATE_INK).toBe("#000000");
+  expect(texts.map((entry) => entry.text)).toEqual(["85.8 %", "↑ 02.40kb", "↓ 03.91kb"]);
+  expect(images).toHaveLength(1);
+  expect(images[0][0]).toBe(logo);
+  expect(images[0].slice(1)).toEqual([TRAY_LOGO_X, TRAY_LOGO_Y, TRAY_LOGO_SIZE, TRAY_LOGO_SIZE]);
 });
 
 /// The tooltip names the app and the port a client points at.
@@ -2307,10 +2307,10 @@ test("the tray bitmap and the panel agree about the run's saving", async () => {
   // The panel's retention line: 320,559 B in, 45,493 B on the wire.
   expect(screen).toContain("320,559 B");
 
-  // The tray's facts for that exact state: 85% of the upload and 42% of the
-  // download never entered the tunnel.
+  // The tray's facts for that exact state: 85.8% of the upload never entered
+  // the tunnel, and the two live rates are fixed-width.
   const facts = runningFacts({ port: 18901, uptime: 114, upRaw: 320_559, upWire: 45_493 });
-  expect(trayBitmapText(facts)).toBe("85 ▍ ↑ 00.00kb\n42 ▍ ↓ 00.00kb");
+  expect(trayBitmapText(facts)).toBe("85.8 % 9842\n↑ 00.00kb\n↓ 00.00kb");
   // 320,559 - 45,493 = 275,066 B, which is 269 KB at the panel's precision
   // (`formatBytes` rounds to whole KiB above 10 KiB).
   expect(savingsHeadline({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("省下 269 KB");

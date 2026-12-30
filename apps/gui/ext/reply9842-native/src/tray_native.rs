@@ -68,7 +68,7 @@ fn schedule_fixups(generation: u64) {
     // NSH's in-memory image decode is normally complete within a frame or two.
     // Retry a few times to cover a slower first decode or an autorelease turn
     // without making the helper permanently re-assert itself.
-    for delay_ms in [100_i64, 350, 900] {
+    for delay_ms in [0_i64, 100, 350, 900] {
         let when = DispatchTime::NOW.time(delay_ms * 1_000_000);
         let _ = DispatchQueue::main().after(when, move || {
             apply_now(generation);
@@ -137,7 +137,10 @@ fn apply_now(generation: u64) {
             continue;
         };
         image.setSize(NSSize::new(width, height));
-        image.setTemplate(false);
+        // A template image: AppKit uses only its alpha and paints it in the
+        // menu bar's foreground colour (white on dark, black on light). The
+        // pixels are drawn pure black, so no fixed ink or halo leaks through.
+        image.setTemplate(true);
         button.setTitle(&NSString::new());
         button.setImagePosition(NSCellImagePosition::ImageOnly);
         button.setImageScaling(NSImageScaling::ScaleNone);

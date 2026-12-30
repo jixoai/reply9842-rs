@@ -6,7 +6,7 @@
 - [x] 2.1 请求流 `原始 → 线上` 使用紧凑 KB/MB 单位（`pairCompactText`）并更新测试断言
 - [x] 2.2 请求流表头与数据行共享 `REQUEST_COLUMNS` flex/minWidth 定义，编码与响应编码单元保持占位对齐
 - [x] 2.3 请求页使用 fill 高度，纵向滚动区撑满内容，窄窗口横向滚动（730px 最小内容宽度），宽窗口按 flex 展开
-- [x] 3.1 托盘改为自绘 88×22pt 两行 bitmap（百分比 + 蓝底绿前景柱 + 固定宽度速率），保留 tooltip/menu/点击行为
+- [x] 3.1 托盘改为自绘 112×22pt 模板 bitmap（左侧总体节省百分比 + 中间 9842 logo + 右侧两行固定宽度速率；纯黑 alpha 由系统主题着色），保留 tooltip/menu/点击行为
 - [x] 3.2 托盘事实增加 `downRaw`/`downWire`/`downPerSecond`；新增原生 `TrayNative.apply_bitmap` 恢复固定宽度与图像缩放策略
 - [x] 3.3 设置「通用」新增托盘刷新频率选择（1/2/5/10 秒），持久化到 Storage；切换内核时立即刷新托盘
 - [x] 3.4 更新并新增 GUI 测试（109 项通过），`nsh check` 通过；Rust `cargo fmt --check`、`r9842-client` service 集成与 route 单元测试通过

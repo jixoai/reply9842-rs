@@ -12,26 +12,26 @@
 /// 菜单栏      「它在工作吗、省了多少」——一眼，不打开窗口
 /// ```
 ///
-/// The menu bar image is **self-drawn** to a fixed 88 × 22 point bitmap:
-/// two rows, one per direction, each with a floored saved-traffic percentage,
-/// a blue track/green foreground bar clamped to 100%, and a fixed-width live
-/// rate. A variable text title would change the status item's width on every
-/// update and make the menu bar jump. The menu carries the run's state line and
-/// the hour's saving as **disabled** rows — they are readings, not commands,
-/// and a menu item that looks pressable but does nothing is a lie about what
-/// the menu can do.
+/// The menu bar image is **self-drawn** to a fixed 112 × 22 point template
+/// bitmap: the run's saved-traffic percentage on the left, the 9842 logo in
+/// the middle, and the two fixed-width live rates stacked on the right. A
+/// variable text title would change the status item's width on every update
+/// and make the menu bar jump. The menu carries the run's state line and the
+/// hour's saving as **disabled** rows — they are readings, not commands, and a
+/// menu item that looks pressable but does nothing is a lie about what the
+/// menu can do.
 ///
 /// # Where the bitmap's numbers come from
 ///
-/// The savings shares are the **run's** cumulative counters (`upRaw`/`upWire`
-/// and `downRaw`/`downWire` from the native listener, the same pair the
-/// footer's rate is sloped from), never the 50-entry ring: the ring forgets,
-/// the counters do not, and a "how much has this saved" figure that shrinks
-/// when old records fall out of the ring would be a claim about the wrong
-/// span. The menu's hour line is the **window** (`VOLUME_WINDOW_MS`), which is
+/// The savings share and rates are the **run's** cumulative counters
+/// (`upRaw`/`upWire` and `downRaw`/`downWire` from the native listener, the
+/// same pair the footer's rate is sloped from), never the 50-entry ring: the
+/// ring forgets, the counters do not, and a "how much has this saved" figure
+/// that shrinks when old records fall out of the ring would be a claim about
+/// the wrong span. The menu's hour line is the **window** (`VOLUME_WINDOW_MS`), which is
 /// a different span on purpose — "最近 1 小时" says so in its own words, so the
 /// two figures cannot be read as the same one.
-import type { CanvasRenderingContext2D } from "nsh";
+import type { CanvasRenderingContext2D, ImageAsset } from "nsh";
 import type { MenuItem } from "nsh/desktop";
 import { VOLUME_WINDOW_MS, duration, formatBytes, grouped } from "./ledger";
 
@@ -40,40 +40,11 @@ import { VOLUME_WINDOW_MS, duration, formatBytes, grouped } from "./ledger";
 /// reader of the menu bar cannot otherwise get.
 export const TRAY_TOOLTIP_PORT = 18901;
 
-/// The tray's ink: **one set, readable on either menu bar**.
-///
-/// This was first written as one palette per appearance, picked by
-/// `colorScheme()`, and that was wrong for a reason worth recording: a menu
-/// bar's appearance is not the app's. macOS tints the bar from the desktop
-/// picture (this machine is in Light Mode and its menu bar is dark, 2026-12-08),
-/// and `colorScheme()` reports the *app's* scheme — which `nsh.json`'s
-/// `"appearance": "dark"` pins to `"dark"` forever. So the appearance the
-/// palette was chosen for was a guess, and half the time the wrong one.
-///
-/// What is left is arithmetic: no hue can clear 4.5:1 on both a light
-/// `#ededed` bar and a dark `#2b2b2b` one — the best any colour manages on
-/// both at once is **3.48:1** (measured by search). These three are that
-/// optimum, so the bitmap text is legible whichever bar it lands on:
-///
-///  * `#0a922a` green — 3.48:1 on either
-///  * `#cc5a54` red   — 3.48:1 on either
-///  * `#7c7c80` grey  — 3.55:1 light, 3.41:1 dark
-///
-/// 3.48 is below the 4.5:1 a body paragraph wants, and that is the compromise
-/// colour costs here. It is acceptable because the percentage figure and the
-/// menu's status line carry the state in words, so a reader who cannot
-/// separate green from red still gets the fact.
-export type TrayInk = {
-  /// A saving: the one colour a reader should catch out of the corner of an
-  /// eye.
-  good: string;
-  /// Money lost — the tunnel's framing made a body larger.
-  bad: string;
-  /// Neither: stopped, or nothing measured yet.
-  idle: string;
-};
-
-export const TRAY_INK: TrayInk = { good: "#0a922a", bad: "#cc5a54", idle: "#7c7c80" };
+/// The tray bitmap is a macOS template image: drawn pure black with an alpha
+/// mask, and tinted by AppKit to pure white on a dark menu bar or pure black
+/// on a light one. No hand-drawn stroke, halo or fixed grey is needed, and the
+/// colours follow the system instead of the app's own appearance setting.
+export const TRAY_TEMPLATE_INK = "#000000";
 
 /// The tray's inputs: the panel's facts, flattened to what the menu bar reads.
 ///
@@ -130,34 +101,31 @@ export function sharePercent(share: number): string {
   return `${percent}%`;
 }
 
-/// The self-drawn tray bitmap: a fixed 88 × 22 point image with two rows.
+/// The self-drawn tray bitmap: a fixed 112 × 22 point template image.
 ///
 /// A variable text title is deliberately not used: every update would change
 /// the status item's width and make the menu bar jump. The bitmap is drawn at
 /// two pixels per point and handed to `Tray.set` as a PNG blob; the macOS
-/// native helper stretches the status item to this fixed width because NSH's
-/// own tray icon loader fits every icon into an 18 point square.
+/// native helper marks it as a template image and restores the fixed width
+/// after NSH's own 18 point square icon loader has run.
 ///
 /// ```text
-/// 98 ▍ ↑ 02.40kb      upload:   saved share + bar + live rate
-/// 42 ▍ ↓ 00.00kb      download: saved share + bar + live rate
+/// 85.8 %  [9842]  ↑ 00.00kb
+///                 ↓ 00.00kb
 /// ```
 ///
-/// The bar has a blue track and a green foreground, clamped to 100%. A
-/// direction with no plaintext has `--` instead of inventing `0%`.
-export const TRAY_BITMAP_WIDTH = 88;
+/// The percentage is the run's cumulative upload saving (the same arithmetic
+/// the panel reports as `省下`); the 9842 mark is the app logo; the right side
+/// carries the two fixed-width live rates. The bitmap is pure black + alpha
+/// so macOS can tint it to the menu bar's foreground colour (white or black).
+export const TRAY_BITMAP_WIDTH = 112;
 export const TRAY_BITMAP_HEIGHT = 22;
 export const TRAY_BITMAP_FONT = "600 9px ui-monospace, Menlo, monospace";
-export const TRAY_BAR = {
-  track: "#2f6fed",
-  fill: "#22c55e",
-  x: 23,
-  width: 4,
-  height: 9,
-  top: [1, 12] as const,
-} as const;
-const TRAY_PCT_X = 20;
-const TRAY_RATE_X = 31;
+export const TRAY_LOGO_SIZE = 18;
+export const TRAY_LOGO_X = 39;
+export const TRAY_LOGO_Y = 2;
+const TRAY_PCT_X = 33;
+const TRAY_RATE_X = 61;
 const TRAY_ROW_Y = [6, 17] as const;
 
 /// The tray's refresh interval choices, stored under `TRAY_REFRESH_KEY`.
@@ -180,16 +148,10 @@ export function parseTrayRefreshMs(value: string | null): number {
   return TRAY_REFRESH_OPTIONS.find((option) => option.value === value)?.ms ?? TRAY_REFRESH_DEFAULT_MS;
 }
 
-/// One direction's row in the self-drawn bitmap.
-export type TrayRowModel = {
+/// One direction's row in the self-drawn bitmap: the fixed-width live rate.
+export type TrayRateRow = {
   direction: "up" | "down";
   arrow: "↑" | "↓";
-  /// The signed saving share, or `null` when that direction moved no bytes.
-  share: number | null;
-  /// The integer percentage printed before the bar (`--`, `00` … `100`).
-  percentText: string;
-  /// The green fill's fraction of the bar (clamped to `[0, 1]`).
-  fraction: number;
   /// The live rate text, always fixed-width (`↑ 00.00kb`).
   rateText: string;
 };
@@ -197,7 +159,12 @@ export type TrayRowModel = {
 export type TrayBitmapModel = {
   width: number;
   height: number;
-  rows: readonly [TrayRowModel, TrayRowModel];
+  /// The run's cumulative upload saving, right-aligned left of the logo:
+  /// `85.8 %`, or `-- %` before any plaintext has been measured.
+  percentText: string;
+  /// The 9842 logo's square frame in points.
+  logo: { x: number; y: number; size: number };
+  rows: readonly [TrayRateRow, TrayRateRow];
 };
 
 /// A fixed-width rate string: `↑ 02.40kb` / `↓ 00.00mb`.
@@ -219,97 +186,75 @@ export function formatTrayRate(bytesPerSecond: number | null, arrow: "↑" | "�
   return `${arrow} ${value.toFixed(2).padStart(5, "0")}${unit}`;
 }
 
-function trayRowModel(
-  direction: "up" | "down",
-  arrow: "↑" | "↓",
-  raw: number,
-  wire: number,
-  rate: number | null,
-): TrayRowModel {
+/// The overall saving as the fixed-position percentage left of the logo.
+///
+/// The share is floored to one decimal so 99.96% cannot become 100.0% (the
+/// wire figure always carries some bytes); a negative share (wire > raw) is
+/// clamped to `0.0 %` because the tray shows how much was saved, not a
+/// negative saving. With no plaintext yet the cell says `-- %`.
+export function formatTrayPercent(raw: number, wire: number): string {
   const share = runShare(raw, wire);
-  const clamped = share === null ? 0 : Math.max(0, Math.min(1, share));
-  return {
-    direction,
-    arrow,
-    share,
-    percentText: share === null ? "--" : String(Math.floor(clamped * 100)).padStart(2, "0"),
-    fraction: clamped,
-    rateText: formatTrayRate(rate, arrow),
-  };
+  if (share === null) return "-- %";
+  const clamped = Math.max(0, Math.min(1, share));
+  return `${(Math.floor(clamped * 1000) / 10).toFixed(1)} %`;
 }
 
-/// The text and bar values the tray bitmap draws from one set of facts.
+/// The text and logo frame values the tray bitmap draws from one set of facts.
 export function trayBitmapModel(facts: TrayFacts): TrayBitmapModel {
   const active = facts.running;
   return {
     width: TRAY_BITMAP_WIDTH,
     height: TRAY_BITMAP_HEIGHT,
+    percentText: formatTrayPercent(active ? facts.upRaw : 0, active ? facts.upWire : 0),
+    logo: { x: TRAY_LOGO_X, y: TRAY_LOGO_Y, size: TRAY_LOGO_SIZE },
     rows: [
-      trayRowModel(
-        "up",
-        "↑",
-        active ? facts.upRaw : 0,
-        active ? facts.upWire : 0,
-        active ? facts.upPerSecond : null,
-      ),
-      trayRowModel(
-        "down",
-        "↓",
-        active ? facts.downRaw : 0,
-        active ? facts.downWire : 0,
-        active ? facts.downPerSecond : null,
-      ),
+      {
+        direction: "up",
+        arrow: "↑",
+        rateText: formatTrayRate(active ? facts.upPerSecond : null, "↑"),
+      },
+      {
+        direction: "down",
+        arrow: "↓",
+        rateText: formatTrayRate(active ? facts.downPerSecond : null, "↓"),
+      },
     ],
   };
 }
 
-/// The model flattened to the text a reader would see — used by tests and
-/// tooltips, never by a native text title.
+/// The model flattened to one readable line for tests and tooltips — the
+/// bitmap itself is drawn, never set as a native text title.
 export function trayBitmapText(facts: TrayFacts): string {
-  return trayBitmapModel(facts)
-    .rows.map((row) => `${row.percentText} ▍ ${row.rateText}`)
-    .join("\n");
+  const model = trayBitmapModel(facts);
+  return `${model.percentText} 9842\n${model.rows.map((row) => row.rateText).join("\n")}`;
 }
 
 /// Paints a tray bitmap model into an offscreen 2D context.
 ///
-/// The percentage and rate text use a dark halo plus the same contrast-tested
-/// ink as the text labels, so one bitmap stays legible on light and dark menu
-/// bars. The bar is always the full blue track; the green foreground is filled
-/// from the bottom by `fraction`.
-export function drawTrayBitmap(ctx: CanvasRenderingContext2D, model: TrayBitmapModel): void {
+/// Every mark is pure black with alpha (`TRAY_TEMPLATE_INK`): the macOS
+/// helper marks the PNG as a template image, so AppKit renders it in the
+/// menu bar's foreground colour — white on a dark bar, black on a light one.
+/// No stroke halo or fixed grey is drawn; those were the visual defects that
+/// ignored the system appearance. The 9842 SVG logo is composited between the
+/// percentage and the two rate rows.
+export function drawTrayBitmap(
+  ctx: CanvasRenderingContext2D,
+  model: TrayBitmapModel,
+  logo: string | ImageAsset,
+): void {
   ctx.clearRect(0, 0, model.width, model.height);
+  ctx.fillStyle = TRAY_TEMPLATE_INK;
   ctx.font = TRAY_BITMAP_FONT;
   ctx.textBaseline = "middle";
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = "rgba(0,0,0,0.55)";
+
+  ctx.textAlign = "right";
+  ctx.fillText(model.percentText, TRAY_PCT_X, model.height / 2);
+
+  ctx.drawImage(logo, model.logo.x, model.logo.y, model.logo.size, model.logo.size);
+
+  ctx.textAlign = "left";
   for (let index = 0; index < model.rows.length; index += 1) {
-    const row = model.rows[index];
-    const y = TRAY_ROW_Y[index];
-    const barTop = TRAY_BAR.top[index];
-
-    ctx.textAlign = "right";
-    ctx.strokeText(row.percentText, TRAY_PCT_X, y);
-    ctx.fillStyle =
-      row.share !== null && row.share > 0
-        ? TRAY_INK.good
-        : row.share !== null && row.share < 0
-          ? TRAY_INK.bad
-          : TRAY_INK.idle;
-    ctx.fillText(row.percentText, TRAY_PCT_X, y);
-
-    ctx.fillStyle = TRAY_BAR.track;
-    ctx.fillRect(TRAY_BAR.x, barTop, TRAY_BAR.width, TRAY_BAR.height);
-    if (row.fraction > 0) {
-      const height = row.fraction * TRAY_BAR.height;
-      ctx.fillStyle = TRAY_BAR.fill;
-      ctx.fillRect(TRAY_BAR.x, barTop + TRAY_BAR.height - height, TRAY_BAR.width, height);
-    }
-
-    ctx.textAlign = "left";
-    ctx.strokeText(row.rateText, TRAY_RATE_X, y);
-    ctx.fillStyle = TRAY_INK.idle;
-    ctx.fillText(row.rateText, TRAY_RATE_X, y);
+    ctx.fillText(model.rows[index].rateText, TRAY_RATE_X, TRAY_ROW_Y[index]);
   }
 }
 
