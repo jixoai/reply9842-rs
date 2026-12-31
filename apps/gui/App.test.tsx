@@ -820,7 +820,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.8");
+  expect(screen).toContain("v1.0.9");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -941,6 +941,33 @@ test("the address chip names the bound port, or the requested one when stopped",
   expect(running).toMatch(/^127\.0\.0\.1:\d+$/);
   await app.press("停止");
   expect(chipOf()).toMatch(/^127\.0\.0\.1:\d+$/);
+});
+
+/// The chip and the clipboard are one live address, even when the bound port
+/// differs from the fixed default. With a saved listen address of `:0`, the
+/// kernel gets an OS-assigned port; the chip must show that port and a click
+/// must copy exactly what it shows, never the stale `18901` from the first
+/// render or a second source of truth.
+test("the address chip and clipboard share the live bound address", async () => {
+  const config = JSON.stringify({
+    version: 1,
+    listen: "127.0.0.1:0",
+    historyMb: 64,
+    routes: [
+      { id: "IP 直连", kind: "direct", server: "198.51.100.10:28443", enabled: true },
+    ],
+  });
+  const app = await openApp({ storage: { "reply9842.config": config } });
+  await app.wait(400);
+  const chipText = () =>
+    app.texts().find((text) => /^127\.0\.0\.1:\d+$/.test(text)) ?? "";
+  const shown = chipText();
+  expect(shown).toMatch(/^127\.0\.0\.1:\d+$/);
+  // The bound port is not the fixed 18901, so this exercises the live path.
+  expect(shown).not.toBe("127.0.0.1:18901");
+  await app.press("id:host-chip");
+  await app.wait(50);
+  expect(app.clipboard()).toBe(`http://${shown}`);
 });
 
 /// The footer's uptime is the kernel's clock and advances by itself.
@@ -3179,7 +3206,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.8");
+  expect(screen).toContain("当前版本 v1.0.9");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.

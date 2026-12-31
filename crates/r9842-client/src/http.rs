@@ -122,6 +122,11 @@ impl HttpListener {
     /// `shutdown().await` blocked forever. Connections still live when the
     /// deadline passes are aborted.
     pub async fn serve(self, engine: Arc<Engine>, mut shutdown: watch::Receiver<bool>) {
+        let HttpListener {
+            listener,
+            local_addr: _,
+            max_connections,
+        } = self;
         let normalizer = Arc::new(
             Normalizer::new(engine.config.upstream_host())
                 .with_inject_headers(engine.config.inject_headers.clone())
@@ -140,13 +145,13 @@ impl HttpListener {
                 // At the cap, wait for one connection to finish instead of
                 // accepting. The listener stays bound (the kernel keeps
                 // queueing), so this is back-pressure, not a refusal.
-                joined = connections.join_next(), if connections.len() >= self.max_connections => {
+                joined = connections.join_next(), if connections.len() >= max_connections => {
                     let _ = joined;
                 }
                 // The cap is enforced *here*, on the accept arm: without the
                 // guard, accept is always ready and `select!` would spawn
                 // past the cap whenever it happened to pick this branch.
-                accepted = self.listener.accept(), if connections.len() < self.max_connections => {
+                accepted = listener.accept(), if connections.len() < max_connections => {
                     let Ok((stream, _peer)) = accepted else {
                         continue;
                     };
@@ -160,6 +165,13 @@ impl HttpListener {
                 }
             }
         }
+
+        // The listening socket must be released before draining in-flight
+        // requests: a restart/apply rebinding the same fixed port otherwise
+        // races the drain window (up to SHUTDOWN_DRAIN_TIMEOUT) and sees
+        // AddrInUse. Active connections keep their accepted streams and are
+        // drained/aborted below.
+        drop(listener);
 
         // Bounded drain: graceful shutdown for up to the deadline, then abort
         // whatever is left so the caller is never blocked by one long stream.
@@ -510,6 +522,49 @@ mod tests {
         assert_eq!(HttpListener::clamp_max_connections(0), 1);
         assert_eq!(HttpListener::clamp_max_connections(1), 1);
         assert_eq!(HttpListener::clamp_max_connections(1024), 1024);
+    }
+
+    /// Shutting down frees the listening port before in-flight connections
+    /// finish draining, so a fixed-port restart can rebind immediately.
+    #[tokio::test]
+    async fn shutdown_releases_the_listening_port_before_drain() {
+        let cfg = crate::config::Config::new("127.0.0.1:0".parse().expect("addr"), "127.0.0.1:1");
+        let cfg = std::sync::Arc::new(cfg.normalize().expect("normalize"));
+        let listener = HttpListener::bind(cfg.listen).await.expect("bind");
+        let addr = listener.local_addr();
+        let engine = std::sync::Arc::new(Engine {
+            config: std::sync::Arc::clone(&cfg),
+            policy: std::sync::Arc::new(
+                crate::route::RoutePolicy::new(&cfg.routes).expect("policy"),
+            ),
+            pools: Vec::new(),
+            sink: std::sync::Arc::new(crate::events::NoopSink),
+            history: None,
+            request_ids: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(listener.serve(engine, shutdown_rx));
+        // Hold an active connection across shutdown: partial headers keep the
+        // connection task alive in the drain set.
+        let mut holder = tokio::net::TcpStream::connect(addr).await.expect("holder");
+        use tokio::io::AsyncWriteExt;
+        holder
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n")
+            .await
+            .expect("write partial");
+        let _ = shutdown_tx.send(true);
+        tokio::task::yield_now().await;
+        // Rebind must succeed quickly while the old connection drains.
+        let rebound = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpListener::bind(addr),
+        )
+        .await
+        .expect("listener did not release its port before drain")
+        .expect("rebind failed");
+        drop(rebound);
+        let _ = handle.await;
+        drop(holder);
     }
 
     /// End-to-end proof that the cap actually back-pressures.

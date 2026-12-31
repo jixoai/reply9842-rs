@@ -1089,9 +1089,6 @@ pub struct Listener {
     /// effect on the next start, which is why the apply restarts a running
     /// client.
     listen: Mutex<SocketAddr>,
-    /// Whether the running listener had to take an ephemeral port because the
-    /// requested one was taken. Cleared on every start, set by `ensure`.
-    fallback: Mutex<bool>,
     /// How many times the kernel refused or the socket failed, so the panel
     /// can tell "not started yet" apart from "started and failed".
     failures: AtomicU64,
@@ -1132,12 +1129,11 @@ impl Listener {
     /// **findable**: a client that has to point at a number can be pointed at
     /// this app instead of at whatever ephemeral port it happened to get.
     ///
-    /// A port already in use is not a panic and not a failed start: the
-    /// requested port is tried, and if another process holds it this listener
-    /// starts on an ephemeral one and reports that through `port_fallback`. A
-    /// second instance of the app is a real case, and refusing to start would
-    /// be a worse answer than starting somewhere and saying where — as long as
-    /// it says so, which `port_fallback` is for.
+    /// A requested port is the address this app promises to hold. If it is
+    /// held by another process, the start fails with the kernel's reason
+    /// after a bounded handover retry; it never silently binds `:0`, because
+    /// a client pointed at the fixed address would otherwise reach the other
+    /// process while the panel claimed a different one.
     ///
     /// `routes` are the panel's route definitions; without them the kernel
     /// synthesizes one `"default"` route and every event would land there.
@@ -1158,7 +1154,6 @@ impl Listener {
             handle: Mutex::new(None),
             started,
             listen: Mutex::new(std::net::SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(0)))),
-            fallback: Mutex::new(false),
             failures: AtomicU64::new(0),
             error: Mutex::new(None),
             routes: Mutex::new(routes),
@@ -1475,19 +1470,6 @@ impl Listener {
             .unwrap_or_else(|poisoned| poisoned.into_inner().port())
     }
 
-    /// Whether the running listener is on an ephemeral port because the
-    /// requested one was taken (`false` while not running).
-    ///
-    /// The panel prints this beside the port: a second instance of the app
-    /// takes a random port, and a client pointed at `18901` would then reach
-    /// the *first* instance. Saying so is the difference between a fixed
-    /// address and a promise the app cannot keep.
-    #[getter]
-    pub fn port_fallback(&self) -> bool {
-        self.bound().is_some()
-            && self.fallback.lock().map(|slot| *slot).unwrap_or(false)
-    }
-
     /// Whether the client is running and the socket is bound.
     #[getter]
     pub fn running(&self) -> bool {
@@ -1790,18 +1772,14 @@ impl Listener {
     ///
     /// # The fixed port, and what happens when it is taken
     ///
-    /// A requested port is tried first, and for a moment after a `stop` (the
-    /// previous handle is dropped on its own thread, so its socket can still be
-    /// bound for a few milliseconds — a stop/start press must not need two
-    /// presses).
-    ///
-    /// If the port is still taken it falls back to `:0`, and the panel says so
-    /// (`port_fallback`): a second instance of this app is a real case (the
-    /// maintainer's `.app` is already running while a new build starts, and the
-    /// headless tests open two apps at once), and a second instance that
-    /// refused to start would be a worse answer than one that listens
-    /// somewhere and says where. The fallback is never silent, because the one
-    /// thing a fixed port exists for is a client pointing at that number.
+    /// A requested port is an address the app promises to hold. The handover
+    /// from a stop/apply or a replaced app can leave the previous socket
+    /// closing for a moment, so an `AddrInUse` is retried for up to 2 s; a
+    /// free port is bound on the first attempt. If it is still held after the
+    /// retries, the start fails with a visible reason and the listener stays
+    /// stopped. It never silently asks the OS for an ephemeral port: that
+    /// would let the panel display one address while a client reaches another
+    /// process on the fixed one.
     fn ensure(&self) -> bool {
         let mut slot = match self.handle.lock() {
             Ok(slot) => slot,
@@ -1809,9 +1787,6 @@ impl Listener {
         };
         if slot.is_some() {
             return true;
-        }
-        if let Ok(mut slot) = self.fallback.lock() {
-            *slot = false;
         }
         let requested = *self
             .listen
@@ -1828,31 +1803,23 @@ impl Listener {
             .or_else(|| routes.first())
             .map(|route| route.server.clone())
             .unwrap_or_else(|| "127.0.0.1:28443".to_owned());
-        let mut addr = requested;
+        let addr = requested;
         let mut last_error = None;
-        // One attempt at the requested port, then a short retry for the
-        // closing socket of a previous start, then the ephemeral fallback.
+        // A requested port is retried across a short handover window (a
+        // previous listener may still be closing, or the replaced app may
+        // still be exiting after an upgrade). A non-address-in-use failure
+        // (permission, invalid address) fails at once. Port 0 means "let the
+        // OS choose" and is attempted once.
         //
-        // The retry is short on purpose. `stop()` drops the handle on a
-        // thread of its own, and hyper's `graceful_shutdown` closes the
-        // **listener** before it drains in-flight connections — so the socket
-        // is free within a millisecond or two (measured: a stop→start cycle
-        // on a fixed port rebinds in 1.6 ms), and the kernel's 2 s drain runs
-        // behind it without holding the port. 12 × 25 ms is 300 ms: long
-        // enough for that handoff on a loaded machine, short enough that this
-        // never blocks a press — `start` runs on the UI's call, so a multi-
-        // second wait here would freeze the window it is supposed to update.
+        // The listener releases its socket before draining in-flight
+        // connections (`HttpListener::serve`), so an ordinary stop/apply
+        // rebinds immediately; the 2 s window covers process replacement.
         const RETRY_MS: u64 = 25;
-        const RETRIES: u8 = 12;
-        let attempts: u8 = if requested.port() == 0 { 1 } else { RETRIES };
+        const RETRIES: u8 = 80;
+        let attempts: u8 = if requested.port() == 0 { 0 } else { RETRIES };
         for attempt in 0..=attempts {
             if attempt > 0 {
-                // After the retries are spent, ask the OS for any port.
-                if attempt == attempts {
-                    addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-                } else {
-                    std::thread::sleep(Duration::from_millis(RETRY_MS));
-                }
+                std::thread::sleep(Duration::from_millis(RETRY_MS));
             }
             let mut cfg = r9842_client::Config::new(addr, upstream.clone());
             cfg.routes = routes.clone();
@@ -1897,25 +1864,39 @@ impl Listener {
                         *last = Some(Arc::downgrade(&policy));
                     }
                     *slot = Some(handle);
-                    // `addr.port() == 0` means the attempt already asked for an
-                    // ephemeral port; anything else that differs from the
-                    // requested one is the fallback.
-                    let fell_back = requested.port() != 0 && addr != requested;
-                    if let Ok(mut slot) = self.fallback.lock() {
-                        *slot = fell_back;
-                    }
                     return true;
                 }
-                // The retries of one start are not several failures: a press
-                // that waited out a still-closing socket and then bound is a
-                // press that succeeded, and the panel's count is starts that
-                // failed, not attempts within one start.
-                Err(error) => last_error = Some(error.to_string()),
+                // Retry only while the address is in use (a closing socket
+                // or an old instance on its way out). Other bind failures
+                // are final.
+                Err(error) => {
+                    let in_use = matches!(
+                        &error,
+                        r9842_client::ClientError::Bind { source, .. }
+                            if source.kind() == std::io::ErrorKind::AddrInUse
+                    );
+                    last_error = Some(error.to_string());
+                    if !in_use {
+                        break;
+                    }
+                }
             }
         }
         self.failures.fetch_add(1, Ordering::Relaxed);
+        let error = if requested.port() != 0
+            && last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("in use") || e.contains("AddrInUse"))
+        {
+            format!(
+                "端口 {} 已被占用，未启动：请退出另一个 reply9842 实例后重试",
+                requested
+            )
+        } else {
+            last_error.unwrap_or_else(|| "内核没有绑定监听端口".to_owned())
+        };
         if let Ok(mut slot) = self.error.lock() {
-            *slot = last_error;
+            *slot = Some(error);
         }
         false
     }
@@ -2613,42 +2594,40 @@ mod tests {
         listener.stop();
     }
 
-    /// A port that is taken is not fatal, and not silent.
+    /// A taken fixed port is a failed start with a visible reason; the
+    /// listener must not silently bind an ephemeral port.
     ///
-    /// A second instance of the app is a real case, so the start succeeds on an
-    /// ephemeral port — and `port_fallback` says so, because a client pointed
-    /// at the requested number would otherwise reach the *other* instance and
-    /// the panel would be claiming an address this process does not hold.
+    /// A second instance on another port would display one address while a
+    /// client pointed at the fixed port reached the other process. The
+    /// kernel's bind error is surfaced instead, and the panel stays truthful:
+    /// port 0 (not bound), the requested port readable, and a reason naming
+    /// the conflict.
     #[test]
-    fn a_taken_port_falls_back_to_an_ephemeral_one_and_says_so() {
-        // Hold a port for the whole test, so every attempt at it meets it.
+    fn a_taken_port_fails_with_its_reason_instead_of_an_ephemeral_fallback() {
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
         let taken = held.local_addr().expect("a bound addr").port();
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(taken));
-        assert!(listener.running(), "{:?}", listener.error());
+        assert!(!listener.running(), "the requested port is held by someone else");
+        assert_eq!(listener.port(), 0, "no ephemeral port may be bound");
+        assert_eq!(listener.address(), "", "no address is claimed while stopped");
         assert_eq!(listener.listen_port(), taken, "the requested port is still reported");
-        assert_ne!(listener.port(), taken, "the requested port was held by someone else");
-        assert!(listener.port_fallback(), "a fallback must be visible");
-        assert_eq!(listener.failures(), 0, "a fallback start is not a failed start");
-        // The address getter names the port really bound, not the requested one.
-        assert_eq!(
-            listener.address(),
-            format!("127.0.0.1:{}", listener.port())
-        );
+        assert_eq!(listener.listen_address(), format!("127.0.0.1:{taken}"));
+        assert_eq!(listener.failures(), 1);
+        assert!(listener.error().contains("已被占用"), "{:?}", listener.error());
         listener.stop();
     }
 
-    /// When the requested port is free, it is the one bound, and there is no
-    /// fallback to report.
+    /// When the requested port is free, it is the one bound on the first
+    /// attempt, with no fallback to report.
     #[test]
-    fn a_free_requested_port_is_bound_and_reports_no_fallback() {
+    fn a_free_requested_port_is_bound() {
         let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
         let port = probe.local_addr().expect("a bound addr").port();
         drop(probe);
         let listener = Listener::new(Some(vec![spec("x", "127.0.0.1:1", "direct")]), Some(port));
         assert!(listener.running(), "{:?}", listener.error());
         assert_eq!(listener.port(), port);
-        assert!(!listener.port_fallback());
+        assert_eq!(listener.address(), format!("127.0.0.1:{port}"));
         listener.stop();
     }
 

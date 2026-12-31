@@ -544,10 +544,6 @@ const lastFailure = signal("");
 /// Printed by the 请求 page (a paragraph) and by the failed row's tooltip; never by
 /// the 56-point error column.
 const lastFailureHint = signal("");
-/// Whether the running listener is on an ephemeral port because `18901` was
-/// taken. The status line says so; a client pointed at `18901` would reach
-/// the other instance.
-const portFallback = signal(false);
 
 /// The counting facts, one signal each.
 ///
@@ -637,8 +633,6 @@ function refresh(): void {
   if (lastFailure() !== nextFailure) lastFailure.set(nextFailure);
   const nextFailureHint = listener.lastFailureHint;
   if (lastFailureHint() !== nextFailureHint) lastFailureHint.set(nextFailureHint);
-  const nextFallback = listener.portFallback;
-  if (portFallback() !== nextFallback) portFallback.set(nextFallback);
 
   const nextStarted = listener.requestsStarted;
   if (requests() !== nextStarted) requests.set(nextStarted);
@@ -1907,16 +1901,36 @@ const COPIED_MS = 1600;
 let copiedAt = 0;
 const copied = signal(false);
 
-/// `http://127.0.0.1:18901`, normalised from a wildcard bind.
+/// The one address the UI shows and copies: the bound socket when running,
+/// otherwise the next requested port.
 ///
-/// The Go `localURL` (`main.go:859`): a client that has to be pointed at a
-/// URL should be handed a dialable one, and `0.0.0.0` is not. Not running →
-/// the requested port, because the address is where the client *will* reach
-/// this app once the switch is on, and an empty chip mid-restart would read
-/// as "no address".
-function localUrl(): string {
+/// Every consumer — title-bar chip, clipboard, settings readback — goes
+/// through this function, so the displayed address and the copied URL cannot
+/// disagree. The host is read from the listener too; a wildcard bind still
+/// copies as `127.0.0.1`, never `0.0.0.0`.
+function boundAddress(): string {
   const bound = port();
-  return `http://127.0.0.1:${bound > 0 ? bound : LISTEN_PORT}`;
+  if (bound > 0) {
+    const boundHost = host();
+    // A wildcard bind is not dialable; the client-facing address is loopback,
+    // the same normalisation the Go `localURL` does.
+    const shownHost =
+      !boundHost || boundHost === "0.0.0.0" || boundHost === "::" || boundHost === "[::]"
+        ? "127.0.0.1"
+        : boundHost;
+    return `${shownHost}:${bound}`;
+  }
+  const listen = listener.listenAddress || "";
+  const colon = listen.lastIndexOf(":");
+  const requested = colon >= 0 ? listen.slice(colon + 1) : "";
+  const shown = requested !== "" && requested !== "0" ? requested : String(LISTEN_PORT);
+  return `127.0.0.1:${shown}`;
+}
+
+/// `http://127.0.0.1:18901`, normalised from a wildcard bind, read live at
+/// copy time. The clipboard gets exactly the address on the chip.
+function localUrl(): string {
+  return `http://${boundAddress()}`;
 }
 
 /// The address chip: what a client points at, one press to copy it.
@@ -1939,8 +1953,6 @@ function localUrl(): string {
 /// draw. A toast is not used for failure — the Go panel's `noticeLine` is,
 /// and that is where a clipboard refusal goes (`showNotice`).
 function HostChip() {
-  const flash = copied() && Date.now() - copiedAt < COPIED_MS;
-  const text = flash ? "已复制" : `127.0.0.1:${port() > 0 ? port() : LISTEN_PORT}`;
   return (
     <View
       testID="host-chip"
@@ -1951,7 +1963,10 @@ function HostChip() {
       hoverStyle={{ backgroundColor: token("hover") }}
       activeStyle={{ backgroundColor: token("selected") }}
       onPress={() => {
-        void Clipboard.writeText(localUrl()).then(
+        // Read the same live address the chip renders; a port change between
+        // frames must reach the clipboard too.
+        const url = localUrl();
+        void Clipboard.writeText(url).then(
           (result) => {
             if (result === "failed") {
               showNotice("复制地址失败：系统剪贴板拒绝写入", true);
@@ -1959,13 +1974,23 @@ function HostChip() {
             }
             copiedAt = Date.now();
             copied.set(true);
+            setTimeout(() => {
+              copied.set(false);
+            }, COPIED_MS);
           },
           () => showNotice("复制地址失败：系统剪贴板拒绝写入", true),
         );
       }}
     >
+      {/* Read signals inline inside the JSX expressions that use them. A
+          hoisted `const flash = copied()` / `const text = ...` in the body
+          ran once and froze the chip, which is how the title bar could show
+          `18901` while the click copied a different bound port. */}
       <Text
-        class={flash ? "text-foreground" : "text-muted-foreground"}
+        testID="host-chip-address"
+        class={copied() && Date.now() - copiedAt < COPIED_MS
+          ? "text-foreground"
+          : "text-muted-foreground"}
         style={{
           fontSize: 10,
           fontFamily: token("font-mono"),
@@ -1973,13 +1998,18 @@ function HostChip() {
           numberOfLines: 1,
         }}
       >
-        {text}
+        {copied() && Date.now() - copiedAt < COPIED_MS ? "已复制" : boundAddress()}
       </Text>
       <Text
         class="text-muted-foreground"
-        style={{ fontSize: 10, color: flash ? token("success") : undefined }}
+        style={{
+          fontSize: 10,
+          color: copied() && Date.now() - copiedAt < COPIED_MS
+            ? token("success")
+            : undefined,
+        }}
       >
-        {flash ? "✓" : "⧉"}
+        {copied() && Date.now() - copiedAt < COPIED_MS ? "✓" : "⧉"}
       </Text>
     </View>
   );
@@ -2959,7 +2989,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.8";
+const GUI_VERSION_FALLBACK = "1.0.9";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
@@ -3501,11 +3531,6 @@ function SettingsPane(props: {
             />
           </SettingRow>
 
-          {portFallback() ? (
-            <Text class="text-muted-foreground" style={{ fontSize: 10.5, lineHeight: 14, paddingBottom: 4 }}>
-              {LISTEN_PORT} 已占用，当前端口 {port()}。
-            </Text>
-          ) : null}
           <SettingRow
             testID="setting-run"
             label="运行状态"
@@ -3516,7 +3541,7 @@ function SettingsPane(props: {
             label="实际监听"
             value={
               port() > 0
-                ? `${host() || "127.0.0.1"}:${port()}`
+                ? boundAddress()
                 : `未运行（下次启动用 ${draftListen()}）`
             }
           />
@@ -4376,7 +4401,15 @@ function App() {
   // same path the tray's click takes.
   effect(() => {
     if (!isAvailable) return;
-    return Application.on("reopen", () => openPanel());
+    const offReopen = Application.on("reopen", () => openPanel());
+    // With nsh.json `singleInstance`, Windows/Linux hand a later launch to
+    // this process; show the panel so the second launch behaves like opening
+    // the app instead of silently starting a second listener.
+    const offSecond = Application.on("secondInstance", () => openPanel());
+    return () => {
+      offReopen();
+      offSecond();
+    };
   });
 
   // The Windows desktop window is the opaque, framed Mica path; everywhere
