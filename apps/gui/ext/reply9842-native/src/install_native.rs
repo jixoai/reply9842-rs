@@ -343,7 +343,8 @@ fn install_tree(source_root: &Path, fixed_root: &Path) -> Result<(), String> {
                 exe_to_launch(source_root).display()
             ));
         }
-        if cfg!(target_os = "macos") && cfg!(unix) {
+        #[cfg(target_os = "macos")]
+        {
             use std::os::unix::fs::PermissionsExt;
             let exe = stage.join("Contents").join("MacOS").join(APP_NAME);
             if exe.is_file() {
@@ -371,24 +372,29 @@ fn install_tree(source_root: &Path, fixed_root: &Path) -> Result<(), String> {
             return Ok(());
         }
 
-        if fixed_root.exists() {
-            let backup = parent.join(format!(
-                ".{APP_NAME}.old-{}-{stamp}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&backup);
-            fs::rename(fixed_root, &backup).map_err(|error| {
-                format!("无法更新 {}：{error}（应用可能仍在运行）", fixed_root.display())
-            })?;
-            if let Err(error) = fs::rename(&stage, fixed_root) {
-                let _ = fs::rename(&backup, fixed_root);
-                return Err(format!("无法安装到 {}：{error}", fixed_root.display()));
+        #[cfg(not(target_os = "macos"))]
+        {
+            if fixed_root.exists() {
+                let backup = parent.join(format!(
+                    ".{APP_NAME}.old-{}-{stamp}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&backup);
+                fs::rename(fixed_root, &backup).map_err(|error| {
+                    format!("无法更新 {}：{error}（应用可能仍在运行）", fixed_root.display())
+                })?;
+                if let Err(error) = fs::rename(&stage, fixed_root) {
+                    let _ = fs::rename(&backup, fixed_root);
+                    return Err(format!("无法安装到 {}：{error}", fixed_root.display()));
+                }
+                let _ = fs::remove_dir_all(&backup);
+            } else {
+                fs::rename(&stage, fixed_root)
+                    .map_err(|error| format!("无法安装到 {}：{error}", fixed_root.display()))?;
             }
-            let _ = fs::remove_dir_all(&backup);
-        } else {
-            fs::rename(&stage, fixed_root)
-                .map_err(|error| format!("无法安装到 {}：{error}", fixed_root.display()))?;
+            return Ok(());
         }
+        #[allow(unreachable_code)]
         Ok(())
     })();
 
