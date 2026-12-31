@@ -31,6 +31,7 @@
 - 稳健性：拟合 MUST 抵抗离群点（加权最小二乘仅当尺寸 CV≥15% 且解释方差≥25%，否则用加权中位数吞吐）并把吞吐离散度、样本稀疏度与 >60s 未更新样本计入不确定性惩罚 `(1+uncertainty)`；重复或非法 outcome MUST 被丢弃；
 - 并发上限：每条线路并发 32（对齐 tunnel pool max-conns）；达到上限后 MUST 将估计槽位等待计入边际完成时间，使溢出在 pool wait 超时前发生；
 - 请求按线路实际字节域计费：隧道线路使用压缩/delta 后的隧道字节 `tunnel_bytes`，service（HTTPS 直连）使用明文 body 字节 `plaintext_bytes`；
+- 隧道字节 MUST 取当前发送计划的实际编码体：`Zstd`/`Delta` 计划使用已编码 payload 的 `body.len()`，`Identity` 使用明文 body 长度；已编码计划 MUST NOT 再用明文比例（`0.2 × (plaintext − reused)`）二次估算；dcz2 编码 MUST 使用 `pick_delta_level`（≤8 MiB L9，>8 MiB L6），不得用高出力档 `pick_body_level`（≤2 MiB L19）导致并发编码 CPU/内存峰值；
 - 已选中但未完成的请求按线路累计在途积压 `L_r`；每次选择按 `cost_r = penalty(t) * (1+uncertainty) * max(connect_r + overhead_r + (L_r + w_r) / bandwidth_r + slot_wait_r, MIN_ESTIMATE_MS)` 计算预测完成时间，选择 `argmin cost_r`（平局取配置顺序靠前者），并在选中时预留 `w_r`、在成功/失败/取消时释放精确 reservation token；
 - 当某线路因带宽上限、在途积压或并发上限增大，使 `cost_r` 高于另一线路时，后续请求 MUST 自动溢出到另一线路（如 service 或 proxy）以获取更高聚合吞吐；service 线路在延迟与字节成本更优时同样可以被直接选择；
 - 线路近期失败时降权并在 `FAIL_COOLDOWN` 内被跳过（仍有健康线路时）；全部线路冷却时才进入 `failed-cooldown-fallback` 应急选择；冷却结束重新参与竞争，成功立即清零失败计数；
@@ -57,6 +58,16 @@
 - GIVEN 两条线路正常参与完成时间竞价
 - WHEN 线路 A 连续失败
 - THEN 后续请求在冷却期绕开 A 走 B；冷却结束或 A 成功恢复后重新参与按预测完成时间竞价。
+
+#### Scenario: delta 实际编码体积参与竞价
+- GIVEN 隧道线路已拟合（按压缩字节的实测带宽），service 线路按明文 body 已拟合，某请求 1.8 MB 明文经 dcz2 编码后 payload 仅约 1 KB
+- WHEN 选路
+- THEN 隧道线路使用实际编码字节 1 KB 参与 `T_r(w)`，低于 service 的完成时间而被选中；旧 `0.2 × (plaintext − reused)` 估值（约 300 KB）会让同一策略错选 service。
+
+#### Scenario: dcz2 编码使用增量档位
+- GIVEN 请求 body ≤ 8 MiB 且命中基线
+- WHEN 客户端准备 delta 计划
+- THEN 使用 `pick_delta_level`（L9）编码 dcz2，而不是 `pick_body_level`（L19）；编码结果可被解码且 CPU/内存峰值受控。
 
 #### Scenario: 5 分钟带宽窗口
 - GIVEN 某线路已有 5 分钟前的成功样本且旧带宽更高

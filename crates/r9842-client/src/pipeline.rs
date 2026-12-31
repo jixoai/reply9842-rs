@@ -60,7 +60,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use r9842_codec::{BaseId, compress, encode_dcz2, pick_body_level};
+use r9842_codec::{BaseId, compress, encode_dcz2, pick_body_level, pick_delta_level};
 use r9842_history::{DiskHistory, PickedBase};
 use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
@@ -174,17 +174,20 @@ pub struct RequestPlan {
     pub idem_key: [u8; 32],
     /// BLAKE3 of the plaintext body.
     pub result_id: BaseId,
-    /// Estimated tunnel bytes used for route selection with no history reuse.
+    /// Legacy plaintext-based tunnel estimate (`0.2 × (body − reused)`).
+    ///
+    /// Route selection does not read this field: after encoding, the
+    /// `DeltaPlan::estimate` supplies the actual wire size (`body.len()` for
+    /// `Zstd`/`Delta`, plaintext length for `Identity`). Kept for API
+    /// stability and diagnostics.
     pub estimated_bytes: u64,
 }
 
 impl RequestPlan {
     /// Derives the plan from a normalized request.
     ///
-    /// `reused_bytes` is the base-history contribution for the route estimate;
-    /// planning happens before the base is picked, so the plan carries the
-    /// no-reuse figure and the delta layer recomputes the estimate once a base
-    /// is known.
+    /// `reused_bytes` feeds the legacy [`RequestPlan::estimated_bytes`] field
+    /// only; route selection uses the encoded plan's actual wire size.
     ///
     /// # Errors
     ///
@@ -1275,9 +1278,11 @@ impl Engine {
     ///
     /// This is the mirror of the Go reference's miss path (`runner.go:1122-1130`):
     /// when no delta baseline exists the body is still compressed, just without
-    /// a dictionary. `pick_body_level` is used so the level matches the same
-    /// size-based policy the dcz2 path applies (`PickLevel` in Go), and the
-    /// result is only used when it is actually smaller than the plaintext.
+    /// a dictionary. `pick_body_level` mirrors the Go `PickLevel` policy for
+    /// plain zstd; the dcz2 delta path uses `pick_delta_level` (`PickDeltaLevel`)
+    /// instead, because dictionary hits are level-independent while level 19's
+    /// encoder memory and CPU cost are not. The result is only used when it is
+    /// actually smaller than the plaintext.
     ///
     /// The body is hashed and compressed on the blocking pool: both are CPU
     /// work, never async-worker work (I1).
@@ -1325,7 +1330,7 @@ impl Engine {
         let plaintext = plan.request.body.clone();
         let level_len = plaintext.len();
         let encoded = tokio::task::spawn_blocking(move || {
-            encode_dcz2(&plaintext, &base, pick_body_level(level_len))
+            encode_dcz2(&plaintext, &base, pick_delta_level(level_len))
         })
         .await;
         match encoded {
@@ -1526,20 +1531,21 @@ impl DeltaPlan {
         }
     }
 
-    /// Route-estimation figure for this plan.
+    /// Route-estimation figure for this plan: the exact body bytes this plan
+    /// writes on the tunnel.
+    ///
+    /// `Zstd` and `Delta` are already encoded before route selection, so their
+    /// transmitted size is known (`body.len()`) and must not be replaced by the
+    /// plaintext-based `ESTIMATE_RATIO` heuristic. For `Delta` that heuristic
+    /// priced `0.2 × (plaintext − reused)`, which for a 1.8 MB body whose dcz2
+    /// payload is ~1 KB overpriced the tunnel by orders of magnitude and made
+    /// the plaintext HTTPS service line look cheaper. `Identity` sends the
+    /// plaintext unchanged, so its tunnel size is the plaintext length.
     fn estimate(&self, plan: &RequestPlan) -> u64 {
         match self {
-            Self::Identity => RoutePolicy::estimate_bytes(plan.request.body.len(), 0),
-            // The frame is already compressed, so the Phase 1 `ESTIMATE_RATIO`
-            // (which predicts "plaintext ends up ~20% of its size" because it
-            // assumes the body will be compressed in transit) must not be
-            // applied again: for this plan the transmitted size is known
-            // exactly and is `body.len()`. Reusing the ratio here would
-            // report a fifth of the bytes that will really be written.
+            Self::Identity => plan.request.body.len() as u64,
             Self::Zstd { body } => (body.len() as u64).max(1),
-            Self::Delta { reused_bytes, .. } => {
-                RoutePolicy::estimate_bytes(plan.request.body.len(), *reused_bytes)
-            }
+            Self::Delta { body, .. } => (body.len() as u64).max(1),
         }
     }
 }
@@ -1693,8 +1699,8 @@ mod tests {
         assert_eq!(DeltaPlan::Identity.encoding(), RequestEncoding::Identity);
         assert_eq!(DeltaPlan::Identity.base_id(), None);
         assert_eq!(plan.request.body.len(), 8192);
-        // No history reuse: the established Phase 1 estimate.
-        assert_eq!(DeltaPlan::Identity.estimate(&plan), 1639);
+        // Identity sends the plaintext unchanged: its tunnel size is the body.
+        assert_eq!(DeltaPlan::Identity.estimate(&plan), 8192);
         let encoded = DeltaPlan::Delta {
             body: Bytes::from_static(b"x"),
             base_id: BaseId::hash(b"base"),
@@ -1703,8 +1709,244 @@ mod tests {
         assert_eq!(encoded.name(), "dcz2");
         assert_eq!(encoded.encoding(), RequestEncoding::Dcz2);
         assert_eq!(encoded.base_id(), Some(BaseId::hash(b"base")));
-        // Half the body is reused, so the estimate halves.
-        assert_eq!(encoded.estimate(&plan), 820);
+        // The encoded payload is the wire size; `reused_bytes` no longer
+        // re-prices it through the plaintext ratio.
+        assert_eq!(encoded.estimate(&plan), 1);
+    }
+
+    /// Reproduces the route-selection defect behind excessive HTTPS-direct
+    /// rows: a delta hit was priced by `0.2 × (plaintext − reused)` instead of
+    /// the encoded `body.len()`. The 1.8 MB / 300 KB-reuse / 1 KB-dcz2 shape
+    /// made the tunnel look ~300× larger than it really was.
+    #[test]
+    fn delta_plan_estimate_uses_actual_encoded_size_not_plaintext_ratio() {
+        let plaintext_len = 1_800_000usize;
+        let reused = 300_000usize;
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: vec![b'a'; plaintext_len],
+            content_type: None,
+        })
+        .expect("plan builds");
+        let encoded_len = 1_024usize;
+        let delta = DeltaPlan::Delta {
+            body: Bytes::from(vec![0u8; encoded_len]),
+            base_id: BaseId::hash(b"base"),
+            reused_bytes: reused,
+        };
+        assert_eq!(
+            delta.estimate(&plan),
+            encoded_len as u64,
+            "the already-encoded dcz2 body is the wire figure"
+        );
+        // The old ratio estimate would have been 300 000 bytes.
+        assert_eq!(RoutePolicy::estimate_bytes(plaintext_len, reused), 300_000);
+        assert!(delta.estimate(&plan) < RoutePolicy::estimate_bytes(plaintext_len, reused));
+        assert_eq!(
+            DeltaPlan::Identity.estimate(&plan),
+            plaintext_len as u64,
+            "identity writes the plaintext, not 20% of it"
+        );
+    }
+
+    /// Delta encoding uses the delta-specific level policy (`PickDeltaLevel`:
+    /// L9 for bodies up to 8 MiB), not the plain-body policy (`PickLevel`:
+    /// L19 for bodies up to 2 MiB). The Go reference measured 1.86 MB at L19
+    /// as 1.51 s / ~84 MB encoder memory versus 0.01 s / ~24 MB at L9; using
+    /// the body level for dcz2 is the CPU spike under concurrent requests.
+    #[tokio::test]
+    async fn delta_encoding_uses_pick_delta_level_not_plain_body_level() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use r9842_codec::{encode_dcz2, pick_body_level, pick_delta_level};
+
+        use crate::config::{Config, FeaturePolicy, RouteConfig};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let budget = 64 * 1024 * 1024;
+        let history =
+            Arc::new(DiskHistory::open(dir.path().to_path_buf(), budget).expect("history"));
+
+        // A pseudo-random but text-like base, plus a distinct fresh tail so
+        // the compressed payload depends on the zstd level (dictionary hits
+        // alone are level-independent).
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut base = Vec::with_capacity(300 * 1024);
+        while base.len() < 300 * 1024 {
+            let value = next();
+            for byte in value.to_le_bytes() {
+                base.push(b'a' + (byte % 26));
+            }
+        }
+        base.truncate(300 * 1024);
+        history.remember(&base);
+
+        let mut body = base.clone();
+        let mut fresh_state = 0x9e37_79b9_7f4a_7c15u64;
+        while body.len() < base.len() + 80 * 1024 {
+            fresh_state ^= fresh_state << 13;
+            fresh_state ^= fresh_state >> 7;
+            fresh_state ^= fresh_state << 17;
+            for byte in fresh_state.to_le_bytes() {
+                body.push(b'A' + (byte % 26));
+            }
+        }
+        body.truncate(base.len() + 80 * 1024);
+
+        let route = RouteConfig::direct("unit-route", "127.0.0.1:9");
+        let cfg = Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            server: route.server.clone(),
+            server_name: Some("localhost".to_owned()),
+            auth_token: None,
+            local_api_key: None,
+            transport: crate::config::TransportKind::Tcp,
+            features: FeaturePolicy::delta_only(),
+            history_dir: dir.path().to_path_buf(),
+            history_bytes: budget,
+            local_addr: None,
+            routes: vec![route.clone()],
+            inject_headers: Vec::new(),
+            secrets: Arc::new(|| None),
+        };
+        let policy = Arc::new(RoutePolicy::new(&[route]).expect("policy builds"));
+        let engine = Arc::new(Engine {
+            config: Arc::new(cfg),
+            policy,
+            pools: vec![crate::tunnel::RoutePool::with_limits(
+                1,
+                std::time::Duration::from_millis(150),
+            )],
+            sink: Arc::new(crate::NoopSink),
+            history: Some(history),
+            request_ids: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        });
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: body.clone(),
+            content_type: None,
+        })
+        .expect("plan builds");
+
+        let mut record = Record::default();
+        let delta = engine.prepare_delta(&plan, &mut record).await;
+        let DeltaPlan::Delta {
+            body: payload,
+            reused_bytes,
+            ..
+        } = delta
+        else {
+            panic!("expected a delta hit, got {delta:?}");
+        };
+        assert!(reused_bytes > 0, "the base must cover the repeated prefix");
+        assert_eq!(
+            record.delta_reused_bytes, reused_bytes as u64,
+            "the record reports the reuse the plan was built from"
+        );
+
+        let expected =
+            encode_dcz2(&body, &base, pick_delta_level(body.len())).expect("encode at delta level");
+        let at_body_level =
+            encode_dcz2(&body, &base, pick_body_level(body.len())).expect("encode at body level");
+        assert_eq!(pick_delta_level(body.len()), r9842_codec::Level::Better);
+        assert_eq!(pick_body_level(body.len()), r9842_codec::Level::Best);
+        assert!(
+            expected != at_body_level,
+            "fixture must produce distinguishable payloads at L9 vs L19"
+        );
+        assert!(
+            payload.as_ref() == expected.as_slice(),
+            "the engine must encode dcz2 at PickDeltaLevel (L9), not PickLevel (L19): \
+             got {} bytes, expected {} bytes (L19 would be {} bytes)",
+            payload.len(),
+            expected.len(),
+            at_body_level.len()
+        );
+    }
+
+    /// End-to-end arithmetic reproduction of the "HTTPS 直连 still frequent"
+    /// observation: feed the policy the same fit samples the real client made
+    /// (tunnel moves compressed bytes, service moves plaintext) and rank with
+    /// `DeltaPlan::estimate(&plan)` for a 1.8 MB body whose dcz2 payload is
+    /// 1 KB. The old ratio estimate was 300 KB and lost to service; the actual
+    /// encoded size wins for the tunnel.
+    #[test]
+    fn delta_plan_estimate_and_policy_pick_tunnel_over_https_direct() {
+        use std::time::Duration;
+
+        use crate::config::RouteConfig;
+        use crate::route::{RouteObservation, RoutePolicy};
+
+        let direct = RouteConfig::direct("IP 直连", "118.26.39.57:8444");
+        let service = RouteConfig::service("HTTPS 直连", "magpie.aiweb.xin:443");
+        let policy = RoutePolicy::new(&[direct, service]).expect("policy builds");
+        // Three equal-size observations per route exercise the robust mean
+        // throughput fallback: tunnel ~40 KB wire per 3 s, service ~1.85 MB
+        // plaintext per 5 s (the shapes in the client log).
+        for _ in 0..3 {
+            policy.observe_observation(
+                0,
+                RouteObservation {
+                    bytes: 40_000,
+                    elapsed: Duration::from_millis(3_000),
+                    connect: Duration::ZERO,
+                    transfer: Some(Duration::from_millis(3_000)),
+                    latency: None,
+                },
+            );
+            policy.observe_observation(
+                1,
+                RouteObservation {
+                    bytes: 1_850_000,
+                    elapsed: Duration::from_millis(5_000),
+                    connect: Duration::ZERO,
+                    transfer: Some(Duration::from_millis(5_000)),
+                    latency: None,
+                },
+            );
+        }
+        let plaintext_len = 1_800_000usize;
+        let plan = RequestPlan::build(NormalizedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: r9842_wire::Headers::new(),
+            body: vec![b'a'; plaintext_len],
+            content_type: None,
+        })
+        .expect("plan builds");
+        let delta = DeltaPlan::Delta {
+            body: Bytes::from(vec![0u8; 1_024]),
+            base_id: BaseId::hash(b"base"),
+            reused_bytes: 300_000,
+        };
+        let choice = policy
+            .pick_with_sizes(delta.estimate(&plan), plaintext_len as u64, &[])
+            .expect("picks");
+        assert_eq!(choice.route_id, "IP 直连", "{choice:?}");
+        policy.release_reserved(choice.index, choice.reservation_id);
+
+        // The pre-fix figure for this exact request was 0.2 × (1.8 MB − 300 KB)
+        // = 300 KB, which this same fitted policy sends to HTTPS direct.
+        let legacy = RoutePolicy::estimate_bytes(plaintext_len, 300_000);
+        assert_eq!(legacy, 300_000);
+        let wrong = policy
+            .pick_with_sizes(legacy, plaintext_len as u64, &[])
+            .expect("picks");
+        assert_eq!(
+            wrong.route_id, "HTTPS 直连",
+            "the ratio estimate is the arithmetic cause of service winning: {wrong:?}"
+        );
+        policy.release_reserved(wrong.index, wrong.reservation_id);
     }
 
     /// A base hit keeps the dcz2 payload, its `Dcz2` encoding and its base id.

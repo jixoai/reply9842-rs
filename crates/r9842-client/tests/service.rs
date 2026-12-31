@@ -587,19 +587,21 @@ async fn direct_backlog_spills_overflow_to_service() {
         .expect("client starts");
     let policy = Arc::clone(handle.policy());
 
-    // Fit the live policy through its own observation path:
-    // direct: 100 ms overhead, 204.8 B/ms (0.2 KiB/ms)
-    // service: 100 ms overhead, 819.2 B/ms (0.8 KiB/ms)
-    // For a 2 MB plaintext request, direct carries only ~400 KB tunnel bytes:
-    // cost_direct_1 = 100 + 400_000/204.8 ≈ 2.05 s,
+    // Fit the live policy through its own observation path. With the plain
+    // feature policy the request is sent as identity, so the tunnel route
+    // carries the full 2 MB plaintext (not a 20% compression estimate):
+    // direct: 100 ms overhead, 1024 B/ms
+    // service: 100 ms overhead, 819.2 B/ms
+    // For the 2 MB request:
+    // cost_direct_1 = 100 + 2_000_000/1024 ≈ 2.05 s,
     // cost_service  = 100 + 2_000_000/819.2 ≈ 2.54 s -> direct first.
-    // Once the first 400 KB is in flight, direct's next cost ≈ 4.01 s,
+    // Once the first 2 MB is in flight, direct's next cost ≈ 4.01 s,
     // above service, so the second request spills over.
     for kb in [64_u64, 128, 256] {
         policy.observe_success(
             0,
             kb * 1024,
-            Duration::from_secs_f64((100.0 + kb as f64 / 0.2) / 1000.0),
+            Duration::from_secs_f64((100.0 + kb as f64 / 1.0) / 1000.0),
         );
         policy.observe_success(
             1,

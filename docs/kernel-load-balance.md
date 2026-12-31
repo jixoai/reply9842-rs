@@ -76,6 +76,22 @@ w_r = tunnel_bytes     for direct/proxy/relay tunnel routes   # compressed/delta
 w_r = plaintext_bytes  for RouteTarget::Service                # plain HTTPS body
 ```
 
+`tunnel_bytes` is the **actual body payload** of the plan selected for this
+request, not a ratio estimate: `DeltaPlan::estimate` returns the encoded
+`body.len()` for a zstd frame or a dcz2 delta payload, and the plaintext length
+for `Identity` (which sends the body unchanged). The old plaintext heuristic
+`0.2 × (plaintext − reused)` is not applied to an already encoded body: for a
+1.8 MB body compressed by dcz2 to ~1 KB it overpriced the tunnel by ~300× and
+made the plaintext HTTPS service line win the completion-time comparison.
+
+Delta encoding uses the Go `PickDeltaLevel` policy: `pick_delta_level` selects
+zstd level 9 for bodies up to 8 MiB and level 6 above it, never the body-level
+`PickLevel` (level 19 up to 2 MiB). Dictionary hits are level-independent, so
+level 19 only added encoder CPU and memory (measured against the Go reference:
+1.86 MB at L19 took 1.51 s / ~84 MB versus 0.01 s / ~24 MB at L9 under the
+same delta workload), which is what caused the CPU spike under concurrent
+requests. Plain zstd frames without a base still use `pick_body_level`.
+
 In-flight requests already assigned to a route accumulate as backlog `L_r`.
 The predicted completion time of the next request on route `r` is:
 
@@ -132,10 +148,16 @@ aggregate bandwidth.
 ## Tests
 
 - `crates/r9842-client/src/route.rs`: latency+compression priority, service
-  route competition, backlog and concurrency-cap spillover, connect/head-wait
+  route competition, inflated-delta-estimate math reproduction (the old
+  `0.2 × (plaintext − reused)` figure flips the fitted completion winner from
+  tunnel to service), backlog and concurrency-cap spillover, connect/head-wait
   exclusion from bandwidth, small-response latency, outlier resistance, stale
   measurement down-weighting, five-minute sample expiry, failure
   cooldown/recovery, exploration, and snapshot fits.
+- `crates/r9842-client/src/pipeline.rs`: `DeltaPlan::estimate` uses the actual
+  encoded payload size for `Delta`/`Zstd` and plaintext for `Identity`;
+  `prepare_delta` encodes dcz2 with `pick_delta_level` (L9), not
+  `pick_body_level` (L19).
 - `crates/r9842-client/tests/service.rs`: HTTPS forwarding, failover to
   service after direct failure, and completion-time spillover to service while
   direct is saturated.

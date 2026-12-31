@@ -163,8 +163,12 @@ pub const SAMPLE_STALE_AFTER: Duration = Duration::from_secs(60);
 /// A fitted intercept can be clamped to zero and zero-byte requests then have
 /// `cost == 0`; flooring keeps the comparison positive and finite.
 pub const MIN_ESTIMATE_MS: f64 = 1.0;
-/// Phase 1 compressed-size estimate ratio for a request that was not
-/// compressed (zstd on real agent requests lands near this).
+/// Legacy compressed-size ratio for the plaintext-only estimate helper.
+///
+/// [`RoutePolicy::estimate_bytes`] mirrors the Go reference's
+/// `estimateWire` heuristic for callers that have no encoded body yet. Route
+/// selection itself never re-applies this ratio to an encoded
+/// [`crate::pipeline::DeltaPlan`]; it uses the actual encoded payload size.
 pub const ESTIMATE_RATIO: f64 = 0.2;
 /// The reference size the GUI ranks routes by (1 MiB, as the Go reference's
 /// `Estimate(1024*1024)`).
@@ -2071,6 +2075,61 @@ mod tests {
                 Duration::from_secs_f64((overhead_ms + kb as f64 / bandwidth_kib) / 1000.0),
             );
         }
+    }
+
+    /// Mathematical reproduction of the observed "HTTPS 直连 still frequent"
+    /// defect. A tunnel route moving ~40 KB per request in ~3 s has a fitted
+    /// bandwidth of ~13.3 B/ms; a plaintext service route moving ~1.85 MB in
+    /// ~5 s fits ~370 B/ms. The real dcz2 body is ~1 KB, so tunnel wins easily;
+    /// feeding the old `0.2 × (plaintext − reused)` figure (300 KB) flips the
+    /// same policy to service. This pins both the correct comparison and the
+    /// arithmetic of the bug that caused service to win in production.
+    #[test]
+    fn inflated_delta_estimate_flips_tunnel_completion_winner_to_service() {
+        let direct = route("ip-direct", 1.0);
+        let service =
+            crate::config::RouteConfig::service("service-direct", "tunnel.example.com:443");
+        let policy = RoutePolicy::new(&[direct, service]).unwrap();
+        for _ in 0..3 {
+            policy.observe_observation(
+                0,
+                RouteObservation {
+                    bytes: 40_000,
+                    elapsed: Duration::from_millis(4_000),
+                    connect: Duration::ZERO,
+                    transfer: Some(Duration::from_millis(3_000)),
+                    latency: None,
+                },
+            );
+            policy.observe_observation(
+                1,
+                RouteObservation {
+                    bytes: 1_850_000,
+                    elapsed: Duration::from_millis(5_000),
+                    connect: Duration::ZERO,
+                    transfer: Some(Duration::from_millis(5_000)),
+                    latency: None,
+                },
+            );
+        }
+        let plaintext = 1_800_000u64;
+        let actual_tunnel_bytes = 1_024u64;
+        let choice = policy
+            .pick_with_sizes(actual_tunnel_bytes, plaintext, &[])
+            .unwrap();
+        assert_eq!(choice.route_id, "ip-direct", "{choice:?}");
+        policy.release_reserved(choice.index, choice.reservation_id);
+
+        // What the previous DeltaPlan::estimate returned for the same request
+        // (1.8 MB body, 300 KB base reuse): 0.2 × (1.8 MB − 300 KB) = 300 KB.
+        let inflated = RoutePolicy::estimate_bytes(1_800_000, 300_000);
+        assert_eq!(inflated, 300_000);
+        let wrong = policy.pick_with_sizes(inflated, plaintext, &[]).unwrap();
+        assert_eq!(
+            wrong.route_id, "service-direct",
+            "the inflated estimate is the arithmetic reason service won: {wrong:?}"
+        );
+        policy.release_reserved(wrong.index, wrong.reservation_id);
     }
 
     #[test]
