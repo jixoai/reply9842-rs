@@ -820,7 +820,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.10");
+  expect(screen).toContain("v1.0.11");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -932,6 +932,21 @@ test("the shell brand uses the real 9842 logo", async () => {
 /// and returns to the live address without changing the copied URL.
 test("the address chip flashes its copied state", async () => {
   const app = await openApp();
+  // One compact row: the address and its copy icon sit side by side inside
+  // the 26pt chip. A default column View stacked the icon under the text.
+  const chip = app.layout("id:host-chip");
+  const address = app.layout("id:host-chip-address");
+  const icon = app.layout("id:host-chip-icon");
+  expect(chip).not.toBeNull();
+  expect(address).not.toBeNull();
+  expect(icon).not.toBeNull();
+  expect(chip!.height).toBe(26);
+  expect(address!.y).toBeGreaterThanOrEqual(chip!.y);
+  expect(address!.y + address!.height).toBeLessThanOrEqual(chip!.y + chip!.height);
+  expect(icon!.y).toBeGreaterThanOrEqual(chip!.y);
+  expect(icon!.y + icon!.height).toBeLessThanOrEqual(chip!.y + chip!.height);
+  expect(icon!.x).toBeGreaterThanOrEqual(address!.x + address!.width);
+  expect(Math.abs((address!.y + address!.height / 2) - (icon!.y + icon!.height / 2))).toBeLessThan(2);
   await app.press("id:host-chip");
   await app.wait(50);
   expect(app.texts()).toContain("已复制");
@@ -3239,7 +3254,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.10");
+  expect(screen).toContain("当前版本 v1.0.11");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.

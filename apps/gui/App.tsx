@@ -1969,6 +1969,7 @@ function HostChip() {
       testID="host-chip"
       role="button"
       accessibilityLabel="复制地址"
+      class="flex-row items-center"
       tooltip={
         <Tooltip
           placement="bottom"
@@ -1985,6 +1986,8 @@ function HostChip() {
       }
       style={{
         height: 26,
+        flexDirection: "row",
+        alignItems: "center",
         paddingHorizontal: 9,
         gap: 6,
         borderRadius: 11,
@@ -2034,11 +2037,16 @@ function HostChip() {
       >
         {copyFlashActive() ? "已复制" : boundAddress()}
       </Text>
-      <Icon
-        name={copyFlashActive() ? "check" : "copy"}
-        size={12}
-        tint={copyFlashActive() ? token("success") : token("muted-foreground")}
-      />
+      <View
+        testID="host-chip-icon"
+        style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}
+      >
+        <Icon
+          name={copyFlashActive() ? "check" : "copy"}
+          size={12}
+          tint={copyFlashActive() ? token("success") : token("muted-foreground")}
+        />
+      </View>
     </View>
   );
 }
@@ -3017,7 +3025,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.10";
+const GUI_VERSION_FALLBACK = "1.0.11";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
