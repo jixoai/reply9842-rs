@@ -19,7 +19,7 @@ name: release
 #     reply9842-<appver>-macos-aarch64.tar.gz（ad-hoc 签名的 reply9842.app/）
 #     reply9842-<appver>-windows-x86_64.zip（reply9842/ exe + nsh/）
 #   `latest.json` / `latest.json.sig`（签名更新清单，`--base-url` 指向本版本 release）
-#   `SHA256SUMS.txt` 覆盖上面 8 + 2 + 2 = 12 个（不含自身）。
+#   `SHA256SUMS.txt` 覆盖上面 8 + 2 + 2 + install.sh/install.ps1 = 14 个（不含自身）。
 #
 # 稳定更新 feed（客户端设置页与启动检查共用）：
 #   https://github.com/jixoai/reply9842-rs/releases/download/latest/latest.json
@@ -106,7 +106,7 @@ jobs:
           | `reply9842-<GUI 版本>-macos-aarch64.tar.gz` | macOS Apple Silicon | NSH 自动更新归档（`reply9842.app/`） |
           | `reply9842-<GUI 版本>-windows-x86_64.zip` | Windows x86_64 | NSH 自动更新归档（`reply9842/` exe + nsh/） |
           | `latest.json` / `latest.json.sig` | — | NSH 签名更新清单（资产 URL 指向本版本） |
-          | `SHA256SUMS.txt` | — | 上面 8 + 2 + 2 个文件的 SHA-256 |
+          | `SHA256SUMS.txt` | — | 上面 8 + 2 + 2 个文件 + install.sh/install.ps1 的 SHA-256 |
 
           GUI 发布 macOS `.app` bundle 与 Windows 原生 zip 两种；两者都由 nsh
           `package` 生成，Windows 版在 GitHub-hosted windows-latest 上用 MSVC 打包。
@@ -122,6 +122,25 @@ jobs:
           npx reply9842 cli                # 无界面
           npx reply9842 server             # 服务端
           ```
+
+          ### 无需 Node.js：sh / PowerShell 安装
+
+          macOS（Apple Silicon）：
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/jixoai/reply9842-rs/main/scripts/install.sh | sh
+          ```
+
+          Windows（PowerShell 5.1+）：
+
+          ```powershell
+          irm https://raw.githubusercontent.com/jixoai/reply9842-rs/main/scripts/install.ps1 | iex
+          ```
+
+          安装脚本读取最新签名清单，校验 SHA-256, 安装到固定路径
+          （macOS `/Applications/reply9842.app`，Windows
+          `%LOCALAPPDATA%\Programs\reply9842\reply9842.exe`），并注册为系统应用
+          （Windows：开始菜单、App Paths、已安装的应用卸载项）。
           EOF
 
           title="🤖 reply9842-rs $tag (darwin-arm64 + linux-amd64 + windows-amd64 + GUI)"
@@ -903,6 +922,12 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --dir dist --clobber
           ls -la dist
 
+      - name: Copy no-Node installers into dist
+        run: |
+          set -euo pipefail
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+
       - name: Resolve versions
         id: ver
         run: |
@@ -1070,7 +1095,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          # 显式列 12 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
+          # 显式列 14 个文件（不扫 dist/*），既排除 SHA256SUMS.txt 自身，也
           # 不会把重跑时残留的其他文件算进来。格式 `<hash>  <name>`。
           sha256sum \
             cli-darwin-arm64 \
@@ -1083,11 +1108,13 @@ jobs:
             gui-windows-amd64.zip \
             "reply9842-${APPVER}-macos-aarch64.tar.gz" \
             "reply9842-${APPVER}-windows-x86_64.zip" \
+            install.sh \
+            install.ps1 \
             latest.json \
             latest.json.sig > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if [ "$(wc -l < SHA256SUMS.txt)" -ne 12 ]; then
-            echo "::error::SHA256SUMS.txt 行数不是 12"
+          if [ "$(wc -l < SHA256SUMS.txt)" -ne 14 ]; then
+            echo "::error::SHA256SUMS.txt 行数不是 14"
             exit 1
           fi
 
@@ -1098,7 +1125,8 @@ jobs:
           set -euo pipefail
           # 只有滚动/清单文件允许 --clobber；版本归档（8 + 2）从不覆盖。
           gh release upload "$GITHUB_REF_NAME" \
-            dist/latest.json dist/latest.json.sig dist/SHA256SUMS.txt --clobber
+            dist/latest.json dist/latest.json.sig dist/SHA256SUMS.txt \
+            dist/install.sh dist/install.ps1 --clobber
 
       - name: Refresh stable update feed (prerelease tag `latest`)
         env:
@@ -1117,6 +1145,16 @@ jobs:
               dist/latest.json dist/latest.json.sig
           fi
           echo "stable feed: https://github.com/${GITHUB_REPOSITORY}/releases/download/${feed}/latest.json"
+
+      - name: Attach no-Node installers to version release and stable feed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The installer scripts are fetched from main (raw.githubusercontent.com)
+          # and also attached here for version-pinned/offline use. Refresh only the
+          # two script assets on the rolling feed; never version archives.
+          gh release upload latest dist/install.sh dist/install.ps1 --clobber
 
       - name: Publish release (draft → public)
         env:

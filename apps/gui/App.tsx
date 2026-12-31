@@ -2,6 +2,7 @@ import {
   appInfo,
   Clipboard,
   effect,
+  Image,
   mount,
   platform,
   Scroll,
@@ -21,12 +22,13 @@ import { Application, Tray, Window, isAvailable } from "nsh/desktop";
 import { host as nshHost } from "nsh";
 import { Switch, Tooltip } from "nsh/base";
 import * as updater from "nsh/updater";
-import { Listener, TrayNative } from "reply9842-native";
+import { InstallNative, Listener, TrayNative } from "reply9842-native";
 import {
   AppShell,
   Button as GlassButton,
   DOCK_HEIGHT,
   DOCK_RAMP_HEIGHT,
+  Icon,
   IconButton as GlassIconButton,
   Input,
   Select,
@@ -36,6 +38,7 @@ import {
   type NavItem,
   type ShellItem,
 } from "./solid-glass";
+import appIcon from "./assets/icon.svg";
 import trayIcon from "./assets/tray.svg";
 import {
   drawTrayBitmap,
@@ -1933,35 +1936,65 @@ function localUrl(): string {
   return `http://${boundAddress()}`;
 }
 
+/// The application's real 9842 mark, shared by the main shell and the route
+/// editor's compact window. `ShellBrand.logo` takes the node directly, so the
+/// brand mark matches the Dock/taskbar icon instead of the legacy letter tile.
+function BrandMark(props: { size: number; testID?: string }) {
+  return (
+    <Image
+      src={appIcon}
+      testID={props.testID ?? "brand-mark"}
+      accessible={false}
+      style={{ width: props.size, height: props.size, objectFit: "contain" }}
+    />
+  );
+}
+
+/// Whether the copy confirmation is still showing.
+function copyFlashActive(): boolean {
+  return copied() && Date.now() - copiedAt < COPIED_MS;
+}
+
 /// The address chip: what a client points at, one press to copy it.
 ///
-/// The Go `hostChip` (`view.go:212`) contract, kept:
-///
-/// ```text
-/// 默认   地址（等宽数字）+ 复制图标
-/// 悬停   底色抬亮一档（整块都是可点区域）
-/// 点击   复制完整 URL，文字变「已复制」、图标变对勾，1.6 秒后复原
-/// ```
-///
-/// The scheme is hidden and only the host:port is printed (Go does the same):
-/// the chip sits in a 48pt bar next to the tabs, and a full URL there would
-/// eat the space the port needs — but the **copy** carries the full URL, so
-/// pasting it into a client works.
-///
-/// The icon is drawn as a glyph rather than an asset: this app has no SVG
-/// pipeline, and `⧉`/`✓` are the two the Go panel's `iconCopy`/`iconCheck`
-/// draw. A toast is not used for failure — the Go panel's `noticeLine` is,
-/// and that is where a clipboard refusal goes (`showNotice`).
+/// The scheme is hidden and only the host:port is printed: the chip sits in
+/// the 44pt toolbar next to the tabs, and a full URL there would eat the
+/// space the port needs — but the **copy** carries the full URL, so pasting
+/// it into a client works. The chip is the same 26pt glass control as the
+/// power switch beside it: a Lucide copy/check icon replaces the old font
+/// glyph (`⧉`/`✓`), which rendered differently across platforms.
 function HostChip() {
   return (
     <View
       testID="host-chip"
       role="button"
       accessibilityLabel="复制地址"
-      class="flex-row items-center rounded-(--radius-control) border border-glass-edge bg-panel"
-      style={{ height: 22, paddingHorizontal: 7, gap: 5 }}
-      hoverStyle={{ backgroundColor: token("hover") }}
-      activeStyle={{ backgroundColor: token("selected") }}
+      tooltip={
+        <Tooltip
+          placement="bottom"
+          class="rounded-(--radius-control) border bg-popover px-2 py-1"
+          style={{
+            borderColor: token("popover-edge"),
+            boxShadow: [{ x: 0, y: 6, blur: 18, color: token("glass-shade") }],
+          }}
+        >
+          <Text class="text-popover-foreground" style={{ fontSize: 10.5, lineHeight: 15, numberOfLines: 1 }}>
+            {`点击复制 ${localUrl()}`}
+          </Text>
+        </Tooltip>
+      }
+      style={{
+        height: 26,
+        paddingHorizontal: 9,
+        gap: 6,
+        borderRadius: 11,
+        borderCurve: "continuous",
+        backgroundColor: token("glass-control"),
+        backdropFilter: "blur(14px)",
+        boxShadow: `inset 0 1px 0 ${token("glass-rim")}, 0 0 0 1px ${token("glass-edge")}, 0 1px 2px ${token("glass-contact")}`,
+      }}
+      hoverStyle={{ backgroundColor: token("glass-state") }}
+      activeStyle={{ backgroundColor: token("glass-state-armed") }}
       onPress={() => {
         // Read the same live address the chip renders; a port change between
         // frames must reach the clipboard too.
@@ -1988,29 +2021,24 @@ function HostChip() {
           `18901` while the click copied a different bound port. */}
       <Text
         testID="host-chip-address"
-        class={copied() && Date.now() - copiedAt < COPIED_MS
-          ? "text-foreground"
-          : "text-muted-foreground"}
+        class={copyFlashActive() ? "text-foreground" : "text-foreground"}
         style={{
-          fontSize: 10,
+          fontSize: 11,
+          lineHeight: 16,
+          fontWeight: "500",
+          color: copyFlashActive() ? token("success") : token("foreground"),
           fontFamily: token("font-mono"),
           fontVariant: ["tabular-nums"],
           numberOfLines: 1,
         }}
       >
-        {copied() && Date.now() - copiedAt < COPIED_MS ? "已复制" : boundAddress()}
+        {copyFlashActive() ? "已复制" : boundAddress()}
       </Text>
-      <Text
-        class="text-muted-foreground"
-        style={{
-          fontSize: 10,
-          color: copied() && Date.now() - copiedAt < COPIED_MS
-            ? token("success")
-            : undefined,
-        }}
-      >
-        {copied() && Date.now() - copiedAt < COPIED_MS ? "✓" : "⧉"}
-      </Text>
+      <Icon
+        name={copyFlashActive() ? "check" : "copy"}
+        size={12}
+        tint={copyFlashActive() ? token("success") : token("muted-foreground")}
+      />
     </View>
   );
 }
@@ -2721,7 +2749,7 @@ function RouteEditor(props: {
       testID="route-editor"
       title="编辑线路"
       windowBackdrop={props.windowBackdrop}
-      brand={{ name: "reply9842", glyph: "R" }}
+      brand={{ name: "reply9842", logo: <BrandMark size={18} testID="route-editor-brand-mark" /> }}
       footer={
         <>
           <GlassButton
@@ -2989,7 +3017,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.9";
+const GUI_VERSION_FALLBACK = "1.0.10";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
@@ -4214,7 +4242,44 @@ async function setTrayBitmap(
   }
 }
 
+/// One-time install maintenance for packaged builds.
+///
+/// Old launchers installed the GUI under a versioned cache path
+/// (`.../rs/<version>/gui`); the NSH updater then updates that path in place,
+/// so the versioned location survived every upgrade. On launch, a packaged
+/// build outside the fixed OS path copies itself to the fixed path, registers
+/// the OS application, and restarts from there once this process exits. A
+/// build already at the fixed path refreshes its registration and removes
+/// stale versioned copies. Development/test runs (`nsh run`/`nsh test`) have
+/// `appInfo().development === true` and never touch the filesystem.
+let installMaintenanceDone = false;
+function ensureFixedInstall(): void {
+  if (installMaintenanceDone) return;
+  installMaintenanceDone = true;
+  try {
+    if (appInfo().development) return;
+    if (InstallNative.needsMigration()) {
+      let relaunched = false;
+      try {
+        relaunched = InstallNative.migrateAndRelaunch();
+      } catch (error) {
+        showNotice(
+          `迁移到系统应用目录失败：${error instanceof Error ? error.message : String(error)}`,
+          true,
+        );
+        return;
+      }
+      if (relaunched) Application.quit();
+      return;
+    }
+    InstallNative.maintain();
+  } catch {
+    // Registration is best-effort: never keep the app from starting.
+  }
+}
+
 function App() {
+  ensureFixedInstall();
   const tab = signal<ShellPage>("panel");
   // The settings tab edits one route, so selection lives here: the route rows
   // in 设置 and the settings pane must name the same route. The default is the
@@ -4459,7 +4524,7 @@ function App() {
           onNavigate={(id) =>
             tab.set(id === "settings" || id === "requests" ? id : "panel")
           }
-          brand={{ name: "reply9842", glyph: "R" }}
+          brand={{ name: "reply9842", logo: <BrandMark size={24} testID="brand-mark" /> }}
           // The panel is a dark, measurement-first screen (the Go panel's
           // material); a light/dark toggle in the chrome would offer an
           // appearance this app has never shipped or tested.
@@ -4468,9 +4533,11 @@ function App() {
             <View class="flex-row items-center" style={{ gap: 8 }}>
               <HostChip />
               <GlassIconButton
+                testID="kernel-toggle"
                 icon={running() ? "square" : "play"}
                 accessibilityLabel={running() ? "停止" : "启动"}
-                variant={running() ? "primary" : "secondary"}
+                tooltip={running() ? "停止本地隧道" : "启动本地隧道"}
+                variant={running() ? "secondary" : "primary"}
                 size="sm"
                 onPress={toggleKernel}
               />

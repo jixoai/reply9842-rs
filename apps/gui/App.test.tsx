@@ -820,7 +820,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.9");
+  expect(screen).toContain("v1.0.10");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -915,6 +915,39 @@ test("the route mix strip names every route that carried bytes", async () => {
   expect(screen).toContain("代理");
   // The bigger carrier first, and its share is a whole percent.
   expect(screen).toMatch(/代理 \d+%/);
+});
+
+/// The shell's brand mark is the app's real 9842 artwork, not a letter tile:
+/// the main shell and the route-editor compact window both render the shared
+/// BrandMark node through `ShellBrand.logo`.
+test("the shell brand uses the real 9842 logo", async () => {
+  const app = await openApp();
+  expect(app.shows("id:brand-mark")).toBe(true);
+  await app.press("设置");
+  await openRouteEditor(app, 0);
+  expect(app.shows("id:route-editor-brand-mark")).toBe(true);
+});
+
+/// The address chip is a Solid Glass-sized control: its click flashes 已复制
+/// and returns to the live address without changing the copied URL.
+test("the address chip flashes its copied state", async () => {
+  const app = await openApp();
+  await app.press("id:host-chip");
+  await app.wait(50);
+  expect(app.texts()).toContain("已复制");
+  await app.wait(1700);
+  expect(app.texts().some((text) => /^127\.0\.0\.1:\d+$/.test(text))).toBe(true);
+});
+
+/// The power control keeps a stable test id while its accessible name follows
+/// the running state.
+test("the power control switches its accessible action with the state", async () => {
+  const app = await openApp();
+  expect(app.shows("id:kernel-toggle")).toBe(true);
+  await app.press("停止");
+  expect(app.texts().join("\n")).toContain("未运行");
+  await app.press("启动");
+  expect(app.texts().join("\n")).toContain("运行中");
 });
 
 /// The power button stops and restarts the kernel; the footer follows.
@@ -3206,7 +3239,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.9");
+  expect(screen).toContain("当前版本 v1.0.10");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.

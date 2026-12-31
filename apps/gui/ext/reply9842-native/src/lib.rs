@@ -43,6 +43,7 @@ use r9842_client::{
     RouteSnapshot, Toggle,
 };
 
+mod install_native;
 mod tray_native;
 
 /// Deadline for the one-shot probe's dial (DNS, TCP, TLS and `HELLO`).
@@ -69,6 +70,7 @@ const PROTOCOL_LABEL: &str = "reply9842/3";
 #[native_module("reply9842-native")]
 fn native(registry: &mut Registry) {
     registry.class::<Listener>();
+    registry.module::<install_native::InstallNative>();
     registry.module::<tray_native::TrayNative>();
     // Headless runs (`nsh test`) only: the driver installs this fake before
     // the app starts, and a test feeds it synthetic kernel events
