@@ -13,32 +13,36 @@
 /// ```
 ///
 /// The menu bar image is **self-drawn** to a fixed 112 × 22 point template
-/// bitmap: the run's saved-traffic percentage on the left, the 9842 logo in
-/// the middle, and the two fixed-width live rates stacked on the right. A
-/// variable text title would change the status item's width on every update
-/// and make the menu bar jump. The menu carries the run's state line and the
-/// hour's saving as **disabled** rows — they are readings, not commands, and a
-/// menu item that looks pressable but does nothing is a lie about what the
-/// menu can do.
+/// bitmap: the recent window's saved-traffic percentage on the left, the 9842
+/// logo in the middle, and the two fixed-width live rates stacked on the
+/// right. A variable text title would change the status item's width on every
+/// update and make the menu bar jump. The menu carries the run's state line
+/// and the recent window's saving as **disabled** rows — they are readings,
+/// not commands, and a menu item that looks pressable but does nothing is a
+/// lie about what the menu can do.
 ///
 /// # Where the bitmap's numbers come from
 ///
-/// The savings share and rates are the **run's** cumulative counters
-/// (`upRaw`/`upWire` and `downRaw`/`downWire` from the native listener, the
-/// same pair the footer's rate is sloped from), never the 50-entry ring: the
-/// ring forgets, the counters do not, and a "how much has this saved" figure
-/// that shrinks when old records fall out of the ring would be a claim about
-/// the wrong span. The menu's hour line is the **window** (`VOLUME_WINDOW_MS`), which is
-/// a different span on purpose — "最近 1 小时" says so in its own words, so the
-/// two figures cannot be read as the same one.
+/// The saving share is computed over the **most recent 50 requests** — the
+/// same bounded ring the panel's request page lists (`最近 50 条`), newest
+/// first, completed requests only — rather than the listener's cumulative run
+/// counters. That keeps the menu bar on the same span the reader sees in the
+/// request list instead of a run-long average that outlives the rows it was
+/// summed from. The rates remain live slopes of the cumulative tunnel
+/// counters: a rate over a bounded ring would be a different reading.
 import type { CanvasRenderingContext2D, ImageAsset } from "nsh";
 import type { MenuItem } from "nsh/desktop";
-import { VOLUME_WINDOW_MS, duration, formatBytes, grouped } from "./ledger";
+import { duration, formatBytes, grouped } from "./ledger";
 
 /// What the pointer shows when it rests on the icon: the app and the port a
 /// client is pointed at, because "which port is this" is the one fact a
 /// reader of the menu bar cannot otherwise get.
 export const TRAY_TOOLTIP_PORT = 18901;
+
+/// The number of recent requests the tray's saving statistic covers — the
+/// same 50-record ring the panel's request page shows (the native listener's
+/// `RECENT_CAPACITY`).
+export const TRAY_RECENT_LIMIT = 50;
 
 /// The tray bitmap is a macOS template image: drawn pure black with an alpha
 /// mask, and tinted by AppKit to pure white on a dark menu bar or pure black
@@ -58,26 +62,19 @@ export type TrayFacts = {
   port: number;
   /// Seconds the kernel has been up (the listener's `uptime`).
   uptime: number;
-  /// The run's cumulative plaintext uplink bytes.
-  upRaw: number;
-  /// The run's cumulative tunnel uplink bytes.
-  upWire: number;
-  /// The run's cumulative plaintext downlink bytes.
-  downRaw: number;
-  /// The run's cumulative tunnel downlink bytes.
-  downWire: number;
   /// The footer's live uplink slope, `null` before a baseline exists.
   upPerSecond: number | null;
   /// The footer's live downlink slope, `null` before a baseline exists.
   downPerSecond: number | null;
-  /// The recent requests, for the hour line.
+  /// The recent requests, newest first (at most `TRAY_RECENT_LIMIT`): the
+  /// ring the bitmap percentage and the menu's saving line both read.
   records: readonly TrayRecord[];
   /// Whether the system opens the app at login, as last read.
   launchAtLogin: boolean;
 };
 
-/// The two fields of a record the hour line needs.
-export type TrayRecord = { ok: boolean; upRaw: number; upWire: number; timeMs: number };
+/// The fields of a record the tray's saving statistic needs.
+export type TrayRecord = { ok: boolean; upRaw: number; upWire: number };
 
 /// The saving as a share of the plaintext: `0.919` for the maintainer's measured
 /// pair. `null` when there is no plaintext to compare against (nothing has
@@ -114,10 +111,11 @@ export function sharePercent(share: number): string {
 ///                 ↓ 00.00kb
 /// ```
 ///
-/// The percentage is the run's cumulative upload saving (the same arithmetic
-/// the panel reports as `省下`); the 9842 mark is the app logo; the right side
-/// carries the two fixed-width live rates. The bitmap is pure black + alpha
-/// so macOS can tint it to the menu bar's foreground colour (white or black).
+/// The percentage is the upload saving over the recent 50-request window (the
+/// same arithmetic the panel reports as `省下` over its 50-record ring); the
+/// 9842 mark is the app logo; the right side carries the two fixed-width live
+/// rates. The bitmap is pure black + alpha so macOS can tint it to the menu
+/// bar's foreground colour (white or black).
 export const TRAY_BITMAP_WIDTH = 112;
 export const TRAY_BITMAP_HEIGHT = 22;
 export const TRAY_BITMAP_FONT = "600 9px ui-monospace, Menlo, monospace";
@@ -159,8 +157,8 @@ export type TrayRateRow = {
 export type TrayBitmapModel = {
   width: number;
   height: number;
-  /// The run's cumulative upload saving, right-aligned left of the logo:
-  /// `85.8 %`, or `-- %` before any plaintext has been measured.
+  /// The recent window's upload saving, right-aligned left of the logo:
+  /// `85.8 %`, or `-- %` before any completed request has been measured.
   percentText: string;
   /// The 9842 logo's square frame in points.
   logo: { x: number; y: number; size: number };
@@ -202,10 +200,13 @@ export function formatTrayPercent(raw: number, wire: number): string {
 /// The text and logo frame values the tray bitmap draws from one set of facts.
 export function trayBitmapModel(facts: TrayFacts): TrayBitmapModel {
   const active = facts.running;
+  const totals = active
+    ? recentTotals(facts.records)
+    : { requests: 0, upRaw: 0, upWire: 0 };
   return {
     width: TRAY_BITMAP_WIDTH,
     height: TRAY_BITMAP_HEIGHT,
-    percentText: formatTrayPercent(active ? facts.upRaw : 0, active ? facts.upWire : 0),
+    percentText: formatTrayPercent(totals.upRaw, totals.upWire),
     logo: { x: TRAY_LOGO_X, y: TRAY_LOGO_Y, size: TRAY_LOGO_SIZE },
     rows: [
       {
@@ -267,25 +268,25 @@ export function trayTooltip(facts: TrayFacts): string {
   return `reply9842 · 127.0.0.1:${port}`;
 }
 
-/// The last hour's completed requests, summed — the menu's second reading.
+/// The most recent 50 completed requests, summed — the tray's saving
+/// statistic, shared by the bitmap percentage and the menu's line.
 ///
-/// Failed records are skipped entirely: a failed request moved no bytes (the
-/// same rule `sumRecords` follows), and counting it as an attempt would make
-/// the line's `N 次请求` disagree with the bytes beside it. An hour with no
-/// completed request prints `无请求` rather than a `0 B` that looks like a
-/// measurement.
-export function hourTotals(records: readonly TrayRecord[], now: number): {
+/// `records` is newest-first (the native ring's order); slicing to
+/// [`TRAY_RECENT_LIMIT`] keeps the window explicit even when a caller passes a
+/// longer list. Failed records are skipped entirely: a failed request moved no
+/// bytes (the same rule `sumRecords` follows), and counting it would let an
+/// attempt with a planned body inflate the saving. No completed request prints
+/// `无请求` rather than a `0 B` that looks like a measurement.
+export function recentTotals(records: readonly TrayRecord[]): {
   requests: number;
   upRaw: number;
   upWire: number;
 } {
-  const start = now - VOLUME_WINDOW_MS;
   let requests = 0;
   let upRaw = 0;
   let upWire = 0;
-  for (const record of records) {
+  for (const record of records.slice(0, TRAY_RECENT_LIMIT)) {
     if (!record.ok) continue;
-    if (!(record.timeMs >= start) || record.timeMs > now) continue;
     requests += 1;
     upRaw += record.upRaw;
     upWire += record.upWire;
@@ -293,22 +294,24 @@ export function hourTotals(records: readonly TrayRecord[], now: number): {
   return { requests, upRaw, upWire };
 }
 
-/// The menu's hour line: `最近 1 小时：省 27 KB（91.9%）`.
+/// The menu's statistics line: `最近 50 条：省 27 KB（91.9%）`.
 ///
-/// Three cases, each named: no requests, a saving, an overhead. The
-/// percentage is the same `sharePercent` the bitmap uses, so the two can never
-/// disagree about the same arithmetic.
-export function hourLine(records: readonly TrayRecord[], now: number): string {
-  const totals = hourTotals(records, now);
-  if (totals.requests === 0) return "最近 1 小时：无请求";
+/// The label names the 50-record window, the same span the bitmap percentage
+/// and the request page use. Three cases, each named: no requests, a saving,
+/// an overhead. The percentage is the same `sharePercent` the bitmap uses, so
+/// the two can never disagree about the same arithmetic.
+export function recentLine(records: readonly TrayRecord[]): string {
+  const label = `最近 ${TRAY_RECENT_LIMIT} 条`;
+  const totals = recentTotals(records);
+  if (totals.requests === 0) return `${label}：无请求`;
   const saved = totals.upRaw - totals.upWire;
-  if (!(totals.upRaw > 0)) return `最近 1 小时：${totals.requests} 次请求，未计体积`;
+  if (!(totals.upRaw > 0)) return `${label}：${totals.requests} 次请求，未计体积`;
   const share = runShare(totals.upRaw, totals.upWire);
   if (saved > 0) {
-    return `最近 1 小时：省 ${formatBytes(saved)}（${sharePercent(share as number)}）`;
+    return `${label}：省 ${formatBytes(saved)}（${sharePercent(share as number)}）`;
   }
-  if (saved < 0) return `最近 1 小时：多花 ${formatBytes(-saved)}`;
-  return `最近 1 小时：${grouped(totals.upRaw)} B 分文未省`;
+  if (saved < 0) return `${label}：多花 ${formatBytes(-saved)}`;
+  return `${label}：${grouped(totals.upRaw)} B 分文未省`;
 }
 
 /// The menu's state line: `运行中 · 18901 · 已运行 01:54`, or the stopped
@@ -344,7 +347,7 @@ export type TrayHandlers = {
 /// 打开面板
 /// ─────────────
 /// 运行中 · 18901 · 已运行 01:54        (a reading, disabled)
-/// 最近 1 小时：省 27 KB（91.9%）      (a reading, disabled)
+/// 最近 50 条：省 27 KB（91.9%）        (a reading, disabled)
 /// ─────────────
 /// 停止 / 启动
 /// 开机启动                              (checkable)
@@ -361,7 +364,7 @@ export function trayMenu(facts: TrayFacts, handlers: TrayHandlers): MenuItem[] {
     { label: "打开面板", onSelect: handlers.open },
     { type: "separator" },
     { label: statusLine(facts), disabled: true },
-    { label: hourLine(facts.records, Date.now()), disabled: true },
+    { label: recentLine(facts.records), disabled: true },
     { type: "separator" },
     { label: facts.running ? "停止" : "启动", onSelect: handlers.toggle },
     {

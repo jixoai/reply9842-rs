@@ -14,7 +14,7 @@
 ///
 /// ## 版本比较
 ///
-/// 更新的是 **GUI 应用版本**（`apps/gui/nsh.json` 的 `version`，当前 1.0.12，
+/// 更新的是 **GUI 应用版本**（`apps/gui/nsh.json` 的 `version`，当前 1.0.13，
 /// 与 npm 包版本保持一致），不是仓库的 `v0.2.x` tag。NSH updater 拿安装包的
 /// 版本与清单里的 `version` 比较；`build` 只在打包时单调递增，供人排查。
 

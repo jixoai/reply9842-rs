@@ -79,8 +79,9 @@ import {
   drawTrayBitmap,
   formatTrayPercent,
   formatTrayRate,
-  hourLine,
   parseTrayRefreshMs,
+  recentLine,
+  recentTotals,
   runShare,
   sharePercent,
   statusLine,
@@ -89,6 +90,7 @@ import {
   TRAY_LOGO_SIZE,
   TRAY_LOGO_X,
   TRAY_LOGO_Y,
+  TRAY_RECENT_LIMIT,
   TRAY_TEMPLATE_INK,
   trayBitmapModel,
   trayBitmapText,
@@ -820,7 +822,7 @@ test("the panel is two charts, in the Go panel's order and nothing else", async 
 
   // The footer carries the state, the transport and the rate.
   expect(screen).toContain("运行中");
-  expect(screen).toContain("v1.0.12");
+  expect(screen).toContain("v1.0.13");
   // The address chip is in the title bar.
   expect(app.shows("id:host-chip")).toBe(true);
 });
@@ -2108,28 +2110,31 @@ function halfHourAfter(label: string): string {
 // against the packaged app on port 18901.
 
 /// The facts a running kernel with the maintainer's measured pair produces.
+///
+/// The saving statistic comes from the recent-record ring, not cumulative
+/// counters: the three measured requests summed are 320,559 B in and 45,493 B
+/// on the wire (85.8% saved).
 function runningFacts(overrides: Partial<TrayFacts> = {}): TrayFacts {
   return {
     running: true,
     failed: false,
     port: 18901,
     uptime: 114,
-    // The three measured requests summed: 320,559 B in, 45,493 B on the wire.
-    upRaw: 320_559,
-    upWire: 45_493,
-    downRaw: 80_000,
-    downWire: 46_400,
     upPerSecond: null,
     downPerSecond: null,
-    records: [],
+    records: [
+      trayRecord({ upRaw: 103_883, upWire: 38_244 }),
+      trayRecord({ upRaw: 103_883, upWire: 1_801 }),
+      trayRecord({ upRaw: 112_793, upWire: 5_448 }),
+    ],
     launchAtLogin: false,
     ...overrides,
   };
 }
 
-/// A record for the tray's hour line (the two byte ends and when).
+/// A record for the tray's 50-record window (the two byte ends and outcome).
 function trayRecord(overrides: Partial<TrayRecord> = {}): TrayRecord {
-  return { ok: true, upRaw: 0, upWire: 0, timeMs: Date.now(), ...overrides };
+  return { ok: true, upRaw: 0, upWire: 0, ...overrides };
 }
 
 /// `runShare` is the saving as a share of the plaintext, signed.
@@ -2174,14 +2179,12 @@ test("the tray bitmap states the saving, logo and rates in a fixed frame", () =>
   expect(trayBitmapText(runningFacts())).toBe("85.8 % 9842\n↑ 00.00kb\n↓ 00.00kb");
 
   // Nothing measured yet: a placeholder percentage, never a fabricated 0.0%.
-  const empty = trayBitmapModel(
-    runningFacts({ upRaw: 0, upWire: 0, downRaw: 0, downWire: 0, upPerSecond: null, downPerSecond: null }),
-  );
+  const empty = trayBitmapModel(runningFacts({ records: [], upPerSecond: null, downPerSecond: null }));
   expect(empty.percentText).toBe("-- %");
   expect(empty.rows[0].rateText).toBe("↑ 00.00kb");
   expect(empty.rows[1].rateText).toBe("↓ 00.00kb");
 
-  // Stopped: same frame, same placeholder values.
+  // Stopped: same frame, same placeholder values even with history in the ring.
   expect(trayBitmapText(runningFacts({ running: false }))).toBe(
     "-- % 9842\n↑ 00.00kb\n↓ 00.00kb",
   );
@@ -2193,7 +2196,9 @@ test("the tray percentage floors and clamps", () => {
   expect(formatTrayPercent(100, 50)).toBe("50.0 %");
   expect(formatTrayPercent(0, 0)).toBe("-- %");
   expect(formatTrayPercent(72, 338)).toBe("0.0 %");
-  expect(trayBitmapModel(runningFacts({ upRaw: 72, upWire: 338 })).percentText).toBe("0.0 %");
+  expect(
+    trayBitmapModel(runningFacts({ records: [trayRecord({ upRaw: 72, upWire: 338 })] })).percentText,
+  ).toBe("0.0 %");
 });
 
 /// The live rate text is fixed-width, two decimals, kb/mb.
@@ -2272,43 +2277,92 @@ test("the status line states running, the port and the uptime", () => {
   expect(statusLine(runningFacts({ uptime: 3725 }))).toBe("运行中 · 18901 · 已运行 01:02:05");
 });
 
-/// The hour line names its own span and its own three cases.
+/// The recent-50 line names its own span and its own three cases.
 ///
-/// The figure is the **window** (the last hour of the record ring), not the
-/// run's cumulative counters: `最近 1 小时` says so, so it cannot be read as
-/// the title's run figure. Failed records move nothing and are skipped for
-/// bytes, the same rule `sumRecords` follows.
-test("the hour line states the window's saving, or that there was none", () => {
-  const now = 1_700_000_000_000;
-
+/// The figure is the **recent 50-record window** (the same ring the request
+/// page lists as `最近 50 条`), not the run's cumulative counters and not a
+/// clock-based hour: the label says `最近 50 条` so it cannot be read as a
+/// run-wide average. Failed records move nothing and are skipped for bytes,
+/// the same rule `sumRecords` follows.
+test("the recent-50 line states the window's saving, or that there was none", () => {
   // No requests at all: named, not a `0 B` that looks like a measurement.
-  expect(hourLine([], now)).toBe("最近 1 小时：无请求");
+  expect(recentLine([])).toBe("最近 50 条：无请求");
 
-  // One measured request inside the hour: 103,883 B → 1,801 B.
-  expect(hourLine([trayRecord({ timeMs: now - 60_000, upRaw: 103_883, upWire: 1_801 })], now)).toBe(
-    "最近 1 小时：省 100 KB（98.2%）",
+  // One measured request: 103,883 B → 1,801 B.
+  expect(recentLine([trayRecord({ upRaw: 103_883, upWire: 1_801 })])).toBe(
+    "最近 50 条：省 100 KB（98.2%）",
   );
 
   // An overhead: 72 B → 338 B, in the direction it happened.
-  expect(hourLine([trayRecord({ timeMs: now - 60_000, upRaw: 72, upWire: 338 })], now)).toBe(
-    "最近 1 小时：多花 266 B",
+  expect(recentLine([trayRecord({ upRaw: 72, upWire: 338 })])).toBe(
+    "最近 50 条：多花 266 B",
   );
 
-  // A record older than the hour is not in the window.
-  expect(hourLine([trayRecord({ timeMs: now - 61 * 60 * 1000, upRaw: 5_000, upWire: 500 })], now)).toBe(
-    "最近 1 小时：无请求",
+  // A completed request with no body bytes is counted, not called a saving.
+  expect(recentLine([trayRecord({ upRaw: 0, upWire: 0 })])).toBe(
+    "最近 50 条：1 次请求，未计体积",
+  );
+
+  // Equal bytes: nothing saved, stated as bytes rather than a fake percentage.
+  expect(recentLine([trayRecord({ upRaw: 72, upWire: 72 })])).toBe(
+    "最近 50 条：72 B 分文未省",
   );
 
   // A failed record is not bytes.
+  expect(recentLine([trayRecord({ ok: false, upRaw: 9_999, upWire: 99 })])).toBe(
+    "最近 50 条：无请求",
+  );
+});
+
+/// The saving window is the newest 50 records, regardless of their age, and
+/// records past the 50th are ignored — matching the panel's `最近 50 条`.
+test("the tray saving window keeps exactly the newest 50 records", () => {
+  // 50 mild records plus one older huge record: the older one falls outside
+  // the window and must not move the share.
+  const records = Array.from({ length: TRAY_RECENT_LIMIT }, () =>
+    trayRecord({ upRaw: 1_000, upWire: 100 }),
+  );
+  records.push(trayRecord({ upRaw: 1_000_000, upWire: 0 }));
+  expect(recentTotals(records)).toEqual({
+    requests: 50,
+    upRaw: 50_000,
+    upWire: 5_000,
+  });
+  expect(recentLine(records)).toBe("最近 50 条：省 44 KB（90%）");
+  expect(trayBitmapModel(runningFacts({ records })).percentText).toBe("90.0 %");
+
+  // A failed entry still occupies one of the 50 rows, so only 49 completed
+  // requests contribute and the older 51st record stays outside the window.
+  const withFailure = [trayRecord({ ok: false, upRaw: 500_000, upWire: 0 })];
+  for (let i = 0; i < 50; i += 1) {
+    withFailure.push(trayRecord({ upRaw: 1_000, upWire: 100 }));
+  }
+  expect(recentTotals(withFailure)).toEqual({
+    requests: 49,
+    upRaw: 49_000,
+    upWire: 4_900,
+  });
+  // Age plays no part: a record from hours ago is still in the ring window.
   expect(
-    hourLine([trayRecord({ ok: false, timeMs: now - 1_000, upRaw: 9_999, upWire: 99 })], now),
-  ).toBe("最近 1 小时：无请求");
+    recentLine([trayRecord({ upRaw: 5_000, upWire: 500 }), trayRecord({ upRaw: 9_999, upWire: 0 })]),
+  ).toBe("最近 50 条：省 14 KB（96.6%）");
+});
+
+/// A stopped kernel's tray still shows no saving percentage, and its menu
+/// keeps the recent window's reading.
+test("a stopped kernel's bitmap is a placeholder while its menu keeps the window", () => {
+  const facts = runningFacts({
+    running: false,
+    records: [trayRecord({ upRaw: 10_000, upWire: 1_000 })],
+  });
+  expect(trayBitmapModel(facts).percentText).toBe("-- %");
+  expect(recentLine(facts.records)).toBe("最近 50 条：省 8.8 KB（90%）");
 });
 
 /// The menu is the mac order, and every pressable row is wired.
 ///
 /// ```text
-/// 打开面板 / ─ / status / hour / ─ / 停止|启动 / 开机启动 / ─ / 退出
+/// 打开面板 / ─ / status / recent 50 / ─ / 停止|启动 / 开机启动 / ─ / 退出
 /// ```
 ///
 /// The readings sit disabled between separators: a row that opens nothing must
@@ -2339,7 +2393,7 @@ test("the menu's rows are in the mac order and each command does something", () 
   // The readings are labelled with the real facts and disabled.
   expect((menu[2] as { label?: string }).label).toBe("运行中 · 18901 · 已运行 01:54");
   expect((menu[2] as { disabled?: boolean }).disabled).toBe(true);
-  expect((menu[3] as { label?: string }).label).toBe("最近 1 小时：省 8.8 KB（90%）");
+  expect((menu[3] as { label?: string }).label).toBe("最近 50 条：省 8.8 KB（90%）");
   expect((menu[3] as { disabled?: boolean }).disabled).toBe(true);
 
   // The two switches name the action they will take.
@@ -2374,14 +2428,14 @@ test("a stopped menu offers 启动, and 开机启动 mirrors the system", () => 
   expect(calls).toEqual(["login:false"]);
 });
 
-/// The tray and the panel describe **one** run, not two.
+/// The tray and the panel describe **one** recent window, not two.
 ///
 /// The menu bar's share is the same arithmetic the volume card's summary
-/// prints, over the same counters: a bitmap that disagreed with the panel
-/// would be a second, false account of the same bytes. This reads the panel
-/// first (through the native `push` fake), then the facts the tray would get
-/// for the same state.
-test("the tray bitmap and the panel agree about the run's saving", async () => {
+/// prints, over the same recent 50-record ring: a bitmap that disagreed with
+/// the panel would be a second, false account of the same bytes. This reads
+/// the panel first (through the native `push` fake), then the facts the tray
+/// would get for the same state.
+test("the tray bitmap and the panel agree about the recent 50-record saving", async () => {
   const app = await openApp();
   await app.fake("reply9842-native/accumulator", "push", [asRecord(0)]);
   await app.fake("reply9842-native/accumulator", "push", [asRecord(1)]);
@@ -2389,18 +2443,29 @@ test("the tray bitmap and the panel agree about the run's saving", async () => {
   await app.wait(1200);
 
   const screen = app.texts().join("\n");
-  // The panel's retention line: 320,559 B in, 45,493 B on the wire.
+  // Both cards summarize the same 50-record ring.
+  expect(screen).toContain("近 3 条记录");
   expect(screen).toContain("320,559 B");
 
   // The tray's facts for that exact state: 85.8% of the upload never entered
-  // the tunnel, and the two live rates are fixed-width.
-  const facts = runningFacts({ port: 18901, uptime: 114, upRaw: 320_559, upWire: 45_493 });
+  // the tunnel, and the two live rates are fixed-width. The record ring is
+  // newest-first like the native listener's `recent()`.
+  const facts = runningFacts({
+    port: 18901,
+    uptime: 114,
+    records: [
+      trayRecord({ upRaw: 112_793, upWire: 5_448 }),
+      trayRecord({ upRaw: 103_883, upWire: 1_801 }),
+      trayRecord({ upRaw: 103_883, upWire: 38_244 }),
+    ],
+  });
   expect(trayBitmapText(facts)).toBe("85.8 % 9842\n↑ 00.00kb\n↓ 00.00kb");
+  expect(recentTotals(facts.records)).toEqual({ requests: 3, upRaw: 320_559, upWire: 45_493 });
   // 320,559 - 45,493 = 275,066 B, which is 269 KB at the panel's precision
   // (`formatBytes` rounds to whole KiB above 10 KiB).
   expect(savingsHeadline({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("省下 269 KB");
   // The share the panel prints beside those bytes is the title's share, to
-  // the whole percent: one run cannot have two savings.
+  // the whole percent: one window cannot have two savings.
   expect(savedShare({ requests: 3, upRaw: 320_559, upWire: 45_493 })).toBe("减少 86%");
   expect(Math.round((320_559 - 45_493) / 320_559 * 100)).toBe(86);
 });
@@ -3254,7 +3319,7 @@ test("the 更新 group names what this build can do, and checks for real", async
   expect(screen).toContain("软件更新");
   // The update check reports the same version the footer and the npm package
   // carry, not an "unknown" placeholder in dev/headless runs.
-  expect(screen).toContain("当前版本 v1.0.12");
+  expect(screen).toContain("当前版本 v1.0.13");
   expect(screen).not.toContain("当前版本未知");
   // Headless runs have no packaged shell; the updater rows are disabled with
   // a stated reason rather than silently missing.

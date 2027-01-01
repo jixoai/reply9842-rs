@@ -551,10 +551,9 @@ const lastFailureHint = signal("");
 /// The counting facts, one signal each.
 ///
 /// `requests`/`failed` are true zeros from the start (a counter that has seen
-/// nothing has counted nothing). `runUpRaw`/`runUpWire` are the two byte ends
-/// of the run, read by the title bar's chip and the footer's rate; the
-/// **saving** they imply is printed by the first chart's summary lines
-/// (`ledger.ts`), so no second number on this screen can disagree with it.
+/// nothing has counted nothing). The recent 50-record ring (`records`) is the
+/// source of the panel's saving summary and the tray's 50-record statistic;
+/// the cumulative tunnel counters below feed only the footer's live rate.
 const requests = signal(0);
 const failed = signal(0);
 /// Responses that arrived complete (`Listener.requestsCompleted`), the
@@ -565,7 +564,6 @@ const failed = signal(0);
 /// has not happened yet during the window between `Started` and the outcome
 /// event. The kernel's own count is the fact.
 const completed = signal(0);
-const runUpRaw = signal(0);
 const runUpWire = signal(0);
 /// Cumulative **tunnel** bytes each way, for the footer's live rate.
 ///
@@ -573,10 +571,6 @@ const runUpWire = signal(0);
 /// panel's `sampleStats` does exactly this, and a rate is only honest as a
 /// slope of cumulative bytes — never as an average over a bounded record ring.
 const runDownWire = signal(0);
-/// Cumulative plaintext response bytes, the other side of the tray's
-/// download saving share. `downWire` alone can show a rate but not whether
-/// the downlink saved bytes against the plaintext.
-const runDownRaw = signal(0);
 /// The previous sample of those two counters, and when it was taken.
 /// Module scope like the counters: a baseline is app state, not a row's.
 let rateBaseUp = 0;
@@ -643,14 +637,10 @@ function refresh(): void {
   if (completed() !== nextCompleted) completed.set(nextCompleted);
   const nextFailed = listener.requestsFailed;
   if (failed() !== nextFailed) failed.set(nextFailed);
-  const nextRaw = listener.upRaw;
-  if (runUpRaw() !== nextRaw) runUpRaw.set(nextRaw);
   const nextWire = listener.upWire;
   if (runUpWire() !== nextWire) runUpWire.set(nextWire);
   const nextDownWire = listener.downWire;
   if (runDownWire() !== nextDownWire) runDownWire.set(nextDownWire);
-  const nextDownRaw = listener.downRaw;
-  if (runDownRaw() !== nextDownRaw) runDownRaw.set(nextDownRaw);
 
   // The footer's live rate: two cumulative counters differenced across the
   // interval since the previous refresh. The baseline is replaced every time
@@ -3025,7 +3015,7 @@ const loginItemAvailable = signal<boolean | null>(null);
 /// Development runs have no packaged shell version; keep this in sync with
 /// `apps/gui/nsh.json` `"version"` (the same version the npm launcher carries)
 /// so the footer and the 更新 group do not read a stale tag.
-const GUI_VERSION_FALLBACK = "1.0.12";
+const GUI_VERSION_FALLBACK = "1.0.13";
 /// The version this build was compiled as (`nsh.json` `"version"`), readable
 /// in development/headless runs where `nsh/updater`'s `shellInfo()` has no
 /// packaged version.
@@ -4436,10 +4426,6 @@ function App() {
       failed: !running() && lastError() !== "",
       port: port(),
       uptime: uptime(),
-      upRaw: runUpRaw(),
-      upWire: runUpWire(),
-      downRaw: runDownRaw(),
-      downWire: runDownWire(),
       upPerSecond: upRate(),
       downPerSecond: downRate(),
       records: records(),
