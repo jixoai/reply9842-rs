@@ -10,4 +10,12 @@
 - [x] 2.2 `cargo test -p r9842-client --lib` 通过（130 项）
 - [x] 2.3 `cargo test -p r9842-server --lib options::` 与 `--test resume_disk` 通过（9 + 5 项）
 - [x] 2.4 `cargo fmt --all -- --check`、`cargo clippy -p r9842-client -p r9842-server --all-targets`、GUI native `cargo test`（39 项）通过；`nsh check` 被本机 nsh 0.10.1 与 `nsh-core` 0.11.1 的版本门挡住，本次未改 TS，native 测试已覆盖策略
-- [ ] 3.1 版本与发布（0.2.19 / GUI 1.0.14）按 Owner 决定执行
+- [x] 3.1 发布 0.2.19 / GUI 1.0.14：tag `v0.2.19`，GitHub Release 与 `latest` feed 已生成；npm `reply9842@1.0.14` 已发布
+
+## 归档记录（2027-01-02）
+
+- reply9842 提交 `9439a62`，tag `v0.2.19`；GUI `1.0.14`（build 15）。
+- 测试：client lib 130、resume/e2e/pool 37、server options 9、resume_disk 5、idle_conns 3、GUI native 39；fmt/clippy 通过。
+- 发布：GitHub Release `v0.2.19` 完整 15 资产，`latest` feed version `1.0.14`；npm `reply9842@1.0.14` latest，包内兜底 `0.2.19`。
+- 部署：gaubee-cloud `reply9842-rs-server` 0.2.19，8444 healthz 200、ALPN `reply9842/3`、idem disk 生效；Go `reply9842-server` 保持 active。
+- `nsh check` 仍受本机 nsh 0.10.1 / nsh-core 0.11.1 版本门限制；本次无 TS 变更，native 39 项通过。
