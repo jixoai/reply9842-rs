@@ -90,6 +90,29 @@ const FAKE: &str = "reply9842-native/accumulator";
 /// and small enough that a GUI left running cannot fill a laptop's disk.
 const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The feature policy every live listener starts with.
+///
+/// One definition instead of an inline literal at the start site, so a test
+/// can assert the same object the app runs. Resume is **on**: the server keeps
+/// a response while it is produced, and a mid-stream cut on a cross-border
+/// line is exactly what `RESUME` exists to recover. Leaving it off made the
+/// GUI the one client that never asked for retention, so every cut line became
+/// a truncated reply even though delta/replay were on and the server was
+/// already retaining for replay.
+///
+/// Delta needs a history directory (`FeaturePolicy::validate` rejects
+/// `delta = On` without one), which the listener sets. Downlink zstd stays off
+/// because it changes `down_wire`, a figure this panel does not headline;
+/// replay is the maintainer's on-by-default plugin.
+fn live_features() -> FeaturePolicy {
+    FeaturePolicy {
+        delta: Toggle::On,
+        downlink_zstd: Toggle::Off,
+        resume: Toggle::On,
+        replay: Toggle::On,
+    }
+}
+
 /// One route, as `App.tsx` configures it.
 ///
 /// `kind` is `direct` (reply9842 tunnel, including IP direct), `proxy`
@@ -1839,16 +1862,15 @@ impl Listener {
             // screen does not headline, and leaving it on would make the
             // response half of a row differ for no gain the panel shows.
             //
+            // Resume is on for the same reason the server retains: a
+            // mid-stream cut is recoverable, and the GUI must not be the one
+            // client that never asks. See `live_features`.
+            //
             // Replay is on, which is the maintainer's requirement ("可选功能，在设置
             // 默认开启"). It is a plugin whose per-request flag is set only
             // when the *server* offers the bit back, so a deployment without it
             // costs nothing and never rejects the request.
-            cfg.features = FeaturePolicy {
-                delta: Toggle::On,
-                downlink_zstd: Toggle::Off,
-                resume: Toggle::Off,
-                replay: Toggle::On,
-            };
+            cfg.features = live_features();
             cfg.history_dir = self.history_dir();
             cfg.history_bytes = history_bytes;
             match r9842_client::spawn(
@@ -2305,6 +2327,22 @@ mod tests {
         );
         assert_eq!(HISTORY_BYTES, 64 * 1024 * 1024);
         listener.stop();
+    }
+
+    /// The live listener must ask for retention/resume.
+    ///
+    /// The GUI used to run with `resume: Off` while delta and replay were on.
+    /// The server still retained (replay asked for it), but the client never
+    /// set `RESUME_ENABLED`, so a mid-stream cut could not be continued: the
+    /// resume loop returned at its first guard and the reply was truncated.
+    /// This pins the policy that fixes that, without depending on a network.
+    #[test]
+    fn every_live_start_asks_for_resume() {
+        let features = live_features();
+        assert_eq!(features.resume, Toggle::On);
+        assert_eq!(features.delta, Toggle::On);
+        assert_eq!(features.replay, Toggle::On);
+        assert_eq!(features.downlink_zstd, Toggle::Off);
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //!                    │
 //! Pick base ─► Encode ─► Request ─► Head ─► Streaming ─► Completed ─► remember
 //!                          │          │
-//!                          │          ├─ tunnel error ─► RESUME (same route, from = bytes written downstream)
+//!                          │          ├─ tunnel error ─► RESUME (recorded route first, then
+//!                          │          │                    other tunnel routes; from = bytes
+//!                          │          │                    written downstream)
 //!                          │          │        RESUME_INFO ─► Streaming
 //!                          │          │        DELTA_MISS ─► full REQUEST, same idem key (once)
 //!                          │          └─ downstream gone ─► CANCEL(keep_upstream = resume enabled)
@@ -20,9 +22,13 @@
 //! - a resume runs only when `FeaturePolicy::resume` is enabled and the response
 //!   was not finished; at most [`MAX_RESUME_ATTEMPTS`] attempts with
 //!   `300 ms × attempt` backoff;
-//! - a resume reconnect always returns to the **same route**; a full re-issue
-//!   after `DELTA_MISS` may pick another route because the re-encoded size
-//!   differs;
+//! - a resume reconnect tries the route the response was on first, then the
+//!   other tunnel routes (same-server alternates first), because a cut link is
+//!   exactly the case where the recorded route is no longer usable; a full
+//!   re-issue after `DELTA_MISS` may pick another route because the re-encoded
+//!   size differs;
+//! - a local transient dial failure on a route never fails the request while
+//!   another route has not been tried;
 //! - a downstream disconnect sends `CANCEL(keep_upstream = resume enabled)`.
 //!
 //! A full re-issue is only possible while no body byte has been written
@@ -62,7 +68,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use r9842_codec::{BaseId, compress, encode_dcz2, pick_body_level, pick_delta_level};
 use r9842_history::{DiskHistory, PickedBase};
-use r9842_wire::{RequestEncoding, RequestFlags, ResumeFlags};
+use r9842_wire::{ErrorCode, ErrorFrame, RequestEncoding, RequestFlags, ResumeFlags};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, RouteConfig, RouteTarget, Toggle};
@@ -270,6 +276,10 @@ enum ResumeStep {
     /// `RESUME` itself failed; another attempt is allowed unless the error is
     /// terminal (auth or an unsupported feature).
     ResumeFailed(SessionError),
+    /// `RESUME_INFO` reported that the upstream had already failed. The
+    /// retained prefix is all that exists, so no route and no further resume
+    /// can complete this response.
+    UpstreamFailed(String),
 }
 
 impl Engine {
@@ -482,18 +492,18 @@ impl Engine {
                     // without down-weighting keeps a healthy line from paying
                     // for local congestion.
                     //
-                    // Anything else — a dial timeout included — is evidence
-                    // about the route. `take` spent its `DIAL_TIMEOUT` budget
-                    // already (up to `MAX_DIAL_ATTEMPTS`), so a timeout that
-                    // still reaches here is a route that cannot complete a
-                    // dial in that window. Skipping `observe_failure` there
-                    // left a black-holed route at its untouched prior
-                    // estimate: it stayed the cheapest pick and consumed one
-                    // user request per `EXPLORE_INTERVAL` at a full dial
-                    // timeout each time.
+                    // It must not fail the request while another route is
+                    // untried either: Go's `getConn` walks every route and
+                    // only returns after all of them failed. A local bind
+                    // shortage on one line therefore continues to the next
+                    // line, with this one merely excluded for this request.
                     if is_transient_dial_error(&error) {
                         self.policy
                             .release_reserved(choice.index, choice.reservation_id);
+                        excluded.push(choice.index);
+                        if excluded.len() < enabled_routes {
+                            continue;
+                        }
                         return self.fail(record, head, &body).await;
                     }
                     self.policy
@@ -539,11 +549,32 @@ impl Engine {
                     record.err = String::new();
                     record.err_hint = String::new();
                     let elapsed = connect_started.elapsed().max(attempt_started.elapsed());
-                    self.policy.observe_success_reserved(
-                        choice.index,
-                        choice.reservation_id,
-                        route_observation(&record, elapsed, false),
-                    );
+                    // A resume may have completed on another route. The
+                    // original pick's reservation belongs to the route that
+                    // failed; charging the success to it would credit bytes
+                    // the cut line never carried and hide a dead path. The
+                    // final route is named by `record.route` (updated by
+                    // `resume_loop`), and `index_of` maps it back to the
+                    // policy slot.
+                    let final_index = self.policy.index_of(&record.route).unwrap_or(choice.index);
+                    if final_index == choice.index {
+                        self.policy.observe_success_reserved(
+                            choice.index,
+                            choice.reservation_id,
+                            route_observation(&record, elapsed, false),
+                        );
+                    } else {
+                        // The recorded route paid for the initial failure; the
+                        // alternate that actually delivered the rest gets the
+                        // success sample (without a reservation: it was never
+                        // picked by the policy).
+                        self.policy
+                            .observe_failure_reserved(choice.index, choice.reservation_id);
+                        self.policy.observe_observation(
+                            final_index,
+                            route_observation(&record, elapsed, false),
+                        );
+                    }
                     // Only a lease that itself finished this exchange at
                     // RESPONSE_END may go back to the pool. Never release a
                     // lease whose response completed on a *different* lease
@@ -573,12 +604,18 @@ impl Engine {
                         error,
                         SessionError::DeltaMiss { .. } | SessionError::ResumeMiss { .. }
                     );
+                    let final_index = self.policy.index_of(&record.route).unwrap_or(choice.index);
                     if miss {
                         self.policy
                             .release_reserved(choice.index, choice.reservation_id);
                     } else {
                         self.policy
                             .observe_failure_reserved(choice.index, choice.reservation_id);
+                        if final_index != choice.index {
+                            // A resume that reached another route and failed
+                            // there is evidence about that alternate too.
+                            self.policy.observe_failure(final_index);
+                        }
                     }
                     record.err = error.summary();
                     record.err_hint = error.hint().unwrap_or_default();
@@ -1002,8 +1039,56 @@ impl Engine {
         }
     }
 
-    /// Continues an interrupted response on the **same route**, within the
-    /// bounded attempt budget.
+    /// Routes a resume may re-dial, recorded route first.
+    ///
+    /// The recorded route is the one whose server holds the retention, so it
+    /// stays first and a single-route configuration is unchanged. The
+    /// alternates exist for the cut-link case: if that path is gone, another
+    /// tunnel path to the same server (direct ↔ proxy) can still reach the
+    /// retained response. Same-server alternates are ordered ahead of other
+    /// servers because retention is process-local; a different server will
+    /// usually answer `DELTA_MISS` and the next attempt then moves on.
+    ///
+    /// Service routes are excluded: their target is a plain HTTPS upstream,
+    /// which speaks neither `RESUME` nor the tunnel protocol.
+    fn resume_candidates(&self, route_index: usize, route_id: &str) -> Vec<(usize, RouteConfig)> {
+        let Some(current) = self
+            .config
+            .routes
+            .iter()
+            .find(|route| route.id == route_id && route.enabled)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let mut candidates = vec![(route_index, current.clone())];
+        let mut alternates: Vec<(usize, RouteConfig)> = self
+            .policy
+            .routes()
+            .iter()
+            .enumerate()
+            .filter(|(index, route)| {
+                *index != route_index
+                    && route.id != current.id
+                    && !matches!(route.target, RouteTarget::Service { .. })
+            })
+            .map(|(index, route)| (index, (*route).clone()))
+            .collect();
+        // Stable: same endpoint keeps configuration order within each group.
+        alternates.sort_by_key(|(_, route)| {
+            u8::from(
+                !route
+                    .server
+                    .trim()
+                    .eq_ignore_ascii_case(current.server.trim()),
+            )
+        });
+        candidates.extend(alternates);
+        candidates
+    }
+
+    /// Continues an interrupted response on the recorded route, then on the
+    /// remaining tunnel routes, within the bounded attempt budget.
     #[allow(clippy::too_many_arguments)]
     async fn resume_loop(
         self: &Arc<Self>,
@@ -1031,21 +1116,22 @@ impl Engine {
         {
             return Exchange::Failed(first_error, from);
         }
-        let route = match self
-            .config
-            .routes
-            .iter()
-            .find(|route| route.id == record.route)
-        {
-            Some(route) => route.clone(),
-            None => return Exchange::Failed(first_error, from),
-        };
-        let Some(pool) = self.pools.get(route_index) else {
+        // The recorded route is only the *first* candidate. A mid-stream cut
+        // is the one failure where the line itself is most likely gone (a
+        // mainland↔HK path being blocked, a proxy dying), so returning to that
+        // exact route forever would turn a working alternate path into a 502.
+        // Same-server alternates are tried before unrelated tunnel endpoints,
+        // because retention lives on the server process that produced the
+        // response; a different endpoint will usually answer RESUMEmiss, and
+        // the next attempt then moves on.
+        let candidates = self.resume_candidates(route_index, &record.route);
+        if candidates.is_empty() {
             return Exchange::Failed(first_error, from);
-        };
+        }
         let mut last_error = first_error;
         let mut offset = from;
         let mut cursor = event_id;
+        let mut missed: Vec<usize> = Vec::new();
 
         while *resume_attempts < MAX_RESUME_ATTEMPTS {
             // A downstream that disappeared during the backoff must not cause
@@ -1059,16 +1145,38 @@ impl Engine {
                     .await;
                 return Exchange::DownstreamGone;
             }
+            // Attempt 1 retries the recorded route; each later attempt moves
+            // to the next candidate (wrapping when the budget outlives the
+            // list). A single-route configuration therefore keeps the old
+            // behaviour exactly: the same route, up to three times.
+            let candidate_slot = usize::from(*resume_attempts) % candidates.len();
+            let (candidate_index, candidate_route) = candidates[candidate_slot].clone();
             *resume_attempts = resume_attempts.saturating_add(1);
+            if record.route != candidate_route.id {
+                self.sink.emit(Event::RouteChanged {
+                    request_id,
+                    from: record.route.clone(),
+                    to: candidate_route.id.clone(),
+                    reason: "resume-failover".to_owned(),
+                });
+                record.route = candidate_route.id.clone();
+            }
             self.sink.emit(Event::Resumed {
                 request_id,
-                route: record.route.clone(),
+                route: candidate_route.id.clone(),
                 attempt: *resume_attempts,
                 from: offset,
                 event_id: cursor.clone(),
             });
             tokio::time::sleep(RESUME_BACKOFF * u32::from(*resume_attempts)).await;
-            let mut lease = match pool.take(&route, &self.config, DEFAULT_HEAD_TIMEOUT).await {
+            let Some(pool) = self.pools.get(candidate_index) else {
+                last_error = SessionError::Unusable("route pool index out of range");
+                continue;
+            };
+            let mut lease = match pool
+                .take(&candidate_route, &self.config, DEFAULT_HEAD_TIMEOUT)
+                .await
+            {
                 Ok(lease) => lease,
                 Err(dial_error) => {
                     last_error = dial_error;
@@ -1098,12 +1206,22 @@ impl Engine {
                         encoding,
                         written,
                         reader,
+                        upstream_error,
                         ..
                     }) => {
+                        // The server had already lost the upstream before this
+                        // resume: the retained prefix is the whole response.
+                        // Retrying routes cannot create bytes that were never
+                        // produced, so this is terminal (the Go client treats
+                        // it the same way; the frame's `upstream_error` exists
+                        // for exactly this).
+                        if !upstream_error.is_empty() {
+                            drop(reader);
+                            ResumeStep::UpstreamFailed(upstream_error)
                         // The server must retain at least everything the
                         // downstream already received; a shorter prefix means
                         // the retention is unusable for this offset.
-                        if written < offset {
+                        } else if written < offset {
                             drop(reader);
                             ResumeStep::Miss
                         } else {
@@ -1166,7 +1284,9 @@ impl Engine {
                     let _ = lease.session.cancel(resume_id, true).await;
                     lease.release(false);
                     cursor = event_id;
-                    if !error.is_resumable() {
+                    if !error.is_resumable()
+                        && !(candidates.len() > 1 && *resume_attempts < MAX_RESUME_ATTEMPTS)
+                    {
                         return Exchange::Failed(error, offset);
                     }
                     last_error = error;
@@ -1175,12 +1295,42 @@ impl Engine {
                 ResumeStep::Miss => {
                     let _ = lease.session.cancel(resume_id, false).await;
                     lease.release(false);
+                    // The peer has no retention for this key. On a multi-route
+                    // configuration another endpoint may have it (a
+                    // cross-server handover, or the same process reached by an
+                    // alternate path); try each remaining candidate once before
+                    // declaring the response unrecoverable. A miss never
+                    // down-weights a route: the session layer returned to idle
+                    // exactly because the line is healthy.
+                    if !missed.contains(&candidate_index) {
+                        missed.push(candidate_index);
+                    }
+                    if missed.len() < candidates.len() && *resume_attempts < MAX_RESUME_ATTEMPTS {
+                        last_error = SessionError::ResumeMiss { request_id };
+                        continue;
+                    }
                     self.sink.emit(Event::DeltaMiss {
                         request_id,
                         attempt: *resume_attempts,
                         will_reissue: false,
                     });
                     return Exchange::Failed(SessionError::ResumeMiss { request_id }, offset);
+                }
+                ResumeStep::UpstreamFailed(message) => {
+                    let _ = lease.session.cancel(resume_id, false).await;
+                    lease.release(false);
+                    // Non-retryable by construction: the upstream is gone, not
+                    // the route. Reporting it as a remote error keeps the
+                    // record honest and stops the three-attempt dance.
+                    return Exchange::Failed(
+                        SessionError::Remote(ErrorFrame {
+                            request_id: resume_id,
+                            code: ErrorCode::UpstreamReset,
+                            retryable: false,
+                            message,
+                        }),
+                        offset,
+                    );
                 }
                 ResumeStep::HeadFailed(error) => {
                     let _ = lease.session.cancel(resume_id, false).await;
@@ -1194,7 +1344,8 @@ impl Engine {
                     if matches!(
                         last_error,
                         SessionError::AuthFailed | SessionError::UnsupportedFeature(_)
-                    ) {
+                    ) && !(candidates.len() > 1 && *resume_attempts < MAX_RESUME_ATTEMPTS)
+                    {
                         return Exchange::Failed(last_error, offset);
                     }
                 }

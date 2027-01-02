@@ -148,11 +148,20 @@ pub struct ServerOptions {
     /// server clamps it at startup so the fallback cannot hold a disk-sized
     /// reservation in RAM.
     pub resume_budget_bytes: u64,
-    /// Deadline for the upstream to produce a response head.
+    /// Upper bound for the upstream to produce a response head.
+    ///
+    /// The effective deadline is tiered by request body size, matching the Go
+    /// server's 90 s/180 s split: large contexts take longer to first token and
+    /// a flat 120 s cut them off early, while a small request should fail
+    /// faster. [`Self::head_timeout_for`] applies the tiers.
     pub head_timeout: Duration,
     /// Deadline for the TCP connect and HTTP/1 handshake to the upstream.
     pub upstream_connect_timeout: Duration,
     /// Longest silence tolerated while reading an upstream body.
+    ///
+    /// This used to be 120 s, which killed a live SSE stream after two quiet
+    /// minutes. It is now the Go server's 10-minute upstream request budget:
+    /// an LLM that thinks before its next token is not a dead connection.
     pub upstream_idle_timeout: Duration,
     /// Value of `HELLO_ACK.server`.
     pub server_name: String,
@@ -202,9 +211,9 @@ impl Default for ServerOptions {
             idle_timeout: Duration::from_secs(120),
             resume_ttl: Duration::from_secs(u64::from(DEFAULT_RESUME_TTL_SECS)),
             resume_budget_bytes: DEFAULT_RESUME_BUDGET_BYTES,
-            head_timeout: Duration::from_secs(120),
+            head_timeout: HEAD_TIMEOUT_LARGE,
             upstream_connect_timeout: Duration::from_secs(5),
-            upstream_idle_timeout: Duration::from_secs(120),
+            upstream_idle_timeout: Duration::from_secs(600),
             server_name: DEFAULT_SERVER_NAME.to_owned(),
             proxy_protocol: false,
             quic: false,
@@ -212,6 +221,17 @@ impl Default for ServerOptions {
         }
     }
 }
+
+/// Request bodies at or above this size get the long response-head tier.
+///
+/// 1 MiB, matching the Go server's `largeBodyThreshold` (1 << 20).
+pub const LARGE_REQUEST_BODY_BYTES: u64 = 1 << 20;
+
+/// Response-head deadline for a request below [`LARGE_REQUEST_BODY_BYTES`].
+pub const HEAD_TIMEOUT_SMALL: Duration = Duration::from_secs(90);
+
+/// Response-head deadline for a request at or above [`LARGE_REQUEST_BODY_BYTES`].
+pub const HEAD_TIMEOUT_LARGE: Duration = Duration::from_secs(180);
 
 impl ServerOptions {
     /// Decode limits applied to every client frame.
@@ -335,6 +355,21 @@ impl ServerOptions {
     /// built option set.
     pub(crate) fn resume_ttl_secs(&self) -> u32 {
         u32::try_from(self.resume_ttl.as_secs()).unwrap_or(u32::MAX)
+    }
+
+    /// Response-head deadline for an upstream request of `body_len` bytes.
+    ///
+    /// Mirrors the Go server's `noHeadTimeoutFor`: below 1 MiB the 90 s tier
+    /// fails a stuck small request quickly; at or above it the 180 s tier gives
+    /// a large-context model time to produce its first token. `head_timeout`
+    /// stays an operator/programmatic upper bound, so a smaller configured
+    /// value applies to both tiers.
+    pub(crate) fn head_timeout_for(&self, body_len: u64) -> Duration {
+        if body_len >= LARGE_REQUEST_BODY_BYTES {
+            self.head_timeout.min(HEAD_TIMEOUT_LARGE)
+        } else {
+            self.head_timeout.min(HEAD_TIMEOUT_SMALL)
+        }
     }
 
     /// Rejects values the server cannot honour.
@@ -579,6 +614,16 @@ mod tests {
         assert_eq!(opts.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
         assert_eq!(opts.decode_limits(), DecodeLimits::default());
         assert_eq!(opts.server_name, DEFAULT_SERVER_NAME);
+        assert_eq!(opts.head_timeout_for(0), HEAD_TIMEOUT_SMALL);
+        assert_eq!(
+            opts.head_timeout_for(LARGE_REQUEST_BODY_BYTES - 1),
+            HEAD_TIMEOUT_SMALL
+        );
+        assert_eq!(
+            opts.head_timeout_for(LARGE_REQUEST_BODY_BYTES),
+            HEAD_TIMEOUT_LARGE
+        );
+        assert_eq!(opts.upstream_idle_timeout, Duration::from_secs(600));
         assert!(opts.validate().is_ok());
     }
 

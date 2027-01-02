@@ -93,8 +93,8 @@ impl SessionErrorExt for SessionError {
         match self {
             Self::Io(_) | Self::ConnectionClosed | Self::Timeouts { .. } => true,
             // An abandoned exchange is recoverable only by starting a brand
-            // new session on the same route; that is exactly what the resume
-            // loop does.
+            // new session; the resume loop tries the recorded route and then
+            // its alternates.
             Self::Unusable(_) => true,
             // The wire byte decides for remote errors. A connection-level
             // ERROR (`request_id == 0`) is excluded: it closes the connection

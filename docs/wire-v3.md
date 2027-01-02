@@ -513,7 +513,8 @@ are forwarded with their real status and are never reusable.
 | DNS + TCP connect | 5 s |
 | TLS/QUIC handshake | 5 s (starts after the transport is connected) |
 | total dial budget | 10 s (connect + handshake) |
-| response head timeout | 120 s |
+| response head timeout | 90 s for bodies < 1 MiB, 180 s for bodies ≥ 1 MiB (server upstream tiers, matching Go); 190 s client session |
+| upstream body silence | 600 s (the Go server's 10-minute upstream request budget) |
 | idle connection | 120 s without any frame |
 | heartbeat interval | 30 s; 2 consecutive unanswered PINGs also close the connection (whichever comes first) |
 | downstream flush | 4 KiB or 200 ms |

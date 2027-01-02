@@ -489,6 +489,84 @@ async fn route_policy_switches_after_failure() {
     server.stop().await;
 }
 
+/// A local source-address shortage on one route must not fail the request.
+///
+/// `EADDRNOTAVAIL` says the *host* could not bind, not that the other line is
+/// bad. Before this regression test, the transient branch returned a 502
+/// immediately even though a healthy route was configured — the Rust client
+/// behaved worse than Go's `getConn`, which walks every route. The first route
+/// is deliberately the broken one (equal prior weight, configuration order);
+/// the request must succeed on the second.
+#[cfg(feature = "bind-source")]
+#[tokio::test]
+async fn a_transient_local_dial_failure_falls_back_to_the_next_route() {
+    // TEST-NET-1 is never assigned, so binding it deterministically fails.
+    let unassigned: IpAddr = "192.0.2.1".parse().expect("literal parses");
+    let server = FakeServer::start(|_| {
+        vec![Step::Respond(Response::ok(vec![Bytes::from_static(
+            b"fallback",
+        )]))]
+    })
+    .await
+    .expect("fake server binds");
+
+    let routes = vec![
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct_bound(
+                "bind-broken",
+                format!("127.0.0.1:{}", server.addr.port()),
+                unassigned,
+            )
+        },
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("alive", format!("127.0.0.1:{}", server.addr.port()))
+        },
+    ];
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(
+        config_for(server.addr, FeaturePolicy::plain(), routes),
+        sink.clone(),
+    )
+    .await
+    .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"fallback");
+
+    let events = sink.snapshot().await;
+    let record = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Completed { record } => Some(record.clone()),
+            _ => None,
+        })
+        .expect("completed record");
+    assert_eq!(record.route, "alive");
+
+    let snapshots = handle.route_snapshots();
+    let broken = snapshots
+        .iter()
+        .find(|route| route.id == "bind-broken")
+        .expect("broken route row");
+    assert_eq!(
+        broken.failure, 0,
+        "a local bind shortage is not a route failure: {broken:?}"
+    );
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn gateway_failure_when_nothing_is_written() {
     let sink = Arc::new(CollectSink::default());

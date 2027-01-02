@@ -43,8 +43,13 @@ pub use r9842_session::SessionConfig;
 /// Client identity sent in `HELLO`.
 pub const CLIENT_NAME: &str = concat!("r9842-client/", env!("CARGO_PKG_VERSION"));
 
-/// Default response-head deadline (`docs/wire-v3.md` §9).
-pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default response-head deadline.
+///
+/// The server gives a request at or above 1 MiB up to 180 s to produce its
+/// first token (the Go server's large-context tier), so the client's own
+/// session deadline must sit just above it; a 120 s client cut would kill a
+/// response the server is still legitimately producing.
+pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(190);
 
 /// Feature bits the client advertises for a feature policy.
 ///

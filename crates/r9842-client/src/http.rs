@@ -35,9 +35,10 @@ const BODY_CHANNEL_CAPACITY: usize = 8;
 /// Maximum time from request acceptance to a response head.
 ///
 /// `docs/wire-v3.md` §9 budgets 10 s for dialing; the session adds its own
-/// 120 s head deadline after HELLO. This outer bound also covers a dial that
-/// never reaches HELLO, which no inner deadline can observe.
-pub const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+/// 190 s head deadline after HELLO, matching the server's 180 s large-context
+/// tier plus margin. This outer bound also covers a dial that never reaches
+/// HELLO, which no inner deadline can observe.
+pub const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(200);
 
 /// How long a shutdown waits for in-flight connections before aborting them.
 pub const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -341,7 +342,7 @@ async fn handle(
 
     // The head wait covers dialing, HELLO and the upstream response head, so
     // it is the request path's total pre-body deadline (the session has its
-    // own 120 s head deadline once connected).
+    // own 190 s head deadline once connected).
     let head = match tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, head_rx).await {
         Ok(Ok(head)) => head,
         Ok(Err(_)) => {

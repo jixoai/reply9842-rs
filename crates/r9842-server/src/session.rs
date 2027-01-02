@@ -671,7 +671,7 @@ impl Connection {
         };
         let settings = UpstreamSettings {
             connect_timeout: self.options.upstream_connect_timeout,
-            head_timeout: self.options.head_timeout,
+            head_timeout: self.options.head_timeout_for(plaintext_len as u64),
         };
 
         // Wait for the upstream head while staying responsive to client
@@ -1266,7 +1266,7 @@ impl Connection {
 
         let state = Arc::clone(&retained.buffer);
         let spilled = state.spill();
-        let (status, headers, total, done, canceled) = {
+        let (status, headers, total, done, canceled, upstream_error) = {
             let inner = state.lock();
             (
                 inner.status,
@@ -1274,6 +1274,7 @@ impl Connection {
                 inner.total,
                 inner.done,
                 inner.canceled,
+                inner.error.as_ref().map(|error| error.message.clone()),
             )
         };
         // `from` beyond what is stored, a cancelled entry and a missing head
@@ -1358,7 +1359,11 @@ impl Connection {
             flags: info_flags,
             written: total,
             headers,
-            upstream_error: String::new(),
+            // If the pump already failed, this resume cannot ever complete:
+            // the retained prefix is all there will be. Carry the upstream
+            // failure in the frame (the Go server does) so the client can
+            // stop instead of resuming a doomed stream three times.
+            upstream_error: upstream_error.unwrap_or_default(),
         };
         let frame = match info.to_frame() {
             Ok(frame) => frame,

@@ -200,8 +200,10 @@ Phase 1 scope for `r9842-client`:
   connection pools per route;
 - plain streaming (identity encoding) end to end;
 - resume state machine: track plaintext bytes written downstream + last SSE
-  event id, reconnect to the **same route**, `RESUME`, `DELTA_MISS` → one full
-  re-issue with the same idem key, downstream-gone → `CANCEL`;
+  event id, reconnect on the **recorded route first and then the other tunnel
+  routes** (a cut path must not make a healthy alternate useless), `RESUME`,
+  `DELTA_MISS` → one full re-issue with the same idem key, downstream-gone →
+  `CANCEL`;
 - `EventSink` events: `Started`, `Headed`, `Bytes`, `Completed`, `Failed`,
   `Resumed`, `DeltaMiss`, `RouteChanged`;
 - feature policy plumbing: `Off` bypasses the layer, `On` always enables it.

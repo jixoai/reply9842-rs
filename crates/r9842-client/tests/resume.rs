@@ -436,9 +436,9 @@ async fn delta_miss_before_any_head_reissues_with_the_same_key() {
 }
 
 #[tokio::test]
-async fn resume_uses_the_same_route_even_when_another_exists() {
-    // Two routes: the request is served by route B; the resume must come back
-    // to B's server, not to A's.
+async fn resume_stays_on_the_recorded_route_while_it_is_healthy() {
+    // Two routes: the request is served by route B; while B still works, the
+    // resume must come back to B's server rather than wandering to A's.
     let server_b = FakeServer::start(|connection| {
         if connection == 0 {
             vec![Step::DropMidBody(head(8), vec![Bytes::from_static(b"aa")])]
@@ -568,6 +568,133 @@ async fn resumed_stream_that_breaks_again_stops_at_three_attempts() {
 
     let snapshot = server.snapshot();
     assert_eq!(snapshot.resumes.len(), 1);
+
+    let addr = handle.local_addr();
+    handle.shutdown().await;
+    assert_port_closed(addr).await;
+    server.stop().await;
+}
+
+/// A one-shot TCP relay: accepts exactly one connection and forwards it.
+///
+/// Dropping the listener after the first accept makes the route deterministic:
+/// the initial request works, and every later dial to the same address is
+/// refused. That models a direct path being blocked after the connection
+/// carrying the response was cut, without touching the server process that
+/// holds the retention.
+async fn one_shot_relay(target: SocketAddr) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("relay binds");
+    let addr = listener.local_addr().expect("relay address");
+    tokio::spawn(async move {
+        let Ok((mut inbound, _peer)) = listener.accept().await else {
+            return;
+        };
+        drop(listener);
+        let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+            return;
+        };
+        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+    });
+    addr
+}
+
+/// The recorded route is gone after the cut; the resume must try the other
+/// tunnel route instead of retrying a dead path three times and failing.
+///
+/// This is the local reproduction of the gaubee-m6 report: a mainland↔HK
+/// direct path is cut mid-response while a proxy/direct alternate still reaches
+/// the same server. Retention lives on the server, so the alternate can serve
+/// the `RESUME`; only the client's route list was keeping it from trying.
+#[tokio::test]
+async fn resume_fails_over_to_another_route_when_the_recorded_route_is_gone() {
+    let server = FakeServer::start(|connection| {
+        if connection == 0 {
+            vec![Step::DropMidBody(
+                head(12),
+                vec![Bytes::from_static(b"first-")],
+            )]
+        } else {
+            vec![Step::Resume {
+                status: 200,
+                complete_head: None,
+                chunks: vec![Bytes::from_static(b"second")],
+            }]
+        }
+    })
+    .await
+    .expect("fake server binds");
+    let cut = one_shot_relay(server.addr).await;
+
+    let routes = vec![
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("cut", format!("127.0.0.1:{}", cut.port()))
+        },
+        RouteConfig {
+            insecure: true,
+            ..RouteConfig::direct("alive", format!("127.0.0.1:{}", server.addr.port()))
+        },
+    ];
+    let mut cfg = config_for(
+        server.addr,
+        FeaturePolicy::resume_only(),
+        "cut",
+        server.addr.port(),
+    );
+    cfg.routes = routes;
+
+    let sink = Arc::new(CollectSink::default());
+    let handle = Client::start(cfg, sink.clone())
+        .await
+        .expect("client starts");
+
+    let response = raw_http(
+        handle.local_addr(),
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+    .expect("request completes");
+    assert_eq!(response.status, 200, "raw: {:?}", response.raw);
+    assert_eq!(response.body, b"first-second");
+
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.resumes.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.resumes[0].from, 6);
+    assert_eq!(
+        snapshot.connections, 2,
+        "one cut connection, one resumed on the alternate route"
+    );
+
+    let events = sink.snapshot().await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::RouteChanged {
+                from,
+                to,
+                reason,
+                ..
+            } if from == "cut" && to == "alive" && reason == "resume-failover"
+        )),
+        "expected the resume to move to the alternate route: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Resumed {
+                route,
+                attempt: 2,
+                from: 6,
+                ..
+            } if route == "alive"
+        )),
+        "expected attempt 2 on the alternate route: {events:?}"
+    );
+    let record = record_of(&events).expect("terminal record");
+    assert_eq!(record.route, "alive");
+    assert_eq!(record.down_raw, 12);
 
     let addr = handle.local_addr();
     handle.shutdown().await;

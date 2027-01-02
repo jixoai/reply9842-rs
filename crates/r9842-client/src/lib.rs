@@ -6,8 +6,9 @@
 //! - local HTTP/1.1 listener (hyper 1.x, tokio);
 //! - one tunnel request per downstream request, identity encoding end to end;
 //! - routes with per-route pools and failure down-weighting;
-//! - resume state machine (`RESUME` on the same route, `DELTA_MISS` re-issue,
-//!   `CANCEL` when the downstream disappears);
+//! - resume state machine (`RESUME` on the recorded route first, then other
+//!   tunnel routes, `DELTA_MISS` re-issue, `CANCEL` when the downstream
+//!   disappears);
 //! - [`Event`] stream sufficient to rebuild the Go `stats.Record`.
 //!
 //! `FeaturePolicy` gates the optional AI-SSE layers. `delta` sends request

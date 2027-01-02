@@ -31,9 +31,10 @@
 //! `r9842-session` owns framing; this module owns *how the bytes reach the
 //! server* (direct, source-bound, or through an HTTP CONNECT proxy).
 //!
-//! Resume reconnects must return to the same route; [`Engine`](crate::pipeline)
-//! never re-picks for a resume, it calls [`RoutePool::take`] on the recorded
-//! route index.
+//! Resume reconnects start on the recorded route and may then try the other
+//! tunnel routes; [`Engine`](crate::pipeline) never re-picks by policy for a
+//! resume, it calls [`RoutePool::take`] on each candidate route index
+//! (`resume_candidates`).
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};

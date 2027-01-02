@@ -61,7 +61,8 @@ pub enum Event {
     Resumed {
         /// Local request id.
         request_id: u64,
-        /// Route that is being re-dialed; always the original route.
+        /// Route that is being re-dialed: the recorded route first, then a
+        /// failover candidate when that route cannot be re-dialed.
         route: String,
         /// Resume attempt number (1-based).
         attempt: u8,
